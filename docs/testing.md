@@ -37,12 +37,12 @@ A host must track missing inputs beyond the adapter's recent confirmation window
 | Player or input changes | `npm run player`, then `npx playwright install chromium webkit` and `npm run test:browser` |
 | Before submitting | `npm run verify` and the applicable browser checks |
 
-Use `CHROME_CHANNEL=chrome npm run test:browser` to use installed Chrome alongside Playwright WebKit. The browser check verifies the ROM picker, bad input, canvas changes, pause and resume, restart, simulated standard and 8BitDo 64 controls, and no network requests. It loads the four-seat test cartridge from the harness. The standalone player ships without a game. It does not exercise a microphone, a physical controller, real cartridge compatibility or a live network.
+Use `CHROME_CHANNEL=chrome npm run test:browser` to use installed Chrome alongside Playwright WebKit. The browser check verifies the ROM picker, bad input, canvas changes, pause and resume, restart, simulated standard and 8BitDo 64 controls, and no network requests. It loads the four-seat test cartridge from the harness. The standalone player ships without a game. The automated check does not exercise a microphone, a physical controller, real cartridge compatibility or a live network.
 
 `npm run verify` also packs and installs the npm archive and builds a separate Rust consumer from the extracted crate. An optional native timing benchmark is ignored by default. Some Rust tests only exercise private cartridges if explicitly supplied. Keep those files outside Git.
 
 ## Manual checks
 
-Try the bundled race on desktop and a phone. Start, steer, pause, switch tabs, resume and restart. Try a controller disconnect and reconnect. For a local cartridge verify the first controllable scene, audio when enabled and continued play after a restart. Record OS, browser, device, revision, settings, input sequence, first failing tick and whether a second run reproduced it. Do not attach the cartridge or save data.
+On desktop and a phone, choose **LOAD ROM** and open a local cartridge. Check the first controllable scene, enable audio, pause, switch tabs, resume and restart. Disconnect and reconnect a controller. Record OS, browser, device, revision, settings, input sequence, first failing tick and whether a second run reproduced it. Do not attach the cartridge or save data.
 
 For an end-to-end bot, reader and plugin run, follow the [Long Couch SDK gameplay guide](https://github.com/todd-g/longcouch-sdk/blob/main/docs/gameplay.md#exercise-the-actual-game). That test installs the packages together and exercises an actual game memory reader.

@@ -68,7 +68,7 @@ npm ci --ignore-scripts
 npm run player
 ```
 
-- Open `site/index.html` directly. The file includes the player, Wasm and sample game.
+- Open `site/index.html` directly. Select **LOAD ROM** to open a local cartridge.
 - Run `npm run demo` to compare on-time and delayed inputs in two instances. See the [testing guide](docs/testing.md) for the full suite.
 
 ## Where the console fits
