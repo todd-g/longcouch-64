@@ -1,5 +1,7 @@
 # Long Couch 64
 
+**[Play in your browser](https://lc64.longcouch.com/)** · [Download for offline play](https://lc64.longcouch.com/longcouch-64.zip)
+
 **A Rust N64 emulator for browser multiplayer.** Each device runs the game locally and exchanges controller inputs. Use LC64 on its own or pair it with the [Long Couch SDK](https://github.com/todd-g/longcouch-sdk).
 
 ## Why rebuild the emulator?
@@ -39,8 +41,8 @@ Lower is better. The p95 is the time within which 95% of ticks finished. Three r
 
 ## Play before you build
 
-- **Download.** Sign in to GitHub, open [the build runs](https://github.com/todd-g/longcouch-64/actions/workflows/test.yml), and choose a successful push to `main`. Under **Artifacts**, download and unzip **local-player**. If the download has expired, [build the player](#build-from-source).
-- **Start.** Open the downloaded player’s `index.html` in a browser with WebAssembly SIMD support. It works offline.
+- **Play now.** [Open the standalone player](https://lc64.longcouch.com/). The demo starts without an account or install.
+- **Play offline.** [Download the ZIP](https://lc64.longcouch.com/longcouch-64.zip), unzip it and open `index.html` in a browser with WebAssembly SIMD support. It includes the [matching source and licenses](https://lc64.longcouch.com/source.zip).
 - **Try [Three Frames Late](sunset/game.h).** Press Space to start, steer with ← and →, and hold Space to boost. The demo is silent.
 - **Open ROM.** Choose a local, uncompressed `.z64`, `.v64` or `.n64` file. It stays in the tab. No commercial games or firmware are included.
 - **Cartridge limits.** The player uses 8 MiB of emulated RAM and software rendering. Some titles run slowly or halt. Saves disappear on restart.
