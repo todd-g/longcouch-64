@@ -275,10 +275,17 @@ for (const engine of [chromium, webkit]) {
     await layout.selectOption('8bitdo64');
     assert.equal(await layout.evaluate(el => document.activeElement === el), false);
     await page.evaluate(() => {
-      window.testPads[0] = { ...window.testPads[1], id: 'Unknown' };
+      window.testPads[0] = { ...window.testPads[1], id: 'Unknown', buttons: [] };
       window.testPads[1].buttons[11] = { pressed: true };
     });
     await page.locator('[data-code="Enter"].held').waitFor();
+    await page.evaluate(() => {
+      window.testPads[0].mapping = 'standard';
+      window.testPads[1].id = 'Hidden';
+      window.testPads[1].buttons = [{ pressed: true }];
+    });
+    await page.locator('[data-code="Space"].held').waitFor();
+    await page.evaluate(pad => { window.testPads = [null, pad]; }, raw);
     await layout.selectOption('');
     await controller.click();
     await page.evaluate(() => { window.testPads[1].buttons = [{ pressed: true }]; });

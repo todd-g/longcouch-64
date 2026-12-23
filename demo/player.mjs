@@ -149,7 +149,7 @@ function readController() {
     if (navigator.getGamepads) {
       const pads = Array.from(navigator.getGamepads()).filter(p => p?.connected);
       gamepad = layout.value
-        ? pads.find(p => controllerLayout(p) === layout.value) ?? pads[0]
+        ? pads.find(p => controllerLayout(p) === layout.value) ?? pads.find(p => !controllerLayout(p)) ?? pads[0]
         : pads.find(p => controllerLayout(p));
       if (gamepad) {
         label = controllerLayout(gamepad, layout.value) === '8bitdo64'
