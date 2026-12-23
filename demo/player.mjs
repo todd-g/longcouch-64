@@ -124,7 +124,7 @@ document.onvisibilitychange = () => { if (document.hidden) pause(true); };
 const controller = $('controller');
 let connected = false;
 function updateHint() {
-  if (current === demo) {
+  if (!current || current === demo) {
     $('hint').textContent = connected
       ? 'Press A to race. Steer with the left stick. Hold A to boost.'
       : 'Press Space to race. Steer with ← and →. Hold Space to boost.';
@@ -144,7 +144,10 @@ function readController() {
       label = gamepad ? 'Controller connected · Player 1' : pads.length ? 'Unsupported controller' : 'Connect a controller';
     }
   } catch { /* A browser policy may disallow gamepad access. */ }
-  if (controller.textContent !== label) controller.textContent = label;
+  if (controller.textContent !== label) {
+    controller.textContent = label;
+    $('announcement').textContent = connected && label === 'Connect a controller' ? 'Controller disconnected' : label;
+  }
   if (connected !== Boolean(gamepad)) {
     connected = Boolean(gamepad);
     updateHint();

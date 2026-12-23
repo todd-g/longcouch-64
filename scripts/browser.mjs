@@ -6,10 +6,22 @@ import { cartridgeImage } from '../sunset/cartridge.mjs';
 import { playerPad } from '../demo/controls.mjs';
 import { padInputToN64Word } from '@longcouch/n64';
 
-for (const [axis, key, expected] of [[-1, 'KeyJ', 2], [1, 'KeyL', 1]]) {
-  const pad = { axes: [0, 0, axis, 0], buttons: [] };
-  assert.equal(padInputToN64Word(playerPad(pad, () => false)) >>> 16, expected);
-  assert.equal(padInputToN64Word(playerPad(undefined, k => k === key)) >>> 16, expected);
+// Verify the final N64 word, including Y inversion and the right stick's C buttons.
+const buttonMasks = [0x8000, 0x4000, 0, 0, 0x20, 0x10, 0x2000, 0, 0, 0x1000, 0, 0, 0x800, 0x400, 0x200, 0x100, 0];
+buttonMasks.forEach((mask, index) => {
+  const pad = { axes: [], buttons: buttonMasks.map((_, i) => ({ pressed: i === index })) };
+  assert.equal(padInputToN64Word(playerPad(pad, () => false)), mask * 65536, 'button ' + index);
+});
+for (const [axis, direction, key, expected] of [
+  [0, -1, 'ArrowLeft', 0xb000], [0, 1, 'ArrowRight', 0x5000],
+  [1, -1, 'ArrowUp', 0x50], [1, 1, 'ArrowDown', 0xb0],
+  [2, -1, 'KeyJ', 0x20000], [2, 1, 'KeyL', 0x10000],
+  [3, -1, 'KeyI', 0x80000], [3, 1, 'KeyK', 0x40000],
+]) {
+  const pad = { axes: [0, 0, 0, 0], buttons: [] };
+  pad.axes[axis] = direction;
+  assert.equal(padInputToN64Word(playerPad(pad, () => false)), expected, key);
+  assert.equal(padInputToN64Word(playerPad(undefined, k => k === key)), expected, key);
 }
 
 const { outputFiles: glBundleFiles } = await build({
@@ -240,10 +252,15 @@ for (const engine of [chromium, webkit]) {
       connected: true, mapping: 'standard', buttons: [{ pressed: true }], axes: [0, 0, 0, 0],
     }));
     await controller.filter({ hasText: 'Controller connected' }).waitFor();
+    const announcement = page.locator('body > [role="status"]');
+    assert.match(await announcement.textContent(), /Controller connected/);
+    assert.match(await page.locator('#hint').textContent(), /left stick/);
     await page.getByText('Resume', { exact: true }).click();
     await page.locator('[data-code="Space"].held').waitFor();
     await page.evaluate(() => { window.testPads = []; });
     await controller.filter({ hasText: 'Connect a controller' }).waitFor();
+    assert.equal(await announcement.textContent(), 'Controller disconnected');
+    assert.match(await page.locator('#hint').textContent(), /Press Space/);
     await page.locator('[data-code="Space"].held').waitFor({ state: 'detached' });
     await page.evaluate(() => {
       Object.defineProperty(navigator, 'getGamepads', { configurable: true, value() { throw new Error('blocked'); } });

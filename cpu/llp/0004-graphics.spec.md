@@ -38,4 +38,4 @@ The WebGL2 RDP backend coalesces adjacent batches on the same color target into 
 
 ### D10
 
-The [standalone player](../../demo/index.html) presents the full video output in a 4:3 display. A 640 × 237 field and a 320 × 240 frame can fill the same TV screen. Preserve the raw canvas resolution for emulation and scale only its presentation. The [browser checks](../../scripts/browser.mjs) exercise both sizes.
+The [standalone player](../../demo/index.html) scales the active video window to a 4:3 display, including when a game uses a smaller window. A 640 × 237 field and a 320 × 240 frame can fill the same TV screen. Preserve the raw canvas resolution for emulation and scale only its presentation. The [browser checks](../../scripts/browser.mjs) exercise both sizes.

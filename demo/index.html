@@ -28,6 +28,7 @@ p,summary,footer{font-size:14px}
 p{margin:10px 0}#error{color:#a73422;font-weight:600}
 summary{padding:5px 0}
 #controller{font-weight:600}
+#announcement{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
 summary,a{cursor:pointer;color:#205848;text-underline-offset:3px}
 footer{margin-top:18px;border-top:1px solid #c6cbbf;padding-top:12px;font-size:12px}
 #status{font:12px ui-monospace,monospace;letter-spacing:.03em}
@@ -39,7 +40,8 @@ footer{margin-top:18px;border-top:1px solid #c6cbbf;padding-top:12px;font-size:1
 <p role="alert" id="error" hidden></p>
 <div id="pad"><button data-code="ArrowLeft" aria-label="Left">←</button><button data-code="ArrowRight" aria-label="Right">→</button><button data-code="Space">A · Boost</button></div>
 <p id="hint">Press Space to race. Steer with ← and →. Hold Space to boost.</p>
-<details><summary><span id="controller" role="status">Connect a controller</span></summary>
+<span id="announcement" role="status"></span>
+<details><summary id="controller">Connect a controller</summary>
 <p>Plug in a USB controller or pair one in your device’s Bluetooth settings. Return to this tab and press any button. The first standard gamepad controls Player 1. If it’s unsupported, try a different browser or use the keyboard.</p>
 <p>Use the left stick to steer and the right stick for C buttons. The bottom and right face buttons are A and B. Start or Menu starts the game. The left trigger is Z and the bumpers are L and R.</p></details>
 <details><summary>Keyboard and local files</summary>

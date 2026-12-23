@@ -19,9 +19,9 @@ for (const file of readdirSync(directory)) {
 }
 if (!notes.has('0000')) fail('Missing LLP index');
 let count = 0;
-for (const root of ['cpu/src', 'cpu/tests', 'sdk']) {
+for (const root of ['cpu/src', 'cpu/tests', 'sdk', 'demo']) {
   for (const path of readdirSync(root, { recursive: true })) {
-    if (!/\.(rs|[cm]?[jt]s)$/.test(path)) continue;
+    if (!/\.(rs|html|[cm]?[jt]s)$/.test(path)) continue;
     const file = join(root, path);
     const lines = readFileSync(file, 'utf8').split('\n');
     for (const [index, line] of lines.entries()) {
