@@ -1,0 +1,16 @@
+[package]
+name = "longcouch-64"
+version = "0.3.0"
+edition = "2021"
+description = "Long Couch 64 is an N64 emulator for Rust and WebAssembly with deterministic frame stepping, paged rollback and portable checkpoints."
+license-file = "LICENSE"
+publish = false
+include = ["src/**", "llp/*.md", "tests/*.rs", "examples/*.rs", "LICENSE", "NOTICES.md", "README.md", "Cargo.toml", "Cargo.lock", ".cargo/config.toml", "controller-check.mjs", "harness.mjs", "wasm-check.mjs"]
+
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[dependencies]
+
+[profile.release]
+opt-level = 3

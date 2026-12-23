@@ -1,0 +1,5024 @@
+//! Clean-room deterministic RSP-to-Wasm (`+simd128`) microcode compiler.
+//!
+//! Compiles the 4 KiB RSP IMEM (`ImemCache`) into a small, self-contained Wasm 1.0
+//! + fixed-width SIMD module that operates directly on `Rsp` and its 4 KiB `dmem`
+//! inside the host module's shared linear memory. Zero host floating point; 100%
+//! bit-exact with `Rsp::run_quiet_core`.
+//!
+//! Imported ABI (from the host `longcouch_64.wasm` instance):
+//! - `e.m`: shared linear `WebAssembly.Memory`
+//! - `e.h`: `oc_rsp_jit_helper(rsp: i32, instr: i32)` for rare safe-quiet ops
+//!
+//! Exported function:
+//! - `run(rsp: i32, dmem: i32, rem: i32, lut: i32, start_blk: i32) -> i32` (returns remaining ticks)
+
+use crate::rsp::{ImemCache, Rsp};
+
+// Parameter & local indices inside `run(rsp, dmem, rem, lut, start_blk) -> i32`.
+const L_RSP: u32 = 0;
+const L_DMEM: u32 = 1;
+const L_REM: u32 = 2;
+const L_LUT: u32 = 3;
+const L_BLK: u32 = 4;
+// Extra i32 locals (4 scratch + GC_SLOTS GPR cache/pin slots)
+const L_PC: u32 = 5;
+const L_T0: u32 = 6;
+const L_T1: u32 = 7;
+const L_T2: u32 = 8;
+const L_GC_BASE: u32 = 9;
+const GC_SLOTS: usize = 6;
+// Extra v128 locals (8 scratch/acc + VC_SLOTS intra-block/loop-pinned VPR cache)
+const L_ACC0: u32 = L_GC_BASE + GC_SLOTS as u32;
+const L_ACC1: u32 = L_ACC0 + 1;
+const L_ACCL: u32 = L_ACC0 + 2;
+const L_VS: u32 = L_ACC0 + 3;
+const L_VT: u32 = L_ACC0 + 4;
+const L_VP0: u32 = L_ACC0 + 5;
+const L_VP1: u32 = L_ACC0 + 6;
+const L_VM0: u32 = L_ACC0 + 7;
+const L_VC_BASE: u32 = L_ACC0 + 8;
+const VC_SLOTS: usize = 10;
+
+/// Cap on basic blocks emitted into one Wasm module so nested `block` depth stays
+/// comfortably below all browser Wasm validator limits (typically 80..220 blocks).
+const MAX_JIT_BLOCKS: usize = 600;
+
+const SHUF_PACK_LO16: [u8; 16] = [0, 1, 4, 5, 8, 9, 12, 13, 16, 17, 20, 21, 24, 25, 28, 29];
+const SHUF_PACK_HI16: [u8; 16] = [2, 3, 6, 7, 10, 11, 14, 15, 18, 19, 22, 23, 26, 27, 30, 31];
+const SHUF_BSWAP16: [u8; 16] = [1, 0, 3, 2, 5, 4, 7, 6, 9, 8, 11, 10, 13, 12, 15, 14];
+const BIT_POS_BYTES: [u8; 16] = [
+    1, 0, 2, 0, 4, 0, 8, 0, 16, 0, 32, 0, 64, 0, 128, 0,
+];
+
+#[derive(Clone, Debug)]
+enum Term {
+    Fallthrough {
+        next_pc: usize,
+    },
+    Branch {
+        branch_pc: usize,
+        branch_word: u32,
+        delay_word: u32,
+    },
+    /// Safe branch/jump whose delay slot `(branch_pc + 1) & 1023` is non-quiet or another
+    /// branch/jump: retire the branch inside JIT and exit directly with
+    /// `(pc = d, next_pc = target_or_fall)` so the caller immediately executes the non-quiet
+    /// delay slot (e.g. Fast3D/F3DEX `JR $ra; MTC0 SP_RD_LEN/DP_END`) without bouncing
+    /// through `run_quiet_core`.
+    /// @ref LLP 0003#d4 [implements]
+    /// @ref LLP 0003#d5 [implements]
+    BranchUnsafeDelay {
+        branch_pc: usize,
+        branch_word: u32,
+    },
+}
+
+#[derive(Clone, Debug)]
+struct Block {
+    start_pc: usize,
+    body: Vec<u32>,
+    term: Term,
+}
+
+impl Block {
+    fn len(&self) -> usize {
+        match self.term {
+            Term::Fallthrough { .. } => self.body.len(),
+            Term::Branch { .. } => self.body.len() + 2,
+            Term::BranchUnsafeDelay { .. } => self.body.len() + 1,
+        }
+    }
+}
+
+struct WasmBuf {
+    b: Vec<u8>,
+    vcache: [u8; VC_SLOTS],
+    vcache_dirty: [bool; VC_SLOTS],
+    vcache_mut: [bool; VC_SLOTS],
+    vcache_pin: usize,
+    vcache_rr: usize,
+    read_later: u32,
+    vpr_overwritten_later: u32,
+    gcache: [u8; GC_SLOTS],
+    gcache_mut: [bool; GC_SLOTS],
+    gcache_pin: usize,
+    gcache_rr: usize,
+    gpr_read_later: u32,
+}
+
+impl WasmBuf {
+    fn new(cap: usize) -> Self {
+        Self {
+            b: Vec::with_capacity(cap),
+            vcache: [0xFF; VC_SLOTS],
+            vcache_dirty: [false; VC_SLOTS],
+            vcache_mut: [false; VC_SLOTS],
+            vcache_pin: 0,
+            vcache_rr: 0,
+            read_later: 0,
+            vpr_overwritten_later: 0,
+            gcache: [0xFF; GC_SLOTS],
+            gcache_mut: [false; GC_SLOTS],
+            gcache_pin: 0,
+            gcache_rr: 0,
+            gpr_read_later: 0,
+        }
+    }
+
+    #[inline(always)]
+    fn vcache_clear(&mut self) {
+        self.vcache = [0xFF; VC_SLOTS];
+        self.vcache_dirty = [false; VC_SLOTS];
+        self.vcache_mut = [false; VC_SLOTS];
+        self.vcache_pin = 0;
+        self.vcache_rr = 0;
+        self.read_later = 0;
+        self.vpr_overwritten_later = 0;
+    }
+
+    #[inline(always)]
+    fn vcache_mut_find(&self, v: usize) -> Option<u32> {
+        let target = v as u8;
+        for i in 0..self.vcache_pin {
+            if self.vcache_mut[i] && self.vcache[i] == target {
+                return Some(L_VC_BASE + i as u32);
+            }
+        }
+        None
+    }
+
+    fn vcache_flush_mut(&mut self) {
+        for i in 0..self.vcache_pin {
+            if self.vcache_mut[i] {
+                let v = self.vcache[i] as u32;
+                self.local_get(L_RSP);
+                self.local_get(L_VC_BASE + i as u32);
+                self.v128_store(2, Rsp::OFF_VPR + v * 16);
+            }
+        }
+    }
+
+    fn vcache_reload_mut(&mut self) {
+        for i in 0..self.vcache_pin {
+            if self.vcache_mut[i] {
+                let v = self.vcache[i] as u32;
+                self.local_get(L_RSP);
+                self.v128_load(2, Rsp::OFF_VPR + v * 16);
+                self.local_set(L_VC_BASE + i as u32);
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn gcache_clear(&mut self) {
+        self.gcache = [0xFF; GC_SLOTS];
+        self.gcache_mut = [false; GC_SLOTS];
+        self.gcache_pin = 0;
+        self.gcache_rr = 0;
+        self.gpr_read_later = 0;
+    }
+
+    #[inline(always)]
+    fn gcache_mut_find(&self, r: usize) -> Option<u32> {
+        let target = r as u8;
+        for i in 0..self.gcache_pin {
+            if self.gcache_mut[i] && self.gcache[i] == target {
+                return Some(L_GC_BASE + i as u32);
+            }
+        }
+        None
+    }
+
+    fn gcache_flush_mut(&mut self) {
+        for i in 0..self.gcache_pin {
+            if self.gcache_mut[i] {
+                let r = self.gcache[i] as u32;
+                self.local_get(L_RSP);
+                self.local_get(L_GC_BASE + i as u32);
+                self.i32_store(2, Rsp::OFF_GPR + r * 4);
+            }
+        }
+    }
+
+    fn gcache_reload_mut(&mut self) {
+        for i in 0..self.gcache_pin {
+            if self.gcache_mut[i] {
+                let r = self.gcache[i] as u32;
+                self.local_get(L_RSP);
+                self.i32_load(2, Rsp::OFF_GPR + r * 4);
+                self.local_set(L_GC_BASE + i as u32);
+            }
+        }
+    }
+
+    fn vcache_flush_slot(&mut self, i: usize) {
+        if self.vcache_dirty[i] {
+            let v = self.vcache[i] as u32;
+            self.local_get(L_RSP);
+            self.local_get(L_VC_BASE + i as u32);
+            self.v128_store(2, Rsp::OFF_VPR + v * 16);
+            self.vcache_dirty[i] = false;
+        }
+    }
+
+    fn vcache_flush_one(&mut self, v: usize) {
+        let target = v as u8;
+        for i in self.vcache_pin..VC_SLOTS {
+            if self.vcache[i] == target {
+                self.vcache_flush_slot(i);
+            }
+        }
+    }
+
+    /// Spill `v` to memory if currently dirty, WITHOUT clearing `vcache_dirty`
+    /// (safe inside cold `else` branches so control-flow merge keeps identical cache state).
+    fn vcache_spill_cold_one(&mut self, v: usize) {
+        let target = v as u8;
+        for i in self.vcache_pin..VC_SLOTS {
+            if self.vcache[i] == target && self.vcache_dirty[i] {
+                self.local_get(L_RSP);
+                self.local_get(L_VC_BASE + i as u32);
+                self.v128_store(2, Rsp::OFF_VPR + (v as u32) * 16);
+            }
+        }
+    }
+
+    fn vcache_flush_all(&mut self) {
+        for i in self.vcache_pin..VC_SLOTS {
+            self.vcache_flush_slot(i);
+        }
+    }
+
+    #[inline(always)]
+    fn gcache_want(&self, r: usize) -> bool {
+        r != 0 && self.gcache_pin < GC_SLOTS && (self.gpr_read_later & (1u32 << r)) != 0
+    }
+
+    #[inline(always)]
+    fn gcache_find(&self, r: usize) -> Option<u32> {
+        let target = r as u8;
+        for i in 0..GC_SLOTS {
+            if self.gcache[i] == target {
+                return Some(L_GC_BASE + i as u32);
+            }
+        }
+        None
+    }
+
+    #[inline(always)]
+    fn gcache_invalidate(&mut self, r: usize) {
+        let target = r as u8;
+        for i in self.gcache_pin..GC_SLOTS {
+            if self.gcache[i] == target {
+                self.gcache[i] = 0xFF;
+            }
+        }
+    }
+
+    fn gcache_alloc(&mut self, r: usize) -> u32 {
+        let target = r as u8;
+        for i in 0..GC_SLOTS {
+            if self.gcache[i] == target {
+                return L_GC_BASE + i as u32;
+            }
+        }
+        let pin = self.gcache_pin;
+        for i in pin..GC_SLOTS {
+            if self.gcache[i] == 0xFF {
+                self.gcache[i] = target;
+                return L_GC_BASE + i as u32;
+            }
+        }
+        // Prefer evicting a dead register (not read later in this block) over a live one.
+        for i in pin..GC_SLOTS {
+            let prev = self.gcache[i];
+            if prev < 32 && (self.gpr_read_later & (1u32 << prev)) == 0 {
+                self.gcache[i] = target;
+                return L_GC_BASE + i as u32;
+            }
+        }
+        let span = GC_SLOTS - pin;
+        let off = self.gcache_rr % span;
+        self.gcache_rr = (off + 1) % span;
+        let i = pin + off;
+        self.gcache[i] = target;
+        L_GC_BASE + i as u32
+    }
+
+    #[inline(always)]
+    fn vcache_want(&self, v: usize) -> bool {
+        self.vcache_pin < VC_SLOTS && (self.read_later & (1u32 << v)) != 0
+    }
+
+    #[inline(always)]
+    fn vcache_can_defer(&self, v: usize) -> bool {
+        self.vcache_want(v) && (self.vpr_overwritten_later & (1u32 << v)) != 0
+    }
+
+    #[inline(always)]
+    fn vcache_find(&self, v: usize) -> Option<u32> {
+        let target = v as u8;
+        for i in 0..VC_SLOTS {
+            if self.vcache[i] == target {
+                return Some(L_VC_BASE + i as u32);
+            }
+        }
+        None
+    }
+
+    #[inline(always)]
+    fn vcache_invalidate(&mut self, v: usize) {
+        let target = v as u8;
+        for i in self.vcache_pin..VC_SLOTS {
+            if self.vcache[i] == target {
+                self.vcache[i] = 0xFF;
+                self.vcache_dirty[i] = false;
+            }
+        }
+    }
+
+    fn vcache_alloc_inner(&mut self, v: usize, dirty: bool) -> u32 {
+        let target = v as u8;
+        for i in 0..VC_SLOTS {
+            if self.vcache[i] == target {
+                if i >= self.vcache_pin {
+                    self.vcache_dirty[i] = dirty;
+                }
+                return L_VC_BASE + i as u32;
+            }
+        }
+        let pin = self.vcache_pin;
+        for i in pin..VC_SLOTS {
+            if self.vcache[i] == 0xFF {
+                self.vcache[i] = target;
+                self.vcache_dirty[i] = dirty;
+                return L_VC_BASE + i as u32;
+            }
+        }
+        // Prefer evicting a dead clean/dirty register (not read later in this block) over a live one.
+        for i in pin..VC_SLOTS {
+            let prev = self.vcache[i];
+            if prev < 32 && (self.read_later & (1u32 << prev)) == 0 {
+                self.vcache_flush_slot(i);
+                self.vcache[i] = target;
+                self.vcache_dirty[i] = dirty;
+                return L_VC_BASE + i as u32;
+            }
+        }
+        let span = VC_SLOTS - pin;
+        let off = self.vcache_rr % span;
+        self.vcache_rr = (off + 1) % span;
+        let i = pin + off;
+        self.vcache_flush_slot(i);
+        self.vcache[i] = target;
+        self.vcache_dirty[i] = dirty;
+        L_VC_BASE + i as u32
+    }
+
+    fn vcache_alloc(&mut self, v: usize) -> u32 {
+        self.vcache_alloc_inner(v, false)
+    }
+
+    #[inline(always)]
+    fn op(&mut self, byte: u8) {
+        self.b.push(byte);
+    }
+
+    #[inline(always)]
+    fn uleb(&mut self, mut v: u32) {
+        loop {
+            let mut byte = (v & 0x7F) as u8;
+            v >>= 7;
+            if v != 0 {
+                byte |= 0x80;
+            }
+            self.b.push(byte);
+            if v == 0 {
+                break;
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn sleb(&mut self, mut v: i32) {
+        loop {
+            let mut byte = (v & 0x7F) as u8;
+            v >>= 7;
+            let done = (v == 0 && (byte & 0x40) == 0) || (v == -1 && (byte & 0x40) != 0);
+            if !done {
+                byte |= 0x80;
+            }
+            self.b.push(byte);
+            if done {
+                break;
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn i32_const(&mut self, v: i32) {
+        self.op(0x41);
+        self.sleb(v);
+    }
+
+    #[inline(always)]
+    fn local_get(&mut self, idx: u32) {
+        self.op(0x20);
+        self.uleb(idx);
+    }
+
+    #[inline(always)]
+    fn local_set(&mut self, idx: u32) {
+        self.op(0x21);
+        self.uleb(idx);
+    }
+
+    #[inline(always)]
+    fn local_tee(&mut self, idx: u32) {
+        self.op(0x22);
+        self.uleb(idx);
+    }
+
+    #[inline(always)]
+    fn memarg(&mut self, align: u32, offset: u32) {
+        self.uleb(align);
+        self.uleb(offset);
+    }
+
+    #[inline(always)]
+    fn i32_load(&mut self, align: u32, offset: u32) {
+        self.op(0x28);
+        self.memarg(align, offset);
+    }
+
+    #[inline(always)]
+    fn i32_load8_s(&mut self, offset: u32) {
+        self.op(0x2C);
+        self.memarg(0, offset);
+    }
+
+    #[inline(always)]
+    fn i32_load8_u(&mut self, offset: u32) {
+        self.op(0x2D);
+        self.memarg(0, offset);
+    }
+
+    #[inline(always)]
+    fn i32_load16_s(&mut self, align: u32, offset: u32) {
+        self.op(0x2E);
+        self.memarg(align, offset);
+    }
+
+    #[inline(always)]
+    fn i32_load16_u(&mut self, align: u32, offset: u32) {
+        self.op(0x2F);
+        self.memarg(align, offset);
+    }
+
+    #[inline(always)]
+    fn i32_store(&mut self, align: u32, offset: u32) {
+        self.op(0x36);
+        self.memarg(align, offset);
+    }
+
+    #[inline(always)]
+    fn i32_store8(&mut self, offset: u32) {
+        self.op(0x3A);
+        self.memarg(0, offset);
+    }
+
+    #[inline(always)]
+    fn i32_store16(&mut self, align: u32, offset: u32) {
+        self.op(0x3B);
+        self.memarg(align, offset);
+    }
+
+    #[inline(always)]
+    fn simd(&mut self, subop: u32) {
+        self.op(0xFD);
+        self.uleb(subop);
+    }
+
+    #[inline(always)]
+    fn v128_load(&mut self, align: u32, offset: u32) {
+        self.simd(0x00);
+        self.memarg(align, offset);
+    }
+
+    #[inline(always)]
+    fn v128_load16_splat(&mut self, align: u32, offset: u32) {
+        self.simd(0x08);
+        self.memarg(align, offset);
+    }
+
+    #[inline(always)]
+    fn v128_store(&mut self, align: u32, offset: u32) {
+        self.simd(0x0B);
+        self.memarg(align, offset);
+    }
+
+    #[inline(always)]
+    fn v128_const(&mut self, bytes: [u8; 16]) {
+        self.simd(0x0C);
+        self.b.extend_from_slice(&bytes);
+    }
+
+    #[inline(always)]
+    fn i8x16_shuffle(&mut self, lanes: [u8; 16]) {
+        self.simd(0x0D);
+        self.b.extend_from_slice(&lanes);
+    }
+
+    #[inline(always)]
+    fn v128_load64_zero(&mut self, align: u32, offset: u32) {
+        self.simd(0x5D);
+        self.memarg(align, offset);
+    }
+
+    #[inline(always)]
+    fn v128_store64_lane0(&mut self, align: u32, offset: u32) {
+        self.simd(0x5B);
+        self.memarg(align, offset);
+        self.op(0);
+    }
+
+    #[inline(always)]
+    fn i16x8_splat_const(&mut self, v: i16) {
+        let [lo, hi] = v.to_le_bytes();
+        self.v128_const([lo, hi, lo, hi, lo, hi, lo, hi, lo, hi, lo, hi, lo, hi, lo, hi]);
+    }
+
+    #[inline(always)]
+    fn i32x4_splat_const(&mut self, v: i32) {
+        let [b0, b1, b2, b3] = v.to_le_bytes();
+        self.v128_const([b0, b1, b2, b3, b0, b1, b2, b3, b0, b1, b2, b3, b0, b1, b2, b3]);
+    }
+
+    #[inline(always)]
+    fn br(&mut self, depth: u32) {
+        self.op(0x0C);
+        self.uleb(depth);
+    }
+
+    #[inline(always)]
+    fn br_if(&mut self, depth: u32) {
+        self.op(0x0D);
+        self.uleb(depth);
+    }
+
+    #[inline(always)]
+    fn call_helper(&mut self, instr: u32) {
+        self.gcache_flush_mut();
+        self.vcache_flush_mut();
+        self.local_get(L_RSP);
+        self.i32_const(instr as i32);
+        self.op(0x10);
+        self.uleb(0); // imported func 0 = e.h
+        self.vcache_reload_mut();
+        self.gcache_reload_mut();
+    }
+
+    // ---- RSP state helpers ----
+
+    fn load_gpr(&mut self, r: usize) {
+        if r == 0 {
+            self.i32_const(0);
+        } else if let Some(loc) = self.gcache_find(r) {
+            self.local_get(loc);
+        } else if self.gcache_want(r) {
+            let loc = self.gcache_alloc(r);
+            self.local_get(L_RSP);
+            self.i32_load(2, Rsp::OFF_GPR + (r as u32) * 4);
+            self.local_tee(loc);
+        } else {
+            self.local_get(L_RSP);
+            self.i32_load(2, Rsp::OFF_GPR + (r as u32) * 4);
+        }
+    }
+
+    /// Emit code that stores the value computed by `f` into `gpr[r]` (no-op if `r == 0`).
+    fn store_gpr<F: FnOnce(&mut Self)>(&mut self, r: usize, f: F) {
+        if r == 0 {
+            return;
+        }
+        if let Some(loc) = self.gcache_mut_find(r) {
+            f(self);
+            self.local_set(loc);
+            return;
+        }
+        self.local_get(L_RSP);
+        f(self);
+        if self.gcache_want(r) {
+            let loc = self.gcache_alloc(r);
+            self.local_tee(loc);
+        } else {
+            self.gcache_invalidate(r);
+        }
+        self.i32_store(2, Rsp::OFF_GPR + (r as u32) * 4);
+    }
+
+    fn load_vpr(&mut self, v: usize) {
+        if let Some(loc) = self.vcache_find(v) {
+            self.local_get(loc);
+        } else if self.vcache_want(v) {
+            let loc = self.vcache_alloc(v);
+            self.local_get(L_RSP);
+            self.v128_load(2, Rsp::OFF_VPR + (v as u32) * 16);
+            self.local_tee(loc);
+        } else {
+            self.local_get(L_RSP);
+            self.v128_load(2, Rsp::OFF_VPR + (v as u32) * 16);
+        }
+    }
+
+    /// Read `vpr[v]` from cache if hit, or from linear memory without mutating `vcache`
+    /// (safe inside conditional Wasm branches).
+    #[inline(always)]
+    fn load_vpr_noalloc(&mut self, v: usize) {
+        if let Some(loc) = self.vcache_find(v) {
+            self.local_get(loc);
+        } else {
+            self.local_get(L_RSP);
+            self.v128_load(2, Rsp::OFF_VPR + (v as u32) * 16);
+        }
+    }
+
+    /// Store of the `v128` on top of stack (with `L_RSP` beneath it) to `vpr[vd]`.
+    /// When `vd` is read later AND proven overwritten later in the same basic block before
+    /// any helper call or memory-only VPR access, keeps `vd` strictly in its Wasm SIMD local
+    /// and skips the 16-byte memory store (`write-back` deferred store).
+    fn store_vpr_tos(&mut self, vd: usize) {
+        if let Some(loc) = self.vcache_mut_find(vd) {
+            self.local_set(loc);
+            self.op(0x1A); // drop L_RSP
+            return;
+        }
+        if self.vcache_can_defer(vd) {
+            let loc = self.vcache_alloc_inner(vd, true);
+            self.local_set(loc);
+            self.op(0x1A); // drop L_RSP
+            return;
+        }
+        if self.vcache_want(vd) {
+            let loc = self.vcache_alloc(vd);
+            self.local_tee(loc);
+        } else {
+            self.vcache_invalidate(vd);
+        }
+        self.v128_store(2, Rsp::OFF_VPR + (vd as u32) * 16);
+    }
+
+    fn load_vte(&mut self, vt: usize, e: usize) {
+        let base = Rsp::OFF_VPR + (vt as u32) * 16;
+        let e = e & 15;
+        if e < 2 {
+            self.load_vpr(vt);
+        } else if e >= 8 {
+            if let Some(loc) = self.vcache_find(vt) {
+                let b0 = ((e & 7) * 2) as u8;
+                let b1 = b0 + 1;
+                self.local_get(loc);
+                self.local_get(loc);
+                self.i8x16_shuffle([
+                    b0, b1, b0, b1, b0, b1, b0, b1, b0, b1, b0, b1, b0, b1, b0, b1,
+                ]);
+            } else {
+                self.local_get(L_RSP);
+                self.v128_load16_splat(1, base + ((e & 7) as u32) * 2);
+            }
+        } else {
+            if let Some(loc) = self.vcache_find(vt) {
+                self.local_get(loc);
+                self.local_get(loc);
+            } else if self.vcache_want(vt) {
+                let loc = self.vcache_alloc(vt);
+                self.local_get(L_RSP);
+                self.v128_load(2, base);
+                self.local_tee(loc);
+                self.local_get(loc);
+            } else {
+                self.local_get(L_RSP);
+                self.v128_load(2, base);
+                self.local_tee(L_VT);
+                self.local_get(L_VT);
+            }
+            let lanes = match e {
+                2 => [0, 1, 0, 1, 4, 5, 4, 5, 8, 9, 8, 9, 12, 13, 12, 13],
+                3 => [2, 3, 2, 3, 6, 7, 6, 7, 10, 11, 10, 11, 14, 15, 14, 15],
+                4 => [0, 1, 0, 1, 0, 1, 0, 1, 8, 9, 8, 9, 8, 9, 8, 9],
+                5 => [2, 3, 2, 3, 2, 3, 2, 3, 10, 11, 10, 11, 10, 11, 10, 11],
+                6 => [4, 5, 4, 5, 4, 5, 4, 5, 12, 13, 12, 13, 12, 13, 12, 13],
+                _ => [6, 7, 6, 7, 6, 7, 6, 7, 14, 15, 14, 15, 14, 15, 14, 15],
+            };
+            self.i8x16_shuffle(lanes);
+        }
+    }
+
+    /// Control-flow-safe `load_vte` that never mutates `vcache`.
+    fn load_vte_noalloc(&mut self, vt: usize, e: usize) {
+        let base = Rsp::OFF_VPR + (vt as u32) * 16;
+        let e = e & 15;
+        if e < 2 {
+            self.load_vpr_noalloc(vt);
+        } else if e >= 8 {
+            if let Some(loc) = self.vcache_find(vt) {
+                let b0 = ((e & 7) * 2) as u8;
+                let b1 = b0 + 1;
+                self.local_get(loc);
+                self.local_get(loc);
+                self.i8x16_shuffle([
+                    b0, b1, b0, b1, b0, b1, b0, b1, b0, b1, b0, b1, b0, b1, b0, b1,
+                ]);
+            } else {
+                self.local_get(L_RSP);
+                self.v128_load16_splat(1, base + ((e & 7) as u32) * 2);
+            }
+        } else {
+            if let Some(loc) = self.vcache_find(vt) {
+                self.local_get(loc);
+                self.local_get(loc);
+            } else {
+                self.local_get(L_RSP);
+                self.v128_load(2, base);
+                self.local_tee(L_VT);
+                self.local_get(L_VT);
+            }
+            let lanes = match e {
+                2 => [0, 1, 0, 1, 4, 5, 4, 5, 8, 9, 8, 9, 12, 13, 12, 13],
+                3 => [2, 3, 2, 3, 6, 7, 6, 7, 10, 11, 10, 11, 14, 15, 14, 15],
+                4 => [0, 1, 0, 1, 0, 1, 0, 1, 8, 9, 8, 9, 8, 9, 8, 9],
+                5 => [2, 3, 2, 3, 2, 3, 2, 3, 10, 11, 10, 11, 10, 11, 10, 11],
+                6 => [4, 5, 4, 5, 4, 5, 4, 5, 12, 13, 12, 13, 12, 13, 12, 13],
+                _ => [6, 7, 6, 7, 6, 7, 6, 7, 14, 15, 14, 15, 14, 15, 14, 15],
+            };
+            self.i8x16_shuffle(lanes);
+        }
+    }
+
+    /// Push a `v128` 8x16-bit lane mask from the 8-bit integer on top of stack.
+    fn emit_mask_from_u8_tos(&mut self) {
+        // stack: [bits_u8: i32] -> [mask: v128]
+        self.simd(0x10); // i16x8.splat
+        self.v128_const(BIT_POS_BYTES);
+        self.simd(0x4E); // v128.and
+        self.i16x8_splat_const(0);
+        self.simd(0x2E); // i16x8.ne
+    }
+
+    /// Compute `(gpr[rs] + simm) & 0xFFF` into `L_T0`.
+    fn emit_dmem_addr(&mut self, rs: usize, simm: i32) {
+        self.load_gpr(rs);
+        if simm != 0 {
+            self.i32_const(simm);
+            self.op(0x6A); // i32.add
+        }
+        self.i32_const(0xFFF);
+        self.op(0x71); // i32.and
+        self.local_set(L_T0);
+    }
+
+    /// Byte-swap `i32` in `loc` (big-endian <-> little-endian), leaving result on stack.
+    fn emit_bswap32_local(&mut self, loc: u32) {
+        // (rotl(x, 8) & 0x00FF00FF) | (rotl(x, 24) & 0xFF00FF00)
+        self.local_get(loc);
+        self.i32_const(8);
+        self.op(0x77); // i32.rotl
+        self.i32_const(0x00FF_00FF);
+        self.op(0x71); // i32.and
+
+        self.local_get(loc);
+        self.i32_const(24);
+        self.op(0x77); // i32.rotl
+        self.i32_const(0xFF00_FF00u32 as i32);
+        self.op(0x71); // i32.and
+        self.op(0x72); // i32.or
+    }
+
+    /// Emit one guaranteed-safe, non-branch RSP instruction.
+    /// `dead_vd`: caller proved `vpr[vd]` is overwritten later in this basic block before any read.
+    /// `dead_accl`: caller proved `L_ACCL` is overwritten later in this basic block before any read.
+    /// `vco_zero`: caller proved `rsp.vco == 0` on entry to this instruction.
+    fn emit_instr(
+        &mut self,
+        instr: u32,
+        dead_vd: bool,
+        dead_accl: bool,
+        dead_acchm: bool,
+        vco_zero: bool,
+        accl_zero: bool,
+    ) {
+        if instr == 0 {
+            return;
+        }
+        let op = instr >> 26;
+        let rs = ((instr >> 21) & 31) as usize;
+        let rt = ((instr >> 16) & 31) as usize;
+        let rd = ((instr >> 11) & 31) as usize;
+        let simm = instr as i16 as i32;
+        let uimm = (instr & 0xFFFF) as i32;
+
+        match op {
+            0 => {
+                if rd == 0 {
+                    return;
+                }
+                let sa = ((instr >> 6) & 31) as i32;
+                let funct = instr & 63;
+                self.store_gpr(rd, |w| match funct {
+                    0x00 => {
+                        w.load_gpr(rt);
+                        w.i32_const(sa);
+                        w.op(0x74); // shl
+                    }
+                    0x02 => {
+                        w.load_gpr(rt);
+                        w.i32_const(sa);
+                        w.op(0x76); // shr_u
+                    }
+                    0x03 => {
+                        w.load_gpr(rt);
+                        w.i32_const(sa);
+                        w.op(0x75); // shr_s
+                    }
+                    0x04 => {
+                        w.load_gpr(rt);
+                        w.load_gpr(rs);
+                        w.op(0x74); // Wasm i32.shl masks shift by 31
+                    }
+                    0x06 => {
+                        w.load_gpr(rt);
+                        w.load_gpr(rs);
+                        w.op(0x76);
+                    }
+                    0x07 => {
+                        w.load_gpr(rt);
+                        w.load_gpr(rs);
+                        w.op(0x75);
+                    }
+                    0x20 | 0x21 => {
+                        w.load_gpr(rs);
+                        w.load_gpr(rt);
+                        w.op(0x6A);
+                    }
+                    0x22 | 0x23 => {
+                        w.load_gpr(rs);
+                        w.load_gpr(rt);
+                        w.op(0x6B);
+                    }
+                    0x24 => {
+                        w.load_gpr(rs);
+                        w.load_gpr(rt);
+                        w.op(0x71);
+                    }
+                    0x25 => {
+                        w.load_gpr(rs);
+                        w.load_gpr(rt);
+                        w.op(0x72);
+                    }
+                    0x26 => {
+                        w.load_gpr(rs);
+                        w.load_gpr(rt);
+                        w.op(0x73);
+                    }
+                    0x27 => {
+                        w.load_gpr(rs);
+                        w.load_gpr(rt);
+                        w.op(0x72);
+                        w.i32_const(-1);
+                        w.op(0x73);
+                    }
+                    0x2A => {
+                        w.load_gpr(rs);
+                        w.load_gpr(rt);
+                        w.op(0x48); // lt_s
+                    }
+                    0x2B => {
+                        w.load_gpr(rs);
+                        w.load_gpr(rt);
+                        w.op(0x49); // lt_u
+                    }
+                    _ => w.i32_const(0),
+                });
+            }
+            8 | 9 => self.store_gpr(rt, |w| {
+                w.load_gpr(rs);
+                if simm != 0 {
+                    w.i32_const(simm);
+                    w.op(0x6A);
+                }
+            }),
+            0x0A => self.store_gpr(rt, |w| {
+                w.load_gpr(rs);
+                w.i32_const(simm);
+                w.op(0x48); // lt_s
+            }),
+            0x0B => self.store_gpr(rt, |w| {
+                w.load_gpr(rs);
+                w.i32_const(simm);
+                w.op(0x49); // lt_u
+            }),
+            0x0C => self.store_gpr(rt, |w| {
+                w.load_gpr(rs);
+                w.i32_const(uimm);
+                w.op(0x71);
+            }),
+            0x0D => self.store_gpr(rt, |w| {
+                w.load_gpr(rs);
+                w.i32_const(uimm);
+                w.op(0x72);
+            }),
+            0x0E => self.store_gpr(rt, |w| {
+                w.load_gpr(rs);
+                w.i32_const(uimm);
+                w.op(0x73);
+            }),
+            0x0F => self.store_gpr(rt, |w| {
+                w.i32_const(((uimm as u32) << 16) as i32);
+            }),
+            0x10 => {
+                // MFC0 c0..c15 and MTC0 c0/c1/c7 (does not touch accumulator)
+                let rd = (instr >> 11) & 31;
+                if rs == 0 {
+                    if rd == 7 {
+                        // SP_SEMAPHORE: returns previous value and sets semaphore = true even if rt == 0.
+                        if rt != 0 {
+                            self.local_get(L_RSP);
+                            self.i32_load8_u(Rsp::OFF_SEMAPHORE);
+                            self.local_set(L_T0);
+                        }
+                        self.local_get(L_RSP);
+                        self.i32_const(1);
+                        self.i32_store8(Rsp::OFF_SEMAPHORE);
+                        if rt != 0 {
+                            self.store_gpr(rt, |w| w.local_get(L_T0));
+                        }
+                    } else if rt != 0 {
+                        match rd {
+                            0 => self.store_gpr(rt, |w| {
+                                w.local_get(L_RSP);
+                                w.i32_load(2, Rsp::OFF_MEM_ADDR);
+                            }),
+                            1 => self.store_gpr(rt, |w| {
+                                w.local_get(L_RSP);
+                                w.i32_load(2, Rsp::OFF_DRAM_ADDR);
+                            }),
+                            2 | 3 => self.store_gpr(rt, |w| {
+                                w.local_get(L_RSP);
+                                w.i32_load(2, Rsp::OFF_DMA_LEN);
+                            }),
+                            4 => self.store_gpr(rt, |w| {
+                                // status | ((dma_remaining != 0) << 2) | ((pending_dir != 0) << 3)
+                                w.local_get(L_RSP);
+                                w.i32_load(2, Rsp::OFF_STATUS);
+                                w.local_get(L_RSP);
+                                w.i32_load(2, Rsp::OFF_DMA_REMAINING);
+                                w.i32_const(0);
+                                w.op(0x47); // ne
+                                w.i32_const(2);
+                                w.op(0x74); // shl 2
+                                w.op(0x72); // or
+                                w.local_get(L_RSP);
+                                w.i32_load(2, Rsp::OFF_PENDING_DIR);
+                                w.i32_const(0);
+                                w.op(0x47); // ne
+                                w.i32_const(3);
+                                w.op(0x74); // shl 3
+                                w.op(0x72); // or
+                            }),
+                            5 => self.store_gpr(rt, |w| {
+                                w.local_get(L_RSP);
+                                w.i32_load(2, Rsp::OFF_PENDING_DIR);
+                                w.i32_const(0);
+                                w.op(0x47);
+                            }),
+                            6 => self.store_gpr(rt, |w| {
+                                w.local_get(L_RSP);
+                                w.i32_load(2, Rsp::OFF_DMA_REMAINING);
+                                w.i32_const(0);
+                                w.op(0x47);
+                            }),
+                            8..=11 => self.store_gpr(rt, |w| {
+                                w.local_get(L_RSP);
+                                w.i32_load(2, Rsp::OFF_DPC_REGS + (rd - 8) * 4);
+                            }),
+                            12..=15 => self.store_gpr(rt, |w| {
+                                w.i32_const(0);
+                            }),
+                            _ => self.call_helper(instr),
+                        }
+                    }
+                } else if rs == 4 {
+                    match rd {
+                        0 => {
+                            self.local_get(L_RSP);
+                            self.load_gpr(rt);
+                            self.i32_const(0x1FF8);
+                            self.op(0x71); // i32.and
+                            self.i32_store(2, Rsp::OFF_LATCH_MEM_ADDR);
+                        }
+                        1 => {
+                            self.local_get(L_RSP);
+                            self.load_gpr(rt);
+                            self.i32_const(0x00FF_FFF8);
+                            self.op(0x71); // i32.and
+                            self.i32_store(2, Rsp::OFF_LATCH_DRAM_ADDR);
+                        }
+                        7 => {
+                            self.local_get(L_RSP);
+                            self.i32_const(0);
+                            self.i32_store8(Rsp::OFF_SEMAPHORE);
+                        }
+                        _ => self.call_helper(instr),
+                    }
+                } else {
+                    self.call_helper(instr);
+                }
+            }
+            0x12 => {
+                if instr & (1 << 25) != 0 {
+                    self.emit_vector_op(instr, dead_vd, dead_accl, dead_acchm, vco_zero, accl_zero);
+                } else {
+                    // MFC2 / CFC2 / MTC2 / CTC2 (does not touch accumulator)
+                    let mv = (instr >> 21) & 31;
+                    let rd = ((instr >> 11) & 31) as usize;
+                    let e = ((instr >> 7) & 15) as usize;
+                    let vpr_base = Rsp::OFF_VPR + (rd as u32) * 16;
+                    match mv {
+                        0 => {
+                            // MFC2 rt, rd[e]
+                            if rt != 0 {
+                                let cached = if (e & 1) == 0 {
+                                    self.vcache_find(rd)
+                                } else {
+                                    self.vcache_flush_one(rd);
+                                    None
+                                };
+                                self.store_gpr(rt, |w| {
+                                    if let Some(loc) = cached {
+                                        w.local_get(loc);
+                                        w.simd(0x18); // i16x8.extract_lane_s
+                                        w.op((e >> 1) as u8);
+                                    } else if (e & 1) == 0 {
+                                        w.local_get(L_RSP);
+                                        w.i32_load16_s(1, vpr_base + (e as u32));
+                                    } else {
+                                        let b0 = (e ^ 1) as u32;
+                                        let b1 = (((e + 1) & 15) ^ 1) as u32;
+                                        w.local_get(L_RSP);
+                                        w.i32_load8_u(vpr_base + b0);
+                                        w.i32_const(8);
+                                        w.op(0x74);
+                                        w.local_get(L_RSP);
+                                        w.i32_load8_u(vpr_base + b1);
+                                        w.op(0x72);
+                                        w.i32_const(16);
+                                        w.op(0x74);
+                                        w.i32_const(16);
+                                        w.op(0x75);
+                                    }
+                                });
+                            }
+                        }
+                        2 => {
+                            // CFC2 rt, rd (0=vco, 1=vcc, 2=vce)
+                            if rt != 0 {
+                                match rd {
+                                    0 => self.store_gpr(rt, |w| {
+                                        w.local_get(L_RSP);
+                                        w.i32_load16_s(1, Rsp::OFF_VCO);
+                                    }),
+                                    1 => self.store_gpr(rt, |w| {
+                                        w.local_get(L_RSP);
+                                        w.i32_load16_s(1, Rsp::OFF_VCC);
+                                    }),
+                                    2 => self.store_gpr(rt, |w| {
+                                        w.local_get(L_RSP);
+                                        w.i32_load8_u(Rsp::OFF_VCE);
+                                    }),
+                                    _ => self.call_helper(instr),
+                                }
+                            }
+                        }
+                        4 => {
+                            // MTC2 rt, rd[e]
+                            self.vcache_flush_one(rd);
+                            if (e & 1) == 0 {
+                                self.local_get(L_RSP);
+                                self.load_gpr(rt);
+                                self.i32_store16(1, vpr_base + (e as u32));
+                            } else {
+                                self.load_gpr(rt);
+                                self.local_set(L_T0);
+                                self.local_get(L_RSP);
+                                self.local_get(L_T0);
+                                self.i32_const(8);
+                                self.op(0x76);
+                                self.i32_store8(vpr_base + ((e ^ 1) as u32));
+                                if e != 15 {
+                                    self.local_get(L_RSP);
+                                    self.local_get(L_T0);
+                                    self.i32_store8(vpr_base + (((e + 1) ^ 1) as u32));
+                                }
+                            }
+                            self.vcache_invalidate(rd);
+                        }
+                        6 => {
+                            // CTC2 rt, rd (0=vco, 1=vcc, 2=vce)
+                            match rd {
+                                0 => {
+                                    self.local_get(L_RSP);
+                                    self.load_gpr(rt);
+                                    self.i32_store16(1, Rsp::OFF_VCO);
+                                }
+                                1 => {
+                                    self.local_get(L_RSP);
+                                    self.load_gpr(rt);
+                                    self.i32_store16(1, Rsp::OFF_VCC);
+                                }
+                                2 => {
+                                    self.local_get(L_RSP);
+                                    self.load_gpr(rt);
+                                    self.i32_store8(Rsp::OFF_VCE);
+                                }
+                                _ => self.call_helper(instr),
+                            }
+                        }
+                        _ => {
+                            self.vcache_flush_all();
+                            self.call_helper(instr);
+                            self.vcache_clear();
+                        }
+                    }
+                }
+            }
+            0x20 => {
+                // LB
+                if rt != 0 {
+                    self.emit_dmem_addr(rs, simm);
+                    self.store_gpr(rt, |w| {
+                        w.local_get(L_DMEM);
+                        w.local_get(L_T0);
+                        w.op(0x6A);
+                        w.i32_load8_s(0);
+                    });
+                }
+            }
+            0x24 => {
+                // LBU
+                if rt != 0 {
+                    self.emit_dmem_addr(rs, simm);
+                    self.store_gpr(rt, |w| {
+                        w.local_get(L_DMEM);
+                        w.local_get(L_T0);
+                        w.op(0x6A);
+                        w.i32_load8_u(0);
+                    });
+                }
+            }
+            0x21 | 0x25 => {
+                // LH / LHU: single 16-bit load + byte-swap for non-wrapping da <= 4094.
+                if rt != 0 {
+                    let signed = op == 0x21;
+                    self.emit_dmem_addr(rs, simm);
+                    self.store_gpr(rt, |w| {
+                        w.local_get(L_T0);
+                        w.i32_const(4094);
+                        w.op(0x4D); // le_u
+                        w.op(0x04);
+                        w.op(0x7F); // if (result i32)
+                        w.local_get(L_DMEM);
+                        w.local_get(L_T0);
+                        w.op(0x6A);
+                        w.i32_load16_u(0, 0);
+                        w.local_tee(L_T1);
+                        if signed {
+                            w.i32_const(24);
+                            w.op(0x74); // shl 24
+                            w.i32_const(16);
+                            w.op(0x75); // shr_s 16
+                        } else {
+                            w.i32_const(0xFF);
+                            w.op(0x71);
+                            w.i32_const(8);
+                            w.op(0x74);
+                        }
+                        w.local_get(L_T1);
+                        w.i32_const(8);
+                        w.op(0x76); // shr_u 8
+                        w.op(0x72); // or
+                        w.op(0x05); // else da == 4095 wrap
+                        w.local_get(L_DMEM);
+                        w.i32_load8_u(4095);
+                        w.i32_const(8);
+                        w.op(0x74);
+                        w.local_get(L_DMEM);
+                        w.i32_load8_u(0);
+                        w.op(0x72);
+                        if signed {
+                            w.i32_const(16);
+                            w.op(0x74);
+                            w.i32_const(16);
+                            w.op(0x75);
+                        }
+                        w.op(0x0B);
+                    });
+                }
+            }
+            0x23 => {
+                // LW
+                if rt != 0 {
+                    self.emit_dmem_addr(rs, simm);
+                    let mut_slot = self.gcache_mut_find(rt);
+                    let slot_opt = if mut_slot.is_some() {
+                        mut_slot
+                    } else if self.gcache_want(rt) {
+                        Some(self.gcache_alloc(rt))
+                    } else {
+                        self.gcache_invalidate(rt);
+                        None
+                    };
+                    let gpr_off = Rsp::OFF_GPR + (rt as u32) * 4;
+                    self.local_get(L_T0);
+                    self.i32_const(4092);
+                    self.op(0x4D); // le_u
+                    self.op(0x04);
+                    self.op(0x40); // void
+                    // Fast non-wrapping 4-byte load + bswap32
+                    self.local_get(L_DMEM);
+                    self.local_get(L_T0);
+                    self.op(0x6A);
+                    self.i32_load(0, 0);
+                    self.local_set(L_T1);
+                    if let Some(slot) = mut_slot {
+                        self.emit_bswap32_local(L_T1);
+                        self.local_set(slot);
+                    } else {
+                        self.local_get(L_RSP);
+                        self.emit_bswap32_local(L_T1);
+                        if let Some(slot) = slot_opt {
+                            self.local_tee(slot);
+                        }
+                        self.i32_store(2, gpr_off);
+                    }
+                    self.op(0x05); // else rare wrap
+                    self.call_helper(instr);
+                    if mut_slot.is_none() {
+                        if let Some(slot) = slot_opt {
+                            self.local_get(L_RSP);
+                            self.i32_load(2, gpr_off);
+                            self.local_set(slot);
+                        }
+                    }
+                    self.op(0x0B);
+                }
+            }
+            0x28 => {
+                // SB
+                self.emit_dmem_addr(rs, simm);
+                self.local_get(L_DMEM);
+                self.local_get(L_T0);
+                self.op(0x6A);
+                self.load_gpr(rt);
+                self.i32_store8(0);
+            }
+            0x29 => {
+                // SH: single 16-bit byte-swapped store for non-wrapping da <= 4094.
+                self.emit_dmem_addr(rs, simm);
+                self.load_gpr(rt);
+                self.local_set(L_T1);
+                self.local_get(L_T0);
+                self.i32_const(4094);
+                self.op(0x4D); // le_u
+                self.op(0x04);
+                self.op(0x40);
+                self.local_get(L_DMEM);
+                self.local_get(L_T0);
+                self.op(0x6A);
+                self.local_get(L_T1);
+                self.i32_const(8);
+                self.op(0x74);
+                self.local_get(L_T1);
+                self.i32_const(8);
+                self.op(0x76);
+                self.i32_const(0xFF);
+                self.op(0x71);
+                self.op(0x72);
+                self.i32_store16(0, 0);
+                self.op(0x05); // else da == 4095 wrap
+                self.local_get(L_DMEM);
+                self.local_get(L_T1);
+                self.i32_const(8);
+                self.op(0x76);
+                self.i32_store8(4095);
+                self.local_get(L_DMEM);
+                self.local_get(L_T1);
+                self.i32_store8(0);
+                self.op(0x0B);
+            }
+            0x2B => {
+                // SW
+                self.emit_dmem_addr(rs, simm);
+                self.load_gpr(rt);
+                self.local_set(L_T1);
+                self.local_get(L_T0);
+                self.i32_const(4092);
+                self.op(0x4D); // le_u
+                self.op(0x04);
+                self.op(0x40);
+                self.local_get(L_DMEM);
+                self.local_get(L_T0);
+                self.op(0x6A);
+                self.emit_bswap32_local(L_T1);
+                self.i32_store(0, 0);
+                self.op(0x05);
+                self.call_helper(instr);
+                self.op(0x0B);
+            }
+            0x32 => self.emit_lwc2(instr),
+            0x3A => self.emit_swc2(instr),
+            _ => {}
+        }
+    }
+
+    fn emit_lwc2(&mut self, instr: u32) {
+        let rs = ((instr >> 21) & 31) as usize;
+        let vt = ((instr >> 16) & 31) as usize;
+        let lop = (instr >> 11) & 31;
+        let e = ((instr >> 7) & 15) as usize;
+        let off = (instr as i32) << 25 >> 25;
+        let size = match lop {
+            0 => 1,
+            1 => 2,
+            2 => 4,
+            3 | 6 | 7 => 8,
+            _ => 16,
+        };
+        let byte_off = off.wrapping_mul(size);
+
+        if lop == 4 && e == 0 {
+            // LQV fast path: aligned 16B load, plus inline SIMD unaligned merge for da <= 4080.
+            let mask_ptr = crate::rsp::lqv_mask_table_ptr();
+            let vpr_off = Rsp::OFF_VPR + (vt as u32) * 16;
+            let mut_slot = self.vcache_mut_find(vt);
+            if mut_slot.is_none() {
+                self.vcache_flush_one(vt);
+            }
+            let old_slot = mut_slot.or_else(|| self.vcache_find(vt));
+            let defer = mut_slot.is_some() || self.vcache_can_defer(vt);
+            let slot_opt = if let Some(slot) = mut_slot {
+                Some(slot)
+            } else if defer {
+                Some(self.vcache_alloc_inner(vt, true))
+            } else if self.vcache_want(vt) {
+                Some(self.vcache_alloc(vt))
+            } else {
+                self.vcache_invalidate(vt);
+                None
+            };
+            self.emit_dmem_addr(rs, byte_off);
+            self.local_get(L_T0);
+            self.i32_const(15);
+            self.op(0x71);
+            self.local_tee(L_T1);
+            self.op(0x45); // eqz (16-byte aligned)
+            self.op(0x04);
+            self.op(0x40);
+            if !defer {
+                self.local_get(L_RSP);
+            }
+            self.local_get(L_DMEM);
+            self.local_get(L_T0);
+            self.op(0x6A);
+            self.v128_load(0, 0);
+            self.local_tee(L_VS);
+            self.local_get(L_VS);
+            self.i8x16_shuffle(SHUF_BSWAP16);
+            if defer {
+                self.local_set(slot_opt.unwrap());
+            } else {
+                if let Some(slot) = slot_opt {
+                    self.local_tee(slot);
+                }
+                self.v128_store(2, vpr_off);
+            }
+            self.op(0x05);
+            self.local_get(L_T0);
+            self.i32_const(4080);
+            self.op(0x4D); // le_u
+            self.op(0x04);
+            self.op(0x40);
+            // Inline unaligned LQV: merge dmem[da..da+16-m] over big-endian vpr[vt]
+            if !defer {
+                self.local_get(L_RSP);
+            }
+            self.local_get(L_DMEM);
+            self.local_get(L_T0);
+            self.op(0x6A);
+            self.v128_load(0, 0); // dmem bytes (big-endian order)
+            if let Some(os) = old_slot {
+                self.local_get(os);
+            } else {
+                self.local_get(L_RSP);
+                self.v128_load(2, vpr_off);
+            }
+            self.local_tee(L_VT);
+            self.local_get(L_VT);
+            self.i8x16_shuffle(SHUF_BSWAP16); // current vpr bytes (big-endian order)
+            self.local_get(L_T1);
+            self.i32_const(4);
+            self.op(0x74); // m << 4
+            self.v128_load(4, mask_ptr);
+            self.simd(0x52); // v128.bitselect(dmem, old_vpr, mask)
+            self.local_tee(L_VS);
+            self.local_get(L_VS);
+            self.i8x16_shuffle(SHUF_BSWAP16);
+            if defer {
+                self.local_set(slot_opt.unwrap());
+            } else {
+                if let Some(slot) = slot_opt {
+                    self.local_tee(slot);
+                }
+                self.v128_store(2, vpr_off);
+            }
+            self.op(0x05);
+            self.call_helper(instr);
+            if mut_slot.is_none() {
+                if let Some(slot) = slot_opt {
+                    self.local_get(L_RSP);
+                    self.v128_load(2, vpr_off);
+                    self.local_set(slot);
+                }
+            }
+            self.op(0x0B);
+            self.op(0x0B);
+        } else if lop == 5 && e == 0 {
+            // LRV (e == 0): 100% inline SIMD for all 4096 DMEM addresses (aligned = no-op).
+            let mask_ptr = crate::rsp::lqv_mask_table_ptr();
+            let swiz_ptr = crate::rsp::lrv_swiz_table_ptr();
+            let vpr_off = Rsp::OFF_VPR + (vt as u32) * 16;
+            self.vcache_flush_one(vt);
+            self.emit_dmem_addr(rs, byte_off);
+            self.local_get(L_T0);
+            self.i32_const(15);
+            self.op(0x71);
+            self.local_tee(L_T1);
+            self.op(0x04); // if misalign != 0
+            self.op(0x40);
+            self.local_get(L_T1);
+            self.i32_const(4);
+            self.op(0x74);
+            self.local_set(L_T2); // m << 4
+            self.local_get(L_RSP);
+            // old vpr in big-endian byte order
+            self.load_vpr_noalloc(vt);
+            self.local_tee(L_VT);
+            self.local_get(L_VT);
+            self.i8x16_shuffle(SHUF_BSWAP16);
+            // loaded dmem[da & !15] swizzled into lanes (16-m)..16
+            self.local_get(L_DMEM);
+            self.local_get(L_T0);
+            self.i32_const(!15i32);
+            self.op(0x71);
+            self.op(0x6A);
+            self.v128_load(0, 0);
+            self.local_get(L_T2);
+            self.v128_load(4, swiz_ptr);
+            self.simd(0x0E); // i8x16.swizzle
+            // mask: 0xFF for 0..(16-m) (keep old vpr), 0x00 for (16-m)..16 (take swizzled dmem)
+            self.local_get(L_T2);
+            self.v128_load(4, mask_ptr);
+            self.simd(0x52); // v128.bitselect(old_vpr, swizzled, mask)
+            self.local_tee(L_VS);
+            self.local_get(L_VS);
+            self.i8x16_shuffle(SHUF_BSWAP16);
+            self.v128_store(2, vpr_off);
+            self.op(0x0B);
+            self.vcache_invalidate(vt);
+        } else if lop == 3 && (e & 1) == 0 && e <= 8 {
+            // LDV fast path when da <= 4088
+            let lane_byte = (e as u32).min(8);
+            let mut_loc = if lane_byte == 0 || lane_byte == 8 {
+                self.vcache_mut_find(vt)
+            } else {
+                None
+            };
+            if let Some(loc) = mut_loc {
+                self.emit_dmem_addr(rs, byte_off);
+                self.local_get(L_T0);
+                self.i32_const(4088);
+                self.op(0x4D);
+                self.op(0x04);
+                self.op(0x40);
+                self.local_get(L_DMEM);
+                self.local_get(L_T0);
+                self.op(0x6A);
+                self.v128_load64_zero(0, 0);
+                self.local_tee(L_VS);
+                self.local_get(L_VS);
+                self.i8x16_shuffle(SHUF_BSWAP16);
+                if lane_byte == 0 {
+                    self.local_get(loc);
+                    self.i8x16_shuffle([0, 1, 2, 3, 4, 5, 6, 7, 24, 25, 26, 27, 28, 29, 30, 31]);
+                } else {
+                    self.local_set(L_VS);
+                    self.local_get(loc);
+                    self.local_get(L_VS);
+                    self.i8x16_shuffle([0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23]);
+                }
+                self.local_set(loc);
+                self.op(0x05);
+                self.call_helper(instr);
+                self.op(0x0B);
+            } else {
+                self.vcache_flush_one(vt);
+                self.emit_dmem_addr(rs, byte_off);
+                self.local_get(L_T0);
+                self.i32_const(4088);
+                self.op(0x4D);
+                self.op(0x04);
+                self.op(0x40);
+                self.local_get(L_RSP);
+                self.local_get(L_DMEM);
+                self.local_get(L_T0);
+                self.op(0x6A);
+                self.v128_load64_zero(0, 0);
+                self.local_tee(L_VS);
+                self.local_get(L_VS);
+                self.i8x16_shuffle(SHUF_BSWAP16);
+                self.v128_store64_lane0(1, Rsp::OFF_VPR + (vt as u32) * 16 + lane_byte);
+                self.op(0x05);
+                self.call_helper(instr);
+                self.op(0x0B);
+                self.vcache_invalidate(vt);
+            }
+        } else if lop == 2 && (e & 1) == 0 && e <= 12 {
+            // LLV fast path when da <= 4092
+            let lane_byte = (e as u32).min(12);
+            self.vcache_flush_one(vt);
+            self.emit_dmem_addr(rs, byte_off);
+            self.local_get(L_T0);
+            self.i32_const(4092);
+            self.op(0x4D);
+            self.op(0x04);
+            self.op(0x40);
+            // vpr[vt][lane] = be16(dmem[da..da+2]), vpr[vt][lane+1] = be16(dmem[da+2..da+4])
+            self.local_get(L_DMEM);
+            self.local_get(L_T0);
+            self.op(0x6A);
+            self.i32_load(0, 0);
+            self.local_set(L_T1);
+            // Swap bytes within each 16-bit halfword: ((x & 0x00FF00FF) << 8) | ((x >> 8) & 0x00FF00FF)
+            self.local_get(L_RSP);
+            self.local_get(L_T1);
+            self.i32_const(0x00FF_00FF);
+            self.op(0x71);
+            self.i32_const(8);
+            self.op(0x74);
+            self.local_get(L_T1);
+            self.i32_const(8);
+            self.op(0x76);
+            self.i32_const(0x00FF_00FF);
+            self.op(0x71);
+            self.op(0x72);
+            self.i32_store(1, Rsp::OFF_VPR + (vt as u32) * 16 + lane_byte);
+            self.op(0x05);
+            self.call_helper(instr);
+            self.op(0x0B);
+            self.vcache_invalidate(vt);
+        } else if lop == 1 && (e & 1) == 0 && e <= 14 {
+            // LSV fast path when da <= 4094
+            let lane_byte = (e as u32) & 14;
+            self.vcache_flush_one(vt);
+            self.emit_dmem_addr(rs, byte_off);
+            self.local_get(L_T0);
+            self.i32_const(4094);
+            self.op(0x4D);
+            self.op(0x04);
+            self.op(0x40);
+            self.local_get(L_DMEM);
+            self.local_get(L_T0);
+            self.op(0x6A);
+            self.i32_load16_u(0, 0);
+            self.local_set(L_T1);
+            self.local_get(L_RSP);
+            self.local_get(L_T1);
+            self.i32_const(8);
+            self.op(0x74);
+            self.local_get(L_T1);
+            self.i32_const(8);
+            self.op(0x76);
+            self.op(0x72);
+            self.i32_store16(1, Rsp::OFF_VPR + (vt as u32) * 16 + lane_byte);
+            self.op(0x05);
+            self.call_helper(instr);
+            self.op(0x0B);
+            self.vcache_invalidate(vt);
+        } else if (lop == 6 || lop == 7) && e == 0 {
+            // LPV (<< 8) / LUV (<< 7) fast path for ANY alignment when da <= 4088:
+            // with e == 0, (da & 7) + i <= 14 < 16 so (da & !7) + (((da & 7) + i) & 15) == da + i.
+            let shift = if lop == 6 { 8 } else { 7 };
+            let vpr_off = Rsp::OFF_VPR + (vt as u32) * 16;
+            let mut_slot = self.vcache_mut_find(vt);
+            let slot_opt = if let Some(slot) = mut_slot {
+                Some(slot)
+            } else if self.vcache_want(vt) {
+                Some(self.vcache_alloc(vt))
+            } else {
+                self.vcache_invalidate(vt);
+                None
+            };
+            self.emit_dmem_addr(rs, byte_off);
+            self.local_get(L_T0);
+            self.i32_const(4088);
+            self.op(0x4D); // le_u
+            self.op(0x04);
+            self.op(0x40);
+            if mut_slot.is_none() {
+                self.local_get(L_RSP);
+            }
+            self.local_get(L_DMEM);
+            self.local_get(L_T0);
+            self.op(0x6A);
+            self.simd(0x02); // v128.load8x8_u
+            self.memarg(0, 0);
+            self.i32_const(shift);
+            self.simd(0x8B); // i16x8.shl
+            if let Some(slot) = mut_slot {
+                self.local_set(slot);
+            } else {
+                if let Some(slot) = slot_opt {
+                    self.local_tee(slot);
+                }
+                self.v128_store(2, vpr_off);
+            }
+            self.op(0x05);
+            self.call_helper(instr);
+            if mut_slot.is_none() {
+                if let Some(slot) = slot_opt {
+                    self.local_get(L_RSP);
+                    self.v128_load(2, vpr_off);
+                    self.local_set(slot);
+                }
+            }
+            self.op(0x0B);
+        } else if lop == 0 {
+            // LBV: single byte into vbyte(vt, e)
+            self.vcache_flush_one(vt);
+            self.emit_dmem_addr(rs, byte_off);
+            self.local_get(L_RSP);
+            self.local_get(L_DMEM);
+            self.local_get(L_T0);
+            self.op(0x6A);
+            self.i32_load8_u(0);
+            self.i32_store8(Rsp::OFF_VPR + (vt as u32) * 16 + ((e ^ 1) as u32));
+            self.vcache_invalidate(vt);
+        } else {
+            self.vcache_flush_all();
+            self.call_helper(instr);
+            self.vcache_clear();
+        }
+    }
+
+    fn emit_swc2(&mut self, instr: u32) {
+        let rs = ((instr >> 21) & 31) as usize;
+        let vt = ((instr >> 16) & 31) as usize;
+        let sop = (instr >> 11) & 31;
+        let e = ((instr >> 7) & 15) as usize;
+        let off = (instr as i32) << 25 >> 25;
+        let size = match sop {
+            0 => 1,
+            1 => 2,
+            2 => 4,
+            3 | 6 | 7 => 8,
+            _ => 16,
+        };
+        let byte_off = off.wrapping_mul(size);
+
+        if sop == 4 && e == 0 {
+            // SQV fast path: aligned 16B store, plus inline SIMD unaligned merge for da <= 4080.
+            let mask_ptr = crate::rsp::lqv_mask_table_ptr();
+            self.emit_dmem_addr(rs, byte_off);
+            self.local_get(L_T0);
+            self.i32_const(15);
+            self.op(0x71);
+            self.local_tee(L_T1);
+            self.op(0x45); // eqz
+            self.op(0x04);
+            self.op(0x40);
+            self.local_get(L_DMEM);
+            self.local_get(L_T0);
+            self.op(0x6A);
+            self.load_vpr_noalloc(vt);
+            self.local_tee(L_VS);
+            self.local_get(L_VS);
+            self.i8x16_shuffle(SHUF_BSWAP16);
+            self.v128_store(0, 0);
+            self.op(0x05);
+            self.local_get(L_T0);
+            self.i32_const(4080);
+            self.op(0x4D); // le_u
+            self.op(0x04);
+            self.op(0x40);
+            self.local_get(L_DMEM);
+            self.local_get(L_T0);
+            self.op(0x6A);
+            self.local_tee(L_T2); // dmem + da
+            self.load_vpr_noalloc(vt);
+            self.local_tee(L_VS);
+            self.local_get(L_VS);
+            self.i8x16_shuffle(SHUF_BSWAP16); // new vpr bytes (big-endian)
+            self.local_get(L_T2);
+            self.v128_load(0, 0); // old dmem bytes
+            self.local_get(L_T1);
+            self.i32_const(4);
+            self.op(0x74); // m << 4
+            self.v128_load(4, mask_ptr);
+            self.simd(0x52); // v128.bitselect(vpr_be, old_dmem, mask)
+            self.v128_store(0, 0);
+            self.op(0x05);
+            self.vcache_spill_cold_one(vt);
+            self.call_helper(instr);
+            self.op(0x0B);
+            self.op(0x0B);
+        } else if sop == 5 && e == 0 {
+            // SRV (e == 0): 100% inline SIMD for all 4096 DMEM addresses (aligned = no-op).
+            let mask_ptr = crate::rsp::lqv_mask_table_ptr();
+            let swiz_ptr = crate::rsp::srv_swiz_table_ptr();
+            self.emit_dmem_addr(rs, byte_off);
+            self.local_get(L_T0);
+            self.i32_const(15);
+            self.op(0x71);
+            self.local_tee(L_T1);
+            self.op(0x04); // if misalign != 0
+            self.op(0x40);
+            self.local_get(L_T1);
+            self.i32_const(4);
+            self.op(0x74);
+            self.local_set(L_T2); // m << 4
+            self.local_get(L_DMEM);
+            self.local_get(L_T0);
+            self.i32_const(!15i32);
+            self.op(0x71);
+            self.op(0x6A);
+            self.local_tee(L_T0); // dmem + (da & !15)
+            // vpr_be swizzled so bytes (16-m)..16 sit in lanes 0..m
+            self.load_vpr_noalloc(vt);
+            self.local_tee(L_VS);
+            self.local_get(L_VS);
+            self.i8x16_shuffle(SHUF_BSWAP16);
+            self.local_get(L_T2);
+            self.v128_load(4, swiz_ptr);
+            self.simd(0x0E); // i8x16.swizzle
+            // old dmem[da & !15]
+            self.local_get(L_T0);
+            self.v128_load(0, 0);
+            // mask: row (16 - m) has 0xFF in lanes 0..m, 0x00 in lanes m..16
+            self.i32_const(256);
+            self.local_get(L_T2);
+            self.op(0x6B); // 256 - (m << 4) = (16 - m) << 4
+            self.v128_load(4, mask_ptr);
+            self.simd(0x52); // v128.bitselect(swizzled_vpr, old_dmem, mask)
+            self.v128_store(0, 0);
+            self.op(0x0B);
+        } else if sop == 3 && (e & 1) == 0 && e <= 8 {
+            // SDV fast path when da <= 4088 (uses SHUF_BSWAP16 -> single ARM64 REV16)
+            let lane_byte = (e as u32).min(8);
+            let cached = if lane_byte == 0 || lane_byte == 8 {
+                self.vcache_find(vt)
+            } else {
+                self.vcache_flush_one(vt);
+                None
+            };
+            self.emit_dmem_addr(rs, byte_off);
+            self.local_get(L_T0);
+            self.i32_const(4088);
+            self.op(0x4D);
+            self.op(0x04);
+            self.op(0x40);
+            self.local_get(L_DMEM);
+            self.local_get(L_T0);
+            self.op(0x6A);
+            if let Some(loc) = cached {
+                self.local_get(loc);
+                self.local_get(loc);
+                self.i8x16_shuffle(SHUF_BSWAP16);
+                self.simd(0x5B); // v128.store64_lane
+                self.memarg(0, 0);
+                self.op((lane_byte >> 3) as u8);
+            } else {
+                self.local_get(L_RSP);
+                self.v128_load64_zero(1, Rsp::OFF_VPR + (vt as u32) * 16 + lane_byte);
+                self.local_tee(L_VS);
+                self.local_get(L_VS);
+                self.i8x16_shuffle(SHUF_BSWAP16);
+                self.v128_store64_lane0(0, 0);
+            }
+            self.op(0x05);
+            self.vcache_spill_cold_one(vt);
+            self.call_helper(instr);
+            self.op(0x0B);
+        } else if sop == 2 && (e & 1) == 0 && e <= 12 {
+            // SLV fast path when da <= 4092
+            let lane_byte = (e as u32).min(12);
+            let cached = if (lane_byte & 3) == 0 {
+                self.vcache_find(vt)
+            } else {
+                self.vcache_flush_one(vt);
+                None
+            };
+            self.emit_dmem_addr(rs, byte_off);
+            self.local_get(L_T0);
+            self.i32_const(4092);
+            self.op(0x4D);
+            self.op(0x04);
+            self.op(0x40);
+            if let Some(loc) = cached {
+                self.local_get(loc);
+                self.simd(0x1B); // i32x4.extract_lane
+                self.op((lane_byte >> 2) as u8);
+            } else {
+                self.local_get(L_RSP);
+                self.i32_load(1, Rsp::OFF_VPR + (vt as u32) * 16 + lane_byte);
+            }
+            self.local_set(L_T1);
+            self.local_get(L_DMEM);
+            self.local_get(L_T0);
+            self.op(0x6A);
+            self.local_get(L_T1);
+            self.i32_const(0x00FF_00FF);
+            self.op(0x71);
+            self.i32_const(8);
+            self.op(0x74);
+            self.local_get(L_T1);
+            self.i32_const(8);
+            self.op(0x76);
+            self.i32_const(0x00FF_00FF);
+            self.op(0x71);
+            self.op(0x72);
+            self.i32_store(0, 0);
+            self.op(0x05);
+            self.vcache_spill_cold_one(vt);
+            self.call_helper(instr);
+            self.op(0x0B);
+        } else if sop == 1 && (e & 1) == 0 && e <= 14 {
+            // SSV fast path when da <= 4094
+            let lane_byte = (e as u32) & 14;
+            let cached = self.vcache_find(vt);
+            self.emit_dmem_addr(rs, byte_off);
+            self.local_get(L_T0);
+            self.i32_const(4094);
+            self.op(0x4D);
+            self.op(0x04);
+            self.op(0x40);
+            if let Some(loc) = cached {
+                self.local_get(loc);
+                self.simd(0x19); // i16x8.extract_lane_u
+                self.op((lane_byte >> 1) as u8);
+            } else {
+                self.local_get(L_RSP);
+                self.i32_load16_u(1, Rsp::OFF_VPR + (vt as u32) * 16 + lane_byte);
+            }
+            self.local_set(L_T1);
+            self.local_get(L_DMEM);
+            self.local_get(L_T0);
+            self.op(0x6A);
+            self.local_get(L_T1);
+            self.i32_const(8);
+            self.op(0x74);
+            self.local_get(L_T1);
+            self.i32_const(8);
+            self.op(0x76);
+            self.op(0x72);
+            self.i32_store16(0, 0);
+            self.op(0x05);
+            self.vcache_spill_cold_one(vt);
+            self.call_helper(instr);
+            self.op(0x0B);
+        } else if (sop == 6 || sop == 7) && e == 0 {
+            // SPV (>> 8) / SUV (>> 7) fast path when da <= 4088.
+            let shift = if sop == 6 { 8 } else { 7 };
+            self.emit_dmem_addr(rs, byte_off);
+            self.local_get(L_T0);
+            self.i32_const(4088);
+            self.op(0x4D); // le_u
+            self.op(0x04);
+            self.op(0x40);
+            self.local_get(L_DMEM);
+            self.local_get(L_T0);
+            self.op(0x6A);
+            self.load_vpr_noalloc(vt);
+            self.i32_const(shift);
+            self.simd(0x8D); // i16x8.shr_u
+            if sop == 7 {
+                self.i16x8_splat_const(0x00FF);
+                self.simd(0x4E); // v128.and -> 0..=255
+            }
+            self.local_tee(L_VS);
+            self.local_get(L_VS);
+            self.simd(0x66); // i8x16.narrow_i16x8_u
+            self.v128_store64_lane0(0, 0);
+            self.op(0x05);
+            self.vcache_spill_cold_one(vt);
+            self.call_helper(instr);
+            self.op(0x0B);
+        } else if sop == 0 {
+            // SBV: single byte from vbyte(vt, e)
+            self.vcache_flush_one(vt);
+            self.emit_dmem_addr(rs, byte_off);
+            self.local_get(L_DMEM);
+            self.local_get(L_T0);
+            self.op(0x6A);
+            self.local_get(L_RSP);
+            self.i32_load8_u(Rsp::OFF_VPR + (vt as u32) * 16 + ((e ^ 1) as u32));
+            self.i32_store8(0);
+        } else {
+            self.vcache_flush_all();
+            self.call_helper(instr);
+        }
+    }
+
+    fn emit_vector_op(
+        &mut self,
+        instr: u32,
+        dead_vd: bool,
+        dead_accl: bool,
+        dead_acchm: bool,
+        vco_zero: bool,
+        accl_zero: bool,
+    ) {
+        let funct = instr & 63;
+        let e = ((instr >> 21) & 15) as usize;
+        let vt = ((instr >> 16) & 31) as usize;
+        let vs = ((instr >> 11) & 31) as usize;
+        let vd = ((instr >> 6) & 31) as usize;
+        let vd_off = Rsp::OFF_VPR + (vd as u32) * 16;
+
+        match funct {
+            0x37 | 0x3F => {} // VNOP / VNULL
+            0x1D => {
+                // VSAR
+                self.local_get(L_RSP);
+                match e {
+                    8 => {
+                        self.local_get(L_ACC0);
+                        self.local_get(L_ACC1);
+                        self.i8x16_shuffle(SHUF_PACK_HI16);
+                    }
+                    9 => {
+                        self.local_get(L_ACC0);
+                        self.local_get(L_ACC1);
+                        self.i8x16_shuffle(SHUF_PACK_LO16);
+                    }
+                    10 => {
+                        self.local_get(L_ACCL);
+                    }
+                    _ => {
+                        self.v128_const([0; 16]);
+                    }
+                }
+                self.store_vpr_tos(vd);
+            }
+            0x33 => {
+                // VMOV vd[de], vt[e]
+                let de = vs & 7;
+                if dead_accl {
+                    let se = if e < 2 {
+                        de
+                    } else if e < 4 {
+                        (de & 6) | (e & 1)
+                    } else if e < 8 {
+                        (de & 4) | (e & 3)
+                    } else {
+                        e & 7
+                    };
+                    if let Some(loc) = self.vcache_find(vt) {
+                        self.local_get(loc);
+                        self.simd(0x19); // i16x8.extract_lane_u
+                        self.op(se as u8);
+                    } else {
+                        self.local_get(L_RSP);
+                        self.i32_load16_u(1, Rsp::OFF_VPR + (vt as u32) * 16 + (se as u32) * 2);
+                    }
+                    self.local_set(L_T0);
+                    self.vcache_flush_one(vd);
+                    self.local_get(L_RSP);
+                    self.local_get(L_T0);
+                    self.i32_store16(1, vd_off + (de as u32) * 2);
+                } else {
+                    self.load_vte(vt, e);
+                    self.local_tee(L_ACCL);
+                    self.simd(0x19); // i16x8.extract_lane_u
+                    self.op(de as u8);
+                    self.local_set(L_T0);
+                    self.vcache_flush_one(vd);
+                    self.local_get(L_RSP);
+                    self.local_get(L_T0);
+                    self.i32_store16(1, vd_off + (de as u32) * 2);
+                }
+                self.vcache_invalidate(vd);
+            }
+            0x32 | 0x36 => {
+                // VRCPH / VRSQH: store high 16-bit input, read high 16-bit output, set div_dp = 1
+                let de = vs & 7;
+                let se = e & 7;
+                if !dead_accl {
+                    self.load_vte(vt, e);
+                    self.local_set(L_ACCL);
+                }
+                // Read lane BEFORE storing vd[de] (handles vt == vd!)
+                if let Some(loc) = self.vcache_find(vt) {
+                    self.local_get(loc);
+                    self.simd(0x19); // i16x8.extract_lane_u
+                    self.op(se as u8);
+                } else {
+                    self.local_get(L_RSP);
+                    self.i32_load16_u(1, Rsp::OFF_VPR + (vt as u32) * 16 + (se as u32) * 2);
+                }
+                self.i32_const(16);
+                self.op(0x74); // shl 16
+                self.local_set(L_T0);
+
+                self.local_get(L_RSP);
+                self.local_get(L_T0);
+                self.i32_store(2, Rsp::OFF_DIV_IN);
+
+                self.vcache_flush_one(vd);
+                self.local_get(L_RSP);
+                self.local_get(L_RSP);
+                self.i32_load(2, Rsp::OFF_DIV_OUT);
+                self.i32_const(16);
+                self.op(0x76); // shr_u 16
+                self.i32_store16(1, vd_off + (de as u32) * 2);
+
+                self.local_get(L_RSP);
+                self.i32_const(1);
+                self.i32_store8(Rsp::OFF_DIV_DP);
+                self.vcache_invalidate(vd);
+            }
+            0x24 => {
+                // VCL: full inline +simd128 (zero helper call, zero acc_lo spill)
+                self.load_vpr(vs);
+                self.local_set(L_VS);
+                self.load_vte(vt, e);
+                self.local_set(L_VT);
+
+                self.local_get(L_RSP);
+                self.i32_load16_u(1, Rsp::OFF_VCO);
+                self.local_set(L_T0);
+                self.local_get(L_RSP);
+                self.i32_load16_u(1, Rsp::OFF_VCC);
+                self.local_set(L_T1);
+
+                // L_VM0 = sign = mask(vco & 0xFF)
+                self.local_get(L_T0);
+                self.i32_const(0xFF);
+                self.op(0x71);
+                self.emit_mask_from_u8_tos();
+                self.local_set(L_VM0);
+
+                // L_VP0 = ne = mask(vco >> 8)
+                self.local_get(L_T0);
+                self.i32_const(8);
+                self.op(0x76);
+                self.emit_mask_from_u8_tos();
+                self.local_set(L_VP0);
+
+                // L_VP1 = sum = i16x8.add(vs, vt)
+                self.local_get(L_VS);
+                self.local_get(L_VT);
+                self.simd(0x8E);
+                self.local_set(L_VP1);
+
+                // le_calc = bitselect(or(zero_sum, no_carry), and(zero_sum, no_carry), mask(vce))
+                self.local_get(L_VP1);
+                self.i16x8_splat_const(0);
+                self.simd(0x2D); // zero_sum
+                self.local_get(L_VP1);
+                self.local_get(L_VS);
+                self.simd(0x36); // i16x8.ge_u = no_carry
+                self.simd(0x50); // or
+                self.local_get(L_VP1);
+                self.i16x8_splat_const(0);
+                self.simd(0x2D); // zero_sum
+                self.local_get(L_VP1);
+                self.local_get(L_VS);
+                self.simd(0x36); // no_carry
+                self.simd(0x4E); // and
+                self.local_get(L_RSP);
+                self.i32_load8_u(Rsp::OFF_VCE);
+                self.emit_mask_from_u8_tos();
+                self.simd(0x52); // bitselect -> le_calc
+
+                // new_cc_lo = bitselect(le_calc, mask(vcc & 0xFF), andnot(sign, ne)) -> L_VP1
+                self.local_get(L_T1);
+                self.i32_const(0xFF);
+                self.op(0x71);
+                self.emit_mask_from_u8_tos();
+                self.local_get(L_VM0);
+                self.local_get(L_VP0);
+                self.simd(0x4F); // andnot(sign, ne)
+                self.simd(0x52);
+                self.local_set(L_VP1);
+
+                // new_cc_hi = bitselect(ge_u(vs, vt), mask(vcc >> 8), andnot(not(sign), ne)) -> L_VP0
+                self.local_get(L_VS);
+                self.local_get(L_VT);
+                self.simd(0x36); // i16x8.ge_u
+                self.local_get(L_T1);
+                self.i32_const(8);
+                self.op(0x76);
+                self.emit_mask_from_u8_tos();
+                self.local_get(L_VM0);
+                self.simd(0x4D); // not(sign)
+                self.local_get(L_VP0);
+                self.simd(0x4F); // andnot
+                self.simd(0x52);
+                self.local_set(L_VP0);
+
+                // vcc = bitmask(new_cc_lo) | (bitmask(new_cc_hi) << 8)
+                self.local_get(L_RSP);
+                self.local_get(L_VP1);
+                self.simd(0x84);
+                self.local_get(L_VP0);
+                self.simd(0x84);
+                self.i32_const(8);
+                self.op(0x74);
+                self.op(0x72);
+                self.i32_store16(1, Rsp::OFF_VCC);
+
+                // vco = 0, vce = 0
+                self.local_get(L_RSP);
+                self.i32_const(0);
+                self.i32_store16(1, Rsp::OFF_VCO);
+                self.local_get(L_RSP);
+                self.i32_const(0);
+                self.i32_store8(Rsp::OFF_VCE);
+
+                if !dead_vd || !dead_accl {
+                    // out = bitselect(bitselect(neg(vt), vs, new_cc_lo), bitselect(vt, vs, new_cc_hi), sign)
+                    self.local_get(L_VT);
+                    self.simd(0x81); // i16x8.neg
+                    self.local_get(L_VS);
+                    self.local_get(L_VP1);
+                    self.simd(0x52);
+                    self.local_get(L_VT);
+                    self.local_get(L_VS);
+                    self.local_get(L_VP0);
+                    self.simd(0x52);
+                    self.local_get(L_VM0);
+                    self.simd(0x52);
+                    if !dead_accl {
+                        self.local_set(L_ACCL);
+                        if !dead_vd {
+                            self.local_get(L_RSP);
+                            self.local_get(L_ACCL);
+                            self.store_vpr_tos(vd);
+                        } else {
+                            self.vcache_invalidate(vd);
+                        }
+                    } else {
+                        self.local_set(L_VM0);
+                        self.local_get(L_RSP);
+                        self.local_get(L_VM0);
+                        self.store_vpr_tos(vd);
+                    }
+                } else {
+                    self.vcache_invalidate(vd);
+                }
+            }
+            0x25 => {
+                // VCH: full inline +simd128 (zero helper call, zero acc_lo spill)
+                self.load_vpr(vs);
+                self.local_set(L_VS);
+                self.load_vte(vt, e);
+                self.local_set(L_VT);
+
+                // L_VM0 = sign = lt_s(xor(vs, vt), 0)
+                self.local_get(L_VS);
+                self.local_get(L_VT);
+                self.simd(0x51); // xor
+                self.i16x8_splat_const(0);
+                self.simd(0x2F); // lt_s
+                self.local_set(L_VM0);
+
+                // L_VP0 = r_add = add(vs, vt), L_VP1 = r_sub = sub(vs, vt)
+                self.local_get(L_VS);
+                self.local_get(L_VT);
+                self.simd(0x8E);
+                self.local_set(L_VP0);
+                self.local_get(L_VS);
+                self.local_get(L_VT);
+                self.simd(0x91);
+                self.local_set(L_VP1);
+
+                // vce = bitmask(and(sign, eq(r_add, -1)))
+                self.local_get(L_RSP);
+                self.local_get(L_VM0);
+                self.local_get(L_VP0);
+                self.i16x8_splat_const(-1);
+                self.simd(0x2D); // eq
+                self.simd(0x4E); // and
+                self.simd(0x84); // bitmask
+                self.i32_store8(Rsp::OFF_VCE);
+
+                // vco = bitmask(sign) | (bitmask(and(bitselect(ne(r_add,0), ne(r_sub,0), sign), ne(vs, not(vt)))) << 8)
+                self.local_get(L_RSP);
+                self.local_get(L_VM0);
+                self.simd(0x84);
+                self.local_get(L_VP0);
+                self.i16x8_splat_const(0);
+                self.simd(0x2E); // ne(r_add, 0)
+                self.local_get(L_VP1);
+                self.i16x8_splat_const(0);
+                self.simd(0x2E); // ne(r_sub, 0)
+                self.local_get(L_VM0);
+                self.simd(0x52); // bitselect
+                self.local_get(L_VS);
+                self.local_get(L_VT);
+                self.simd(0x4D); // not(vt)
+                self.simd(0x2E); // ne(vs, not(vt))
+                self.simd(0x4E); // and
+                self.simd(0x84); // bitmask
+                self.i32_const(8);
+                self.op(0x74);
+                self.op(0x72);
+                self.i32_store16(1, Rsp::OFF_VCO);
+
+                // L_VP0 = le_s = le_s(r_add, 0), L_VP1 = ge_u = ge_s(r_sub, 0)
+                self.local_get(L_VP0);
+                self.i16x8_splat_const(0);
+                self.simd(0x33); // i16x8.le_s
+                self.local_set(L_VP0);
+                self.local_get(L_VP1);
+                self.i16x8_splat_const(0);
+                self.simd(0x35); // i16x8.ge_s
+                self.local_set(L_VP1);
+
+                if !dead_vd || !dead_accl {
+                    // out = bitselect(bitselect(neg(vt), vs, le_s), bitselect(vt, vs, ge_u), sign)
+                    self.local_get(L_VT);
+                    self.simd(0x81);
+                    self.local_get(L_VS);
+                    self.local_get(L_VP0);
+                    self.simd(0x52);
+                    self.local_get(L_VT);
+                    self.local_get(L_VS);
+                    self.local_get(L_VP1);
+                    self.simd(0x52);
+                    self.local_get(L_VM0);
+                    self.simd(0x52);
+                    if !dead_accl {
+                        self.local_set(L_ACCL);
+                        if !dead_vd {
+                            self.local_get(L_RSP);
+                            self.local_get(L_ACCL);
+                            self.store_vpr_tos(vd);
+                        } else {
+                            self.vcache_invalidate(vd);
+                        }
+                    } else {
+                        self.local_set(L_VS);
+                        self.local_get(L_RSP);
+                        self.local_get(L_VS);
+                        self.store_vpr_tos(vd);
+                    }
+                } else {
+                    self.vcache_invalidate(vd);
+                }
+
+                // L_VT = t_neg = lt_s(vt, 0); vcc = bitmask(bitselect(le_s, t_neg, sign)) | (bitmask(bitselect(t_neg, ge_u, sign)) << 8)
+                self.local_get(L_VT);
+                self.i16x8_splat_const(0);
+                self.simd(0x2F);
+                self.local_set(L_VT);
+
+                self.local_get(L_RSP);
+                self.local_get(L_VP0);
+                self.local_get(L_VT);
+                self.local_get(L_VM0);
+                self.simd(0x52);
+                self.simd(0x84);
+                self.local_get(L_VT);
+                self.local_get(L_VP1);
+                self.local_get(L_VM0);
+                self.simd(0x52);
+                self.simd(0x84);
+                self.i32_const(8);
+                self.op(0x74);
+                self.op(0x72);
+                self.i32_store16(1, Rsp::OFF_VCC);
+            }
+            0x26 => {
+                // VCR: full inline +simd128 (zero helper call, zero acc_lo spill)
+                self.load_vpr(vs);
+                self.local_set(L_VS);
+                self.load_vte(vt, e);
+                self.local_set(L_VT);
+
+                // L_VM0 = sign = lt_s(xor(vs, vt), 0)
+                self.local_get(L_VS);
+                self.local_get(L_VT);
+                self.simd(0x51);
+                self.i16x8_splat_const(0);
+                self.simd(0x2F);
+                self.local_set(L_VM0);
+
+                // L_VP0 = le_s = lt_s(add(vs, vt), 0), L_VP1 = ge_u = ge_s(sub(vs, vt), 0)
+                self.local_get(L_VS);
+                self.local_get(L_VT);
+                self.simd(0x8E);
+                self.i16x8_splat_const(0);
+                self.simd(0x2F);
+                self.local_set(L_VP0);
+
+                self.local_get(L_VS);
+                self.local_get(L_VT);
+                self.simd(0x91);
+                self.i16x8_splat_const(0);
+                self.simd(0x35);
+                self.local_set(L_VP1);
+
+                if !dead_vd || !dead_accl {
+                    // out = bitselect(bitselect(not(vt), vs, le_s), bitselect(vt, vs, ge_u), sign)
+                    self.local_get(L_VT);
+                    self.simd(0x4D); // not(vt)
+                    self.local_get(L_VS);
+                    self.local_get(L_VP0);
+                    self.simd(0x52);
+                    self.local_get(L_VT);
+                    self.local_get(L_VS);
+                    self.local_get(L_VP1);
+                    self.simd(0x52);
+                    self.local_get(L_VM0);
+                    self.simd(0x52);
+                    if !dead_accl {
+                        self.local_set(L_ACCL);
+                        if !dead_vd {
+                            self.local_get(L_RSP);
+                            self.local_get(L_ACCL);
+                            self.store_vpr_tos(vd);
+                        } else {
+                            self.vcache_invalidate(vd);
+                        }
+                    } else {
+                        self.local_set(L_VS);
+                        self.local_get(L_RSP);
+                        self.local_get(L_VS);
+                        self.store_vpr_tos(vd);
+                    }
+                } else {
+                    self.vcache_invalidate(vd);
+                }
+
+                // L_VT = t_neg = lt_s(vt, 0)
+                self.local_get(L_VT);
+                self.i16x8_splat_const(0);
+                self.simd(0x2F);
+                self.local_set(L_VT);
+
+                self.local_get(L_RSP);
+                self.local_get(L_VP0);
+                self.local_get(L_VT);
+                self.local_get(L_VM0);
+                self.simd(0x52);
+                self.simd(0x84);
+                self.local_get(L_VT);
+                self.local_get(L_VP1);
+                self.local_get(L_VM0);
+                self.simd(0x52);
+                self.simd(0x84);
+                self.i32_const(8);
+                self.op(0x74);
+                self.op(0x72);
+                self.i32_store16(1, Rsp::OFF_VCC);
+
+                self.local_get(L_RSP);
+                self.i32_const(0);
+                self.i32_store16(1, Rsp::OFF_VCO);
+                self.local_get(L_RSP);
+                self.i32_const(0);
+                self.i32_store8(Rsp::OFF_VCE);
+            }
+            0x30 | 0x31 | 0x34 | 0x35 => {
+                // VRCP / VRCPL / VRSQ / VRSQL: full inline integer + ROM lookup (zero helper call,
+                // zero L_ACCL spill/reload, 100% bit-exact with `rsp_div_calc`).
+                let de = vs & 7;
+                let se = e & 7;
+                let sqrt = funct >= 0x34;
+                let is_low = funct == 0x31 || funct == 0x35;
+                let lane_off = Rsp::OFF_VPR + (vt as u32) * 16 + (se as u32) * 2;
+                let rom_ptr = if sqrt {
+                    crate::rsp::rsq_rom_ptr()
+                } else {
+                    crate::rsp::rcp_rom_ptr()
+                };
+
+                // 1. Update ACC_LO directly in SIMD local.
+                if !dead_accl {
+                    self.load_vte(vt, e);
+                    self.local_set(L_ACCL);
+                }
+
+                // 2. Compute `div_in` into L_T0 (and `dp` into L_T2 when `is_low`).
+                let cached_vt = self.vcache_find(vt);
+                if is_low {
+                    self.local_get(L_RSP);
+                    self.i32_load8_u(Rsp::OFF_DIV_DP);
+                    self.local_tee(L_T2);
+                    self.op(0x04);
+                    self.op(0x7F); // if (result i32)
+                    self.local_get(L_RSP);
+                    self.i32_load(2, Rsp::OFF_DIV_IN);
+                    self.i32_const(!0xFFFFi32);
+                    self.op(0x71); // and
+                    if let Some(loc) = cached_vt {
+                        self.local_get(loc);
+                        self.simd(0x19); // i16x8.extract_lane_u
+                        self.op(se as u8);
+                    } else {
+                        self.local_get(L_RSP);
+                        self.i32_load16_u(1, lane_off);
+                    }
+                    self.op(0x72); // or
+                    self.op(0x05); // else
+                    if let Some(loc) = cached_vt {
+                        self.local_get(loc);
+                        self.simd(0x18); // i16x8.extract_lane_s
+                        self.op(se as u8);
+                    } else {
+                        self.local_get(L_RSP);
+                        self.i32_load16_s(1, lane_off);
+                    }
+                    self.op(0x0B); // end
+                    self.local_set(L_T0);
+                } else {
+                    if let Some(loc) = cached_vt {
+                        self.local_get(loc);
+                        self.simd(0x18); // i16x8.extract_lane_s
+                        self.op(se as u8);
+                    } else {
+                        self.local_get(L_RSP);
+                        self.i32_load16_s(1, lane_off);
+                    }
+                    self.local_set(L_T0);
+                }
+
+                // Store `div_in` and clear `div_dp = 0`.
+                self.local_get(L_RSP);
+                self.local_get(L_T0);
+                self.i32_store(2, Rsp::OFF_DIV_IN);
+                self.local_get(L_RSP);
+                self.i32_const(0);
+                self.i32_store8(Rsp::OFF_DIV_DP);
+
+                // 3. Compute `div_out` into L_T1 matching `rsp_div_calc(div_in, sqrt, dp)`.
+                self.local_get(L_T0);
+                self.op(0x45); // i32.eqz
+                self.op(0x04);
+                self.op(0x7F); // if div_in == 0 -> 0x7FFF_FFFF
+                self.i32_const(0x7FFF_FFFF);
+                self.op(0x05); // else
+                self.local_get(L_T0);
+                self.i32_const(-32768);
+                self.op(0x46); // i32.eq
+                self.op(0x04);
+                self.op(0x7F); // if div_in == -32768 -> -0x1_0000
+                self.i32_const(-0x0001_0000);
+                self.op(0x05); // else
+                // Compute `data` into L_T1.
+                if is_low {
+                    self.local_get(L_T0);
+                    self.i32_const(0);
+                    self.op(0x48); // lt_s
+                    self.op(0x04);
+                    self.op(0x7F); // if div_in < 0
+                    self.local_get(L_T0);
+                    self.i32_const(-1);
+                    self.op(0x73); // !div_in
+                    self.i32_const(0);
+                    self.local_get(L_T0);
+                    self.op(0x6B); // -div_in
+                    self.local_get(L_T2); // dp
+                    self.local_get(L_T0);
+                    self.i32_const(-32768);
+                    self.op(0x48); // div_in < -32768
+                    self.op(0x71); // dp && div_in < -32768
+                    self.op(0x1B); // select(!div_in, -div_in, cond)
+                    self.op(0x05);
+                    self.local_get(L_T0);
+                    self.op(0x0B);
+                } else {
+                    self.i32_const(0);
+                    self.local_get(L_T0);
+                    self.op(0x6B); // -div_in
+                    self.local_get(L_T0);
+                    self.local_get(L_T0);
+                    self.i32_const(0);
+                    self.op(0x48); // div_in < 0
+                    self.op(0x1B); // select(-div_in, div_in, div_in < 0)
+                }
+                self.local_tee(L_T1); // data
+                self.op(0x67); // i32.clz -> shift
+                self.local_set(L_T2);
+
+                // idx = ((data << shift) >>> 22) & 0x1FF
+                self.local_get(L_T1);
+                self.local_get(L_T2);
+                self.op(0x74); // shl
+                self.i32_const(22);
+                self.op(0x76); // shr_u
+                if sqrt {
+                    self.i32_const(0x1FE);
+                    self.op(0x71); // and 0x1FE
+                    self.local_get(L_T2);
+                    self.i32_const(1);
+                    self.op(0x71); // shift & 1
+                    self.op(0x72); // or
+                } else {
+                    self.i32_const(0x1FF);
+                    self.op(0x71); // and 0x1FF
+                }
+                self.i32_const(1);
+                self.op(0x74); // idx << 1 (byte offset into u16 ROM)
+                self.i32_load16_u(1, rom_ptr);
+                self.i32_const(14);
+                self.op(0x74); // rom << 14
+                self.i32_const(0x4000_0000);
+                self.op(0x72); // 0x4000_0000 | (rom << 14)
+
+                // rshift = (shift ^ 31) >> u32::from(sqrt)
+                self.local_get(L_T2);
+                self.i32_const(31);
+                self.op(0x73); // xor 31
+                if sqrt {
+                    self.i32_const(1);
+                    self.op(0x76); // shr_u 1
+                }
+                self.op(0x76); // shr_u -> unsigned out
+                self.local_tee(L_T1);
+                self.i32_const(-1);
+                self.op(0x73); // !out
+                self.local_get(L_T1);
+                self.local_get(L_T0);
+                self.i32_const(0);
+                self.op(0x48); // div_in < 0
+                self.op(0x1B); // select(!out, out, div_in < 0)
+                self.op(0x0B); // end (-32768)
+                self.op(0x0B); // end (== 0)
+                self.local_set(L_T1);
+
+                // 4. Store `div_out` and `vpr[vd][de] = div_out as u16`.
+                self.local_get(L_RSP);
+                self.local_get(L_T1);
+                self.i32_store(2, Rsp::OFF_DIV_OUT);
+                self.vcache_flush_one(vd);
+                self.local_get(L_RSP);
+                self.local_get(L_T1);
+                self.i32_store16(1, vd_off + (de as u32) * 2);
+                self.vcache_invalidate(vd);
+            }
+            0x00 | 0x01 | 0x04 | 0x05 | 0x06 | 0x07 | 0x08 | 0x09 | 0x0C | 0x0D | 0x0E | 0x0F => {
+                self.emit_vmul(
+                    funct, vs, vt, e, vd, dead_vd, dead_accl, dead_acchm, accl_zero,
+                );
+            }
+            0x10 | 0x11 => {
+                // VADD / VSUB: 2-op SIMD fast path when VCO == 0 (statically or dynamically),
+                // full carry-aware 32-bit fallback only when VCO != 0.
+                let is_add = funct == 0x10;
+                if vco_zero {
+                    if dead_vd && dead_accl {
+                        self.vcache_invalidate(vd);
+                        return;
+                    }
+                    self.load_vpr(vs);
+                    self.local_set(L_VS);
+                    if vs == vt && e == 0 {
+                        self.local_get(L_VS);
+                    } else {
+                        self.load_vte(vt, e);
+                    }
+                    self.local_set(L_VT);
+                    if !dead_accl {
+                        self.local_get(L_VS);
+                        self.local_get(L_VT);
+                        self.simd(if is_add { 0x8E } else { 0x91 }); // i16x8.add / sub
+                        self.local_set(L_ACCL);
+                    }
+                    if !dead_vd {
+                        self.local_get(L_RSP);
+                        self.local_get(L_VS);
+                        self.local_get(L_VT);
+                        self.simd(if is_add { 0x8F } else { 0x92 }); // i16x8.add_sat_s / sub_sat_s
+                        self.store_vpr_tos(vd);
+                    } else {
+                        self.vcache_invalidate(vd);
+                    }
+                } else {
+                    self.load_vpr(vs);
+                    self.local_set(L_VS);
+                    if vs == vt && e == 0 {
+                        self.local_get(L_VS);
+                    } else {
+                        self.load_vte(vt, e);
+                    }
+                    self.local_set(L_VT);
+
+                    self.local_get(L_RSP);
+                    self.i32_load16_u(1, Rsp::OFF_VCO);
+                    self.local_tee(L_T0);
+                    self.op(0x45); // vco == 0 (fast path ~95% of VADD/VSUB)
+                    self.op(0x04);
+                    self.op(0x40);
+                    if !dead_accl {
+                        self.local_get(L_VS);
+                        self.local_get(L_VT);
+                        self.simd(if is_add { 0x8E } else { 0x91 }); // i16x8.add / sub
+                        self.local_set(L_ACCL);
+                    }
+                    if !dead_vd {
+                        self.local_get(L_VS);
+                        self.local_get(L_VT);
+                        self.simd(if is_add { 0x8F } else { 0x92 }); // i16x8.add_sat_s / sub_sat_s
+                        self.local_set(L_VM0);
+                    }
+                    self.op(0x05);
+                    // Rare vco != 0 path: full carry-aware 32-bit add/sub + clear VCO
+                    self.local_get(L_T0);
+                    self.i32_const(0xFF);
+                    self.op(0x71);
+                    self.emit_mask_from_u8_tos(); // -1 (0xFFFF) per carry lane, else 0
+                    self.local_set(L_VM0);
+
+                    self.local_get(L_VS);
+                    self.simd(0xA7); // i32x4.extend_low_i16x8_s
+                    self.local_get(L_VT);
+                    self.simd(0xA7);
+                    self.simd(if is_add { 0xAE } else { 0xB1 }); // i32x4.add / sub
+                    self.local_get(L_VM0);
+                    self.simd(0xA7);
+                    self.simd(if is_add { 0xB1 } else { 0xAE }); // sub(-1)=+1 / add(-1)=-1
+                    self.local_set(L_VP0);
+
+                    self.local_get(L_VS);
+                    self.simd(0xA8); // i32x4.extend_high_i16x8_s
+                    self.local_get(L_VT);
+                    self.simd(0xA8);
+                    self.simd(if is_add { 0xAE } else { 0xB1 });
+                    self.local_get(L_VM0);
+                    self.simd(0xA8);
+                    self.simd(if is_add { 0xB1 } else { 0xAE });
+                    self.local_set(L_VP1);
+
+                    if !dead_accl {
+                        self.local_get(L_VP0);
+                        self.local_get(L_VP1);
+                        self.i8x16_shuffle(SHUF_PACK_LO16);
+                        self.local_set(L_ACCL);
+                    }
+                    if !dead_vd {
+                        self.local_get(L_VP0);
+                        self.local_get(L_VP1);
+                        self.simd(0x85); // i16x8.narrow_i32x4_s
+                        self.local_set(L_VM0);
+                    }
+                    self.local_get(L_RSP);
+                    self.i32_const(0);
+                    self.i32_store16(1, Rsp::OFF_VCO);
+                    self.op(0x0B);
+
+                    if !dead_vd {
+                        self.local_get(L_RSP);
+                        self.local_get(L_VM0);
+                        self.store_vpr_tos(vd);
+                    } else {
+                        self.vcache_invalidate(vd);
+                    }
+                }
+            }
+            0x13 => {
+                // VABS
+                if dead_vd && dead_accl {
+                    self.vcache_invalidate(vd);
+                    return;
+                }
+                self.load_vpr(vs);
+                self.local_set(L_VS);
+                self.load_vte(vt, e);
+                self.local_set(L_VT);
+                // s_neg -> L_VP0, s_zero -> L_VP1
+                self.local_get(L_VS);
+                self.i16x8_splat_const(0);
+                self.simd(0x2F); // i16x8.lt_s
+                self.local_set(L_VP0);
+
+                self.local_get(L_VS);
+                self.i16x8_splat_const(0);
+                self.simd(0x2D); // i16x8.eq
+                self.local_set(L_VP1);
+
+                if !dead_accl {
+                    // acc = andnot(bitselect(neg(vt), vt, s_neg), s_zero)
+                    self.local_get(L_VT);
+                    self.simd(0x81); // i16x8.neg
+                    self.local_get(L_VT);
+                    self.local_get(L_VP0);
+                    self.simd(0x52); // v128.bitselect
+                    self.local_get(L_VP1);
+                    self.simd(0x4F); // v128.andnot
+                    self.local_set(L_ACCL);
+                }
+
+                if !dead_vd {
+                    // vd = andnot(bitselect(sub_sat_s(0, vt), vt, s_neg), s_zero)
+                    self.local_get(L_RSP);
+                    self.i16x8_splat_const(0);
+                    self.local_get(L_VT);
+                    self.simd(0x92); // i16x8.sub_sat_s
+                    self.local_get(L_VT);
+                    self.local_get(L_VP0);
+                    self.simd(0x52);
+                    self.local_get(L_VP1);
+                    self.simd(0x4F);
+                    self.store_vpr_tos(vd);
+                } else {
+                    self.vcache_invalidate(vd);
+                }
+            }
+            0x14 => {
+                // VADDC
+                self.load_vpr(vs);
+                self.local_set(L_VS);
+                self.load_vte(vt, e);
+                self.local_set(L_VT);
+                self.local_get(L_VS);
+                self.local_get(L_VT);
+                self.simd(0x8E); // i16x8.add
+                let res_loc = if !dead_accl { L_ACCL } else { L_VM0 };
+                self.local_tee(res_loc);
+                self.local_get(L_VS);
+                self.simd(0x30); // i16x8.lt_u
+                self.simd(0x84); // i16x8.bitmask
+                self.local_set(L_T0);
+                self.local_get(L_RSP);
+                self.local_get(L_T0);
+                self.i32_store16(1, Rsp::OFF_VCO);
+                if !dead_vd {
+                    self.local_get(L_RSP);
+                    self.local_get(res_loc);
+                    self.store_vpr_tos(vd);
+                } else {
+                    self.vcache_invalidate(vd);
+                }
+            }
+            0x15 => {
+                // VSUBC
+                self.load_vpr(vs);
+                self.local_set(L_VS);
+                self.load_vte(vt, e);
+                self.local_set(L_VT);
+                let res_loc = if !dead_accl { L_ACCL } else { L_VM0 };
+                if !dead_vd || !dead_accl {
+                    self.local_get(L_VS);
+                    self.local_get(L_VT);
+                    self.simd(0x91); // i16x8.sub
+                    self.local_set(res_loc);
+                }
+
+                self.local_get(L_RSP);
+                self.local_get(L_VS);
+                self.local_get(L_VT);
+                self.simd(0x30); // i16x8.lt_u -> borrow
+                self.simd(0x84); // i16x8.bitmask
+                self.local_get(L_VS);
+                self.local_get(L_VT);
+                self.simd(0x2E); // i16x8.ne
+                self.simd(0x84); // i16x8.bitmask
+                self.i32_const(8);
+                self.op(0x74);
+                self.op(0x72);
+                self.i32_store16(1, Rsp::OFF_VCO);
+
+                if !dead_vd {
+                    self.local_get(L_RSP);
+                    self.local_get(res_loc);
+                    self.store_vpr_tos(vd);
+                } else {
+                    self.vcache_invalidate(vd);
+                }
+            }
+            0x20..=0x23 => {
+                // VLT / VEQ / VNE / VGE
+                if !vco_zero {
+                    self.local_get(L_RSP);
+                    self.i32_load16_u(1, Rsp::OFF_VCO);
+                    self.op(0x45); // vco == 0
+                    self.op(0x04);
+                    self.op(0x40);
+                }
+                // Fast path (vco == 0)
+                if vco_zero {
+                    self.load_vpr(vs);
+                    self.local_set(L_VS);
+                    self.load_vte(vt, e);
+                    self.local_set(L_VT);
+                } else {
+                    self.load_vpr_noalloc(vs);
+                    self.local_set(L_VS);
+                    self.load_vte_noalloc(vt, e);
+                    self.local_set(L_VT);
+                }
+                self.local_get(L_VS);
+                self.local_get(L_VT);
+                self.simd(match funct {
+                    0x20 => 0x2F, // i16x8.lt_s
+                    0x21 => 0x2D, // i16x8.eq
+                    0x22 => 0x2E, // i16x8.ne
+                    _ => 0x35,    // i16x8.ge_s
+                });
+                self.local_tee(L_VM0);
+                self.simd(0x84); // i16x8.bitmask -> cc
+                self.local_set(L_T0);
+                self.local_get(L_RSP);
+                self.local_get(L_T0);
+                self.i32_store16(1, Rsp::OFF_VCC);
+                if !dead_vd || !dead_accl {
+                    self.local_get(L_VS);
+                    self.local_get(L_VT);
+                    self.local_get(L_VM0);
+                    self.simd(0x52); // bitselect
+                    if !dead_accl {
+                        self.local_set(L_ACCL);
+                        if !dead_vd {
+                            self.local_get(L_RSP);
+                            self.local_get(L_ACCL);
+                            if vco_zero {
+                                self.store_vpr_tos(vd);
+                            } else {
+                                self.v128_store(2, vd_off);
+                            }
+                        } else if vco_zero {
+                            self.vcache_invalidate(vd);
+                        }
+                    } else {
+                        self.local_set(L_VM0);
+                        self.local_get(L_RSP);
+                        self.local_get(L_VM0);
+                        if vco_zero {
+                            self.store_vpr_tos(vd);
+                        } else {
+                            self.v128_store(2, vd_off);
+                        }
+                    }
+                } else if vco_zero {
+                    self.vcache_invalidate(vd);
+                }
+                if !vco_zero {
+                    self.op(0x05);
+                    // Rare vco != 0 path: delegate to helper
+                    self.vcache_spill_cold_one(vs);
+                    if vt != vs {
+                        self.vcache_spill_cold_one(vt);
+                    }
+                    self.call_helper(instr);
+                    if !dead_accl {
+                        self.local_get(L_RSP);
+                        self.v128_load(2, Rsp::OFF_ACC_LO);
+                        self.local_set(L_ACCL);
+                    }
+                    self.op(0x0B);
+                    self.vcache_invalidate(vd);
+                }
+            }
+            0x27 => {
+                // VMRG
+                if !vco_zero {
+                    self.local_get(L_RSP);
+                    self.i32_const(0);
+                    self.i32_store16(1, Rsp::OFF_VCO);
+                }
+                if dead_vd && dead_accl {
+                    self.vcache_invalidate(vd);
+                    return;
+                }
+                self.load_vpr(vs);
+                self.local_set(L_VS);
+                self.load_vte(vt, e);
+                self.local_set(L_VT);
+                self.local_get(L_VS);
+                self.local_get(L_VT);
+                self.local_get(L_RSP);
+                self.i32_load16_u(1, Rsp::OFF_VCC);
+                self.i32_const(0xFF);
+                self.op(0x71);
+                self.emit_mask_from_u8_tos();
+                self.simd(0x52); // bitselect
+                if !dead_accl {
+                    self.local_set(L_ACCL);
+                    if !dead_vd {
+                        self.local_get(L_RSP);
+                        self.local_get(L_ACCL);
+                        self.store_vpr_tos(vd);
+                    } else {
+                        self.vcache_invalidate(vd);
+                    }
+                } else {
+                    self.local_set(L_VM0);
+                    self.local_get(L_RSP);
+                    self.local_get(L_VM0);
+                    self.store_vpr_tos(vd);
+                }
+            }
+            0x28..=0x2D => {
+                // VAND / VNAND / VOR / VNOR / VXOR / VNXOR
+                if dead_vd && dead_accl {
+                    self.vcache_invalidate(vd);
+                    return;
+                }
+                if dead_accl {
+                    self.local_get(L_RSP);
+                }
+                if vs == vt && e == 0 {
+                    match funct {
+                        0x2C => self.v128_const([0; 16]),       // VXOR v, v -> 0
+                        0x2D => self.v128_const([0xFF; 16]),    // VNXOR v, v -> ~0
+                        0x28 | 0x2A => self.load_vpr(vs),       // VAND/VOR v, v -> v
+                        _ => {
+                            self.load_vpr(vs);
+                            self.simd(0x4D); // VNAND/VNOR v, v -> !v
+                        }
+                    }
+                } else {
+                    self.load_vpr(vs);
+                    self.load_vte(vt, e);
+                    match funct {
+                        0x28 => self.simd(0x4E), // and
+                        0x29 => {
+                            self.simd(0x4E);
+                            self.simd(0x4D);
+                        }
+                        0x2A => self.simd(0x50), // or
+                        0x2B => {
+                            self.simd(0x50);
+                            self.simd(0x4D);
+                        }
+                        0x2C => self.simd(0x51), // xor
+                        _ => {
+                            self.simd(0x51);
+                            self.simd(0x4D);
+                        }
+                    }
+                }
+                if dead_accl {
+                    self.store_vpr_tos(vd);
+                } else {
+                    self.local_set(L_ACCL);
+                    if !dead_vd {
+                        self.local_get(L_RSP);
+                        self.local_get(L_ACCL);
+                        self.store_vpr_tos(vd);
+                    } else {
+                        self.vcache_invalidate(vd);
+                    }
+                }
+            }
+            _ => {
+                // Unreachable for safe ops, defensive helper fallback
+                self.local_get(L_RSP);
+                self.local_get(L_ACC0);
+                self.v128_store(2, Rsp::OFF_ACC_HI_MD);
+                self.local_get(L_RSP);
+                self.local_get(L_ACC1);
+                self.v128_store(2, Rsp::OFF_ACC_HI_MD + 16);
+                self.local_get(L_RSP);
+                self.local_get(L_ACCL);
+                self.v128_store(2, Rsp::OFF_ACC_LO);
+                self.vcache_flush_all();
+                self.call_helper(instr);
+                self.vcache_clear();
+                self.local_get(L_RSP);
+                self.v128_load(2, Rsp::OFF_ACC_HI_MD);
+                self.local_set(L_ACC0);
+                self.local_get(L_RSP);
+                self.v128_load(2, Rsp::OFF_ACC_HI_MD + 16);
+                self.local_set(L_ACC1);
+                self.local_get(L_RSP);
+                self.v128_load(2, Rsp::OFF_ACC_LO);
+                self.local_set(L_ACCL);
+            }
+        }
+    }
+
+    /// Exact 48-bit SIMD multiply / MAC operating directly on Wasm locals `$acc0`, `$acc1`, `$accl`.
+    /// When `dead_vd` is true, `vpr[vd]` is overwritten later in the same basic block before any read.
+    /// When `dead_accl` is true, `L_ACCL` is overwritten later in the same block before any read.
+    #[allow(clippy::too_many_arguments)]
+    fn emit_vmul(
+        &mut self,
+        funct: u32,
+        vs: usize,
+        vt: usize,
+        e: usize,
+        vd: usize,
+        dead_vd: bool,
+        dead_accl: bool,
+        dead_acchm: bool,
+        accl_zero: bool,
+    ) {
+        let e = e & 15;
+        // Ultra-fast 1-op SIMD128 paths when acc_hi_md is dead:
+        // - VMULF (0x00): `i16x8.q15mulr_sat_s` (ARM64 `SQRDMULH`) is 100% bit-exact for all 2^32 pairs!
+        // - VMUDN (0x06): low 16 bits of (vs_u16 * vt_s16) is exact `i16x8.mul`.
+        if funct == 0x00 && dead_acchm {
+            if dead_accl && dead_vd {
+                self.vcache_invalidate(vd);
+                return;
+            }
+            if dead_accl {
+                self.local_get(L_RSP);
+                self.load_vpr(vs);
+                if vs == vt && e == 0 {
+                    self.local_tee(L_VS);
+                    self.local_get(L_VS);
+                } else {
+                    self.load_vte(vt, e);
+                }
+                self.simd(0x82); // i16x8.q15mulr_sat_s
+                self.store_vpr_tos(vd);
+                return;
+            }
+            self.load_vpr(vs);
+            self.local_set(L_VS);
+            if vs == vt && e == 0 {
+                self.local_get(L_VS);
+            } else {
+                self.load_vte(vt, e);
+            }
+            self.local_set(L_VT);
+            self.local_get(L_VS);
+            self.local_get(L_VT);
+            self.simd(0x95); // i16x8.mul
+            self.i32_const(1);
+            self.simd(0x8B); // i16x8.shl
+            self.i16x8_splat_const(-32768);
+            self.simd(0x8E); // i16x8.add
+            self.local_set(L_ACCL);
+            if !dead_vd {
+                self.local_get(L_RSP);
+                self.local_get(L_VS);
+                self.local_get(L_VT);
+                self.simd(0x82); // i16x8.q15mulr_sat_s
+                self.store_vpr_tos(vd);
+            } else {
+                self.vcache_invalidate(vd);
+            }
+            return;
+        }
+        if funct == 0x06 && dead_acchm {
+            if dead_accl && dead_vd {
+                self.vcache_invalidate(vd);
+                return;
+            }
+            self.load_vpr(vs);
+            if vs == vt && e == 0 {
+                self.local_tee(L_VS);
+                self.local_get(L_VS);
+            } else {
+                self.load_vte(vt, e);
+            }
+            self.simd(0x95); // i16x8.mul
+            if !dead_accl && !dead_vd {
+                self.local_set(L_ACCL);
+                self.local_get(L_RSP);
+                self.local_get(L_ACCL);
+                self.store_vpr_tos(vd);
+            } else if !dead_accl {
+                self.local_set(L_ACCL);
+                self.vcache_invalidate(vd);
+            } else {
+                self.local_set(L_VM0);
+                self.local_get(L_RSP);
+                self.local_get(L_VM0);
+                self.store_vpr_tos(vd);
+            }
+            return;
+        }
+
+        self.load_vpr(vs);
+        self.local_set(L_VS);
+        if vs == vt && e == 0 {
+            self.local_get(L_VS);
+        } else {
+            self.load_vte(vt, e);
+        }
+        self.local_set(L_VT);
+
+        if funct & 8 == 0 {
+            // Non-accumulating: VMULF, VMULU, VMUDL, VMUDM, VMUDN, VMUDH
+            match funct {
+                0x00 | 0x01 => {
+                    self.local_get(L_VS);
+                    self.local_get(L_VT);
+                    self.simd(0xBC);
+                    self.local_set(L_VP0);
+                    self.local_get(L_VS);
+                    self.local_get(L_VT);
+                    self.simd(0xBD);
+                    self.local_set(L_VP1);
+
+                    if !dead_accl {
+                        self.local_get(L_VP0);
+                        self.local_get(L_VP1);
+                        self.i8x16_shuffle(SHUF_PACK_LO16);
+                        self.i32_const(1);
+                        self.simd(0x8B); // i16x8.shl
+                        self.i16x8_splat_const(-32768); // 0x8000
+                        self.simd(0x8E); // i16x8.add
+                        self.local_set(L_ACCL);
+                    }
+
+                    self.local_get(L_VP0);
+                    self.i32x4_splat_const(0x4000);
+                    self.simd(0xAE);
+                    self.i32_const(15);
+                    self.simd(0xAC); // i32x4.shr_s
+                    self.local_set(L_ACC0);
+
+                    self.local_get(L_VP1);
+                    self.i32x4_splat_const(0x4000);
+                    self.simd(0xAE);
+                    self.i32_const(15);
+                    self.simd(0xAC);
+                    self.local_set(L_ACC1);
+
+                    if !dead_vd {
+                        self.local_get(L_RSP);
+                        self.local_get(L_ACC0);
+                        self.local_get(L_ACC1);
+                        if funct == 0x00 {
+                            self.simd(0x85); // narrow_i32x4_s
+                        } else {
+                            self.simd(0x86); // narrow_i32x4_u
+                            self.local_tee(L_VM0);
+                            self.local_get(L_VM0);
+                            self.i32_const(15);
+                            self.simd(0x8C); // i16x8.shr_s
+                            self.simd(0x50); // v128.or
+                        }
+                        self.store_vpr_tos(vd);
+                    } else {
+                        self.vcache_invalidate(vd);
+                    }
+                }
+                0x04 => {
+                    // VMUDL
+                    if !dead_accl || !dead_vd {
+                        self.local_get(L_VS);
+                        self.local_get(L_VT);
+                        self.simd(0xBE); // extmul_low_u
+                        self.local_get(L_VS);
+                        self.local_get(L_VT);
+                        self.simd(0xBF); // extmul_high_u
+                        self.i8x16_shuffle(SHUF_PACK_HI16);
+                        self.local_set(L_ACCL);
+                    }
+                    if !dead_acchm {
+                        self.v128_const([0; 16]);
+                        self.local_tee(L_ACC0);
+                        self.local_set(L_ACC1);
+                    }
+                    if !dead_vd {
+                        self.local_get(L_RSP);
+                        self.local_get(L_ACCL);
+                        self.store_vpr_tos(vd);
+                    } else {
+                        self.vcache_invalidate(vd);
+                    }
+                }
+                0x05 => {
+                    // VMUDM: s signed * t unsigned
+                    self.local_get(L_VS);
+                    self.simd(0xA7); // extend_low_s
+                    self.local_get(L_VT);
+                    self.simd(0xA9); // extend_low_u
+                    self.simd(0xB5); // i32x4.mul
+                    self.local_set(L_VP0);
+
+                    self.local_get(L_VS);
+                    self.simd(0xA8); // extend_high_s
+                    self.local_get(L_VT);
+                    self.simd(0xAA); // extend_high_u
+                    self.simd(0xB5);
+                    self.local_set(L_VP1);
+
+                    if !dead_acchm {
+                        self.local_get(L_VP0);
+                        self.i32_const(16);
+                        self.simd(0xAC);
+                        self.local_set(L_ACC0);
+
+                        self.local_get(L_VP1);
+                        self.i32_const(16);
+                        self.simd(0xAC);
+                        self.local_set(L_ACC1);
+                    }
+
+                    if !dead_accl {
+                        self.local_get(L_VP0);
+                        self.local_get(L_VP1);
+                        self.i8x16_shuffle(SHUF_PACK_LO16);
+                        self.local_set(L_ACCL);
+                    }
+
+                    if !dead_vd {
+                        self.local_get(L_RSP);
+                        self.local_get(L_VP0);
+                        self.local_get(L_VP1);
+                        self.i8x16_shuffle(SHUF_PACK_HI16);
+                        self.store_vpr_tos(vd);
+                    } else {
+                        self.vcache_invalidate(vd);
+                    }
+                }
+                0x06 => {
+                    // VMUDN: s unsigned * t signed
+                    self.local_get(L_VS);
+                    self.simd(0xA9); // extend_low_u
+                    self.local_get(L_VT);
+                    self.simd(0xA7); // extend_low_s
+                    self.simd(0xB5);
+                    self.local_set(L_VP0);
+
+                    self.local_get(L_VS);
+                    self.simd(0xAA); // extend_high_u
+                    self.local_get(L_VT);
+                    self.simd(0xA8); // extend_high_s
+                    self.simd(0xB5);
+                    self.local_set(L_VP1);
+
+                    if !dead_acchm {
+                        self.local_get(L_VP0);
+                        self.i32_const(16);
+                        self.simd(0xAC);
+                        self.local_set(L_ACC0);
+
+                        self.local_get(L_VP1);
+                        self.i32_const(16);
+                        self.simd(0xAC);
+                        self.local_set(L_ACC1);
+                    }
+
+                    if !dead_accl || !dead_vd {
+                        self.local_get(L_VP0);
+                        self.local_get(L_VP1);
+                        self.i8x16_shuffle(SHUF_PACK_LO16);
+                        self.local_set(L_ACCL);
+                    }
+
+                    if !dead_vd {
+                        self.local_get(L_RSP);
+                        self.local_get(L_ACCL);
+                        self.store_vpr_tos(vd);
+                    } else {
+                        self.vcache_invalidate(vd);
+                    }
+                }
+                _ => {
+                    // 0x07 VMUDH
+                    self.local_get(L_VS);
+                    self.local_get(L_VT);
+                    self.simd(0xBC);
+                    self.local_set(L_ACC0);
+                    self.local_get(L_VS);
+                    self.local_get(L_VT);
+                    self.simd(0xBD);
+                    self.local_set(L_ACC1);
+                    if !dead_accl {
+                        self.v128_const([0; 16]);
+                        self.local_set(L_ACCL);
+                    }
+                    if !dead_vd {
+                        self.local_get(L_RSP);
+                        self.local_get(L_ACC0);
+                        self.local_get(L_ACC1);
+                        self.simd(0x85);
+                        self.store_vpr_tos(vd);
+                    } else {
+                        self.vcache_invalidate(vd);
+                    }
+                }
+            }
+            return;
+        }
+
+        // Accumulating: VMADH (0x0F) fast path (does not touch acc_lo!)
+        if funct == 0x0F {
+            self.local_get(L_ACC0);
+            self.local_get(L_VS);
+            self.local_get(L_VT);
+            self.simd(0xBC);
+            self.simd(0xAE);
+            self.local_set(L_ACC0);
+
+            self.local_get(L_ACC1);
+            self.local_get(L_VS);
+            self.local_get(L_VT);
+            self.simd(0xBD);
+            self.simd(0xAE);
+            self.local_set(L_ACC1);
+
+            if !dead_vd {
+                self.local_get(L_RSP);
+                self.local_get(L_ACC0);
+                self.local_get(L_ACC1);
+                self.simd(0x85);
+                self.store_vpr_tos(vd);
+            } else {
+                self.vcache_invalidate(vd);
+            }
+            return;
+        }
+
+        // Accumulating ops that update acc_lo + carry into acc_hi_md
+        match funct & 7 {
+            0 | 1 => {
+                // VMACF / VMACU
+                self.local_get(L_VS);
+                self.local_get(L_VT);
+                self.simd(0xBC);
+                self.local_set(L_VP0);
+                self.local_get(L_VS);
+                self.local_get(L_VT);
+                self.simd(0xBD);
+                self.local_set(L_VP1);
+
+                if accl_zero {
+                    if !dead_accl {
+                        self.local_get(L_VP0);
+                        self.local_get(L_VP1);
+                        self.i8x16_shuffle(SHUF_PACK_LO16);
+                        self.i32_const(1);
+                        self.simd(0x8B); // shl
+                        self.local_set(L_ACCL);
+                    }
+                    self.local_get(L_ACC0);
+                    self.local_get(L_VP0);
+                    self.i32_const(15);
+                    self.simd(0xAC);
+                    self.simd(0xAE);
+                    self.local_set(L_ACC0);
+
+                    self.local_get(L_ACC1);
+                    self.local_get(L_VP1);
+                    self.i32_const(15);
+                    self.simd(0xAC);
+                    self.simd(0xAE);
+                    self.local_set(L_ACC1);
+                } else {
+                    // lo = accl + (pack_lo16(p0, p1) << 1); c1 = lo <u accl
+                    self.local_get(L_ACCL);
+                    self.local_get(L_VP0);
+                    self.local_get(L_VP1);
+                    self.i8x16_shuffle(SHUF_PACK_LO16);
+                    self.i32_const(1);
+                    self.simd(0x8B); // shl
+                    self.simd(0x8E); // add
+                    if !dead_accl {
+                        self.local_tee(L_VM0); // new_lo
+                    }
+                    self.local_get(L_ACCL);
+                    self.simd(0x30); // lt_u -> c1 (lanes -1 or 0)
+                    self.local_set(L_VS); // reuse L_VS for c1
+                    if !dead_accl {
+                        self.local_get(L_VM0);
+                        self.local_set(L_ACCL);
+                    }
+
+                    self.local_get(L_ACC0);
+                    self.local_get(L_VP0);
+                    self.i32_const(15);
+                    self.simd(0xAC);
+                    self.simd(0xAE);
+                    self.local_get(L_VS);
+                    self.simd(0xA7);
+                    self.simd(0xB1); // sub(-1) = +1
+                    self.local_set(L_ACC0);
+
+                    self.local_get(L_ACC1);
+                    self.local_get(L_VP1);
+                    self.i32_const(15);
+                    self.simd(0xAC);
+                    self.simd(0xAE);
+                    self.local_get(L_VS);
+                    self.simd(0xA8);
+                    self.simd(0xB1);
+                    self.local_set(L_ACC1);
+                }
+            }
+            4 => {
+                // VMADL
+                if accl_zero {
+                    if !dead_accl || !dead_vd {
+                        self.local_get(L_VS);
+                        self.local_get(L_VT);
+                        self.simd(0xBE);
+                        self.local_get(L_VS);
+                        self.local_get(L_VT);
+                        self.simd(0xBF);
+                        self.i8x16_shuffle(SHUF_PACK_HI16);
+                        self.local_set(L_ACCL);
+                    }
+                } else {
+                    self.local_get(L_VS);
+                    self.local_get(L_VT);
+                    self.simd(0xBE);
+                    self.local_get(L_VS);
+                    self.local_get(L_VT);
+                    self.simd(0xBF);
+                    self.i8x16_shuffle(SHUF_PACK_HI16);
+                    self.local_get(L_ACCL);
+                    self.simd(0x8E);
+                    self.local_tee(L_VM0);
+                    self.local_get(L_ACCL);
+                    self.simd(0x30); // c1
+                    self.local_set(L_VS);
+                    self.local_get(L_VM0);
+                    self.local_set(L_ACCL);
+
+                    self.local_get(L_ACC0);
+                    self.local_get(L_VS);
+                    self.simd(0xA7);
+                    self.simd(0xB1);
+                    self.local_set(L_ACC0);
+
+                    self.local_get(L_ACC1);
+                    self.local_get(L_VS);
+                    self.simd(0xA8);
+                    self.simd(0xB1);
+                    self.local_set(L_ACC1);
+                }
+            }
+            5 => {
+                // VMADM: s signed * t unsigned
+                self.local_get(L_VS);
+                self.simd(0xA7);
+                self.local_get(L_VT);
+                self.simd(0xA9);
+                self.simd(0xB5);
+                self.local_set(L_VP0);
+
+                self.local_get(L_VS);
+                self.simd(0xA8);
+                self.local_get(L_VT);
+                self.simd(0xAA);
+                self.simd(0xB5);
+                self.local_set(L_VP1);
+
+                if accl_zero {
+                    if !dead_accl {
+                        self.local_get(L_VP0);
+                        self.local_get(L_VP1);
+                        self.i8x16_shuffle(SHUF_PACK_LO16);
+                        self.local_set(L_ACCL);
+                    }
+                    self.local_get(L_ACC0);
+                    self.local_get(L_VP0);
+                    self.i32_const(16);
+                    self.simd(0xAC);
+                    self.simd(0xAE);
+                    self.local_set(L_ACC0);
+
+                    self.local_get(L_ACC1);
+                    self.local_get(L_VP1);
+                    self.i32_const(16);
+                    self.simd(0xAC);
+                    self.simd(0xAE);
+                    self.local_set(L_ACC1);
+                } else {
+                    self.local_get(L_ACCL);
+                    self.local_get(L_VP0);
+                    self.local_get(L_VP1);
+                    self.i8x16_shuffle(SHUF_PACK_LO16);
+                    self.simd(0x8E);
+                    if !dead_accl {
+                        self.local_tee(L_VM0);
+                    }
+                    self.local_get(L_ACCL);
+                    self.simd(0x30);
+                    self.local_set(L_VS);
+                    if !dead_accl {
+                        self.local_get(L_VM0);
+                        self.local_set(L_ACCL);
+                    }
+
+                    self.local_get(L_ACC0);
+                    self.local_get(L_VP0);
+                    self.i32_const(16);
+                    self.simd(0xAC);
+                    self.simd(0xAE);
+                    self.local_get(L_VS);
+                    self.simd(0xA7);
+                    self.simd(0xB1);
+                    self.local_set(L_ACC0);
+
+                    self.local_get(L_ACC1);
+                    self.local_get(L_VP1);
+                    self.i32_const(16);
+                    self.simd(0xAC);
+                    self.simd(0xAE);
+                    self.local_get(L_VS);
+                    self.simd(0xA8);
+                    self.simd(0xB1);
+                    self.local_set(L_ACC1);
+                }
+            }
+            _ => {
+                // 6 VMADN: s unsigned * t signed
+                self.local_get(L_VS);
+                self.simd(0xA9);
+                self.local_get(L_VT);
+                self.simd(0xA7);
+                self.simd(0xB5);
+                self.local_set(L_VP0);
+
+                self.local_get(L_VS);
+                self.simd(0xAA);
+                self.local_get(L_VT);
+                self.simd(0xA8);
+                self.simd(0xB5);
+                self.local_set(L_VP1);
+
+                if accl_zero {
+                    if !dead_accl || !dead_vd {
+                        self.local_get(L_VP0);
+                        self.local_get(L_VP1);
+                        self.i8x16_shuffle(SHUF_PACK_LO16);
+                        self.local_set(L_ACCL);
+                    }
+                    self.local_get(L_ACC0);
+                    self.local_get(L_VP0);
+                    self.i32_const(16);
+                    self.simd(0xAC);
+                    self.simd(0xAE);
+                    self.local_set(L_ACC0);
+
+                    self.local_get(L_ACC1);
+                    self.local_get(L_VP1);
+                    self.i32_const(16);
+                    self.simd(0xAC);
+                    self.simd(0xAE);
+                    self.local_set(L_ACC1);
+                } else {
+                    self.local_get(L_ACCL);
+                    self.local_get(L_VP0);
+                    self.local_get(L_VP1);
+                    self.i8x16_shuffle(SHUF_PACK_LO16);
+                    self.simd(0x8E);
+                    if !dead_accl || !dead_vd {
+                        self.local_tee(L_VM0);
+                    }
+                    self.local_get(L_ACCL);
+                    self.simd(0x30);
+                    self.local_set(L_VS);
+                    if !dead_accl || !dead_vd {
+                        self.local_get(L_VM0);
+                        self.local_set(L_ACCL);
+                    }
+
+                    self.local_get(L_ACC0);
+                    self.local_get(L_VP0);
+                    self.i32_const(16);
+                    self.simd(0xAC);
+                    self.simd(0xAE);
+                    self.local_get(L_VS);
+                    self.simd(0xA7);
+                    self.simd(0xB1);
+                    self.local_set(L_ACC0);
+
+                    self.local_get(L_ACC1);
+                    self.local_get(L_VP1);
+                    self.i32_const(16);
+                    self.simd(0xAC);
+                    self.simd(0xAE);
+                    self.local_get(L_VS);
+                    self.simd(0xA8);
+                    self.simd(0xB1);
+                    self.local_set(L_ACC1);
+                }
+            }
+        }
+
+        // Write clamped result to vpr[vd] (skipped when vd is proven overwritten before any read)
+        if dead_vd {
+            self.vcache_invalidate(vd);
+            return;
+        }
+        self.local_get(L_RSP);
+        match funct & 7 {
+            0 | 5 => {
+                self.local_get(L_ACC0);
+                self.local_get(L_ACC1);
+                self.simd(0x85);
+            }
+            1 => {
+                self.local_get(L_ACC0);
+                self.local_get(L_ACC1);
+                self.simd(0x86);
+                self.local_tee(L_VM0);
+                self.local_get(L_VM0);
+                self.i32_const(15);
+                self.simd(0x8C);
+                self.simd(0x50);
+            }
+            _ => {
+                // VMADL / VMADN clamp
+                self.local_get(L_ACCL);
+                // neg_ov = narrow_s(acc0 < -0x8000, acc1 < -0x8000)
+                self.local_get(L_ACC0);
+                self.i32x4_splat_const(-0x8000);
+                self.simd(0x39); // i32x4.lt_s
+                self.local_get(L_ACC1);
+                self.i32x4_splat_const(-0x8000);
+                self.simd(0x39);
+                self.simd(0x85);
+                self.simd(0x4F); // andnot(accl, neg_ov)
+                // pos_ov = narrow_s(acc0 > 0x7FFF, acc1 > 0x7FFF)
+                self.local_get(L_ACC0);
+                self.i32x4_splat_const(0x7FFF);
+                self.simd(0x3B); // i32x4.gt_s
+                self.local_get(L_ACC1);
+                self.i32x4_splat_const(0x7FFF);
+                self.simd(0x3B);
+                self.simd(0x85);
+                self.simd(0x50); // or
+            }
+        }
+        self.store_vpr_tos(vd);
+    }
+}
+
+fn push_section(out: &mut Vec<u8>, id: u8, body: &[u8]) {
+    out.push(id);
+    let mut len = body.len() as u32;
+    loop {
+        let mut byte = (len & 0x7F) as u8;
+        len >>= 7;
+        if len != 0 {
+            byte |= 0x80;
+        }
+        out.push(byte);
+        if len == 0 {
+            break;
+        }
+    }
+    out.extend_from_slice(body);
+}
+
+fn build_blocks(cache: &ImemCache) -> Vec<Block> {
+    let words = &cache.words;
+    let safe = &cache.safe_steps;
+    let lut = &*cache.jit_lut;
+    let mut blocks: Vec<Block> = Vec::new();
+    for start_pc in 0..1024 {
+        let bid = lut[start_pc];
+        if bid < 0 || (bid as usize) >= MAX_JIT_BLOCKS {
+            continue;
+        }
+        debug_assert_eq!(bid as usize, blocks.len());
+        let mut body = Vec::new();
+        let mut cur = start_pc;
+        let term = loop {
+            let w = words[cur];
+            if ImemCache::is_branch_or_jump(w) {
+                let d = (cur + 1) & 1023;
+                if safe[d] > 0 && !ImemCache::is_branch_or_jump(words[d]) {
+                    break Term::Branch {
+                        branch_pc: cur,
+                        branch_word: w,
+                        delay_word: words[d],
+                    };
+                }
+                break Term::BranchUnsafeDelay {
+                    branch_pc: cur,
+                    branch_word: w,
+                };
+            }
+            body.push(w);
+            let next = (cur + 1) & 1023;
+            if next == 0 || next >= cache.jit_end || lut[next] >= 0 || safe[next] == 0 || body.len() >= 32 {
+                break Term::Fallthrough { next_pc: next };
+            }
+            cur = next;
+        };
+        blocks.push(Block {
+            start_pc,
+            body,
+            term,
+        });
+    }
+    blocks
+}
+
+/// Emit a complete valid Wasm 1.0 + `simd128` module for `cache` into `out`.
+pub(crate) fn emit_wasm(cache: &ImemCache, out: &mut Vec<u8>) {
+    out.clear();
+    let blocks = build_blocks(cache);
+    let n = blocks.len();
+    let lut = &*cache.jit_lut;
+
+    // Magic + version 1
+    out.extend_from_slice(&[0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00]);
+
+    // Section 1: Type section
+    // type 0: (i32, i32) -> ()                    [e.h helper]
+    // type 1: (i32, i32, i32, i32, i32) -> (i32)  [exported run]
+    let type_sec = [
+        2,
+        0x60, 2, 0x7F, 0x7F, 0,
+        0x60, 5, 0x7F, 0x7F, 0x7F, 0x7F, 0x7F, 1, 0x7F,
+    ];
+    push_section(out, 1, &type_sec);
+
+    // Section 2: Import section
+    // import 0: "e" "m" memory(min=1)
+    // import 1: "e" "h" func(type=0)
+    let import_sec = [
+        2,
+        1, b'e', 1, b'm', 0x02, 0x00, 1,
+        1, b'e', 1, b'h', 0x00, 0,
+    ];
+    push_section(out, 2, &import_sec);
+
+    // Section 3: Function section (func 1 = type 1)
+    push_section(out, 3, &[1, 1]);
+
+    // Section 7: Export section ("run" -> func 1)
+    push_section(out, 7, &[1, 3, b'r', b'u', b'n', 0x00, 1]);
+
+    // Section 10: Code section
+    let mut w = WasmBuf::new(n * 192 + 512);
+    // Local declarations: 2 groups (4+GC_SLOTS x i32, 8+VC_SLOTS x v128)
+    w.uleb(2);
+    w.uleb(4 + GC_SLOTS as u32);
+    w.op(0x7F);
+    w.uleb(8 + VC_SLOTS as u32);
+    w.op(0x7B);
+
+    if n == 0 {
+        w.local_get(L_REM);
+        w.op(0x0B);
+    } else {
+        // Entry: L_BLK is passed directly by caller. Load accumulator into v128 locals.
+        w.local_get(L_RSP);
+        w.v128_load(2, Rsp::OFF_ACC_HI_MD);
+        w.local_set(L_ACC0);
+        w.local_get(L_RSP);
+        w.v128_load(2, Rsp::OFF_ACC_HI_MD + 16);
+        w.local_set(L_ACC1);
+        w.local_get(L_RSP);
+        w.v128_load(2, Rsp::OFF_ACC_LO);
+        w.local_set(L_ACCL);
+
+        // block $exit_delay (custom next_pc already in L_T2)
+        w.op(0x02);
+        w.op(0x40);
+        // block $exit (sequential next_pc = (L_PC + 1) & 1023)
+        w.op(0x02);
+        w.op(0x40);
+        // loop $dispatch
+        w.op(0x03);
+        w.op(0x40);
+        // Open N nested case blocks
+        for _ in 0..n {
+            w.op(0x02);
+            w.op(0x40);
+        }
+        // Dispatch br_table over $blk (default -> exit at depth n+1)
+        w.local_get(L_BLK);
+        w.op(0x0E);
+        w.uleb(n as u32);
+        for k in 0..n {
+            w.uleb(k as u32);
+        }
+        w.uleb((n + 1) as u32); // default -> $exit
+
+        let blk_of = |pc: usize| -> i32 {
+            let b = lut[pc & 1023];
+            if b >= 0 && (b as usize) < n {
+                b as i32
+            } else {
+                -1
+            }
+        };
+
+        for (k, blk) in blocks.iter().enumerate() {
+            w.op(0x0B); // end case_k -> body of block k begins here!
+            w.vcache_clear();
+            w.gcache_clear();
+            let base_dispatch = (n - 1 - k) as u32;
+            let base_exit = (n - k) as u32;
+            let blen = blk.len() as i32;
+
+            // Check if this block is a tight self-loop (conditional branch jumping back to block k).
+            let self_loop = match blk.term {
+                Term::Branch { branch_pc, branch_word, .. } => {
+                    let bop = branch_word >> 26;
+                    if matches!(bop, 1 | 4..=7) {
+                        let d = (branch_pc + 1) & 1023;
+                        let target = ((d as i32).wrapping_add(branch_word as i16 as i32) as usize) & 1023;
+                        blk_of(target) == k as i32
+                    } else {
+                        false
+                    }
+                }
+                Term::Fallthrough { .. } | Term::BranchUnsafeDelay { .. } => false,
+            };
+
+            let gpr_rw = |instr: u32| -> (u32, u32) {
+                if instr == 0 {
+                    return (0, 0);
+                }
+                let op = instr >> 26;
+                let rs = (instr >> 21) & 31;
+                let rt = (instr >> 16) & 31;
+                let rd = (instr >> 11) & 31;
+                let (r, wr) = match op {
+                    0 => {
+                        let f = instr & 63;
+                        let r = if matches!(f, 0 | 2 | 3) {
+                            1u32 << rt
+                        } else {
+                            (1u32 << rs) | (1u32 << rt)
+                        };
+                        (r, 1u32 << rd)
+                    }
+                    8..=14 => (1u32 << rs, 1u32 << rt),
+                    15 => (0, 1u32 << rt),
+                    0x10 => {
+                        if rs == 0 {
+                            (0, 1u32 << rt)
+                        } else if rs == 4 {
+                            (1u32 << rt, 0)
+                        } else {
+                            (0, 0)
+                        }
+                    }
+                    0x12 if instr & (1 << 25) == 0 => {
+                        if rs == 0 || rs == 2 {
+                            (0, 1u32 << rt)
+                        } else if rs == 4 || rs == 6 {
+                            (1u32 << rt, 0)
+                        } else {
+                            (0, 0)
+                        }
+                    }
+                    0x20..=0x25 => (1u32 << rs, 1u32 << rt),
+                    0x28..=0x2B => ((1u32 << rs) | (1u32 << rt), 0),
+                    0x32 | 0x3A => (1u32 << rs, 0),
+                    _ => (0, 0),
+                };
+                (r & !1u32, wr & !1u32)
+            };
+
+            let (dispatch_d, exit_d) = if self_loop && blen > 0 {
+                // Hoist loop-invariant and hot mutable VPRs/GPRs into pinned locals BEFORE `loop $self`.
+                let mut vpr_reads = [0u16; 32];
+                let mut vpr_writes = [0u16; 32];
+                let mut gpr_reads = [0u16; 32];
+                let mut gpr_writes = [0u16; 32];
+                let mut vpr_written = 0u32;
+                let mut vpr_mut_blocked = 0u32;
+                let mut gpr_written = 0u32;
+                let delay_word_opt = match blk.term {
+                    Term::Branch { branch_word, delay_word, .. } => {
+                        let bop = branch_word >> 26;
+                        let rs = ((branch_word >> 21) & 31) as usize;
+                        let rt = ((branch_word >> 16) & 31) as usize;
+                        match bop {
+                            1 => {
+                                if rs != 0 { gpr_reads[rs] += 1; }
+                                if (rt & 0x10) != 0 {
+                                    gpr_written |= 1u32 << 31;
+                                    gpr_writes[31] += 1;
+                                }
+                            }
+                            4 if rs != rt => {
+                                if rs != 0 { gpr_reads[rs] += 1; }
+                                if rt != 0 { gpr_reads[rt] += 1; }
+                            }
+                            5 => {
+                                if rs != 0 { gpr_reads[rs] += 1; }
+                                if rt != 0 { gpr_reads[rt] += 1; }
+                            }
+                            6 | 7 => {
+                                if rs != 0 { gpr_reads[rs] += 1; }
+                            }
+                            _ => {}
+                        }
+                        Some(delay_word)
+                    }
+                    Term::Fallthrough { .. } | Term::BranchUnsafeDelay { .. } => None,
+                };
+                for &instr in blk.body.iter().chain(delay_word_opt.iter()) {
+                    if instr == 0 {
+                        continue;
+                    }
+                    let op = instr >> 26;
+                    let (gr, gw) = gpr_rw(instr);
+                    gpr_written |= gw;
+                    let mut wm = gw;
+                    while wm != 0 {
+                        let r = wm.trailing_zeros() as usize;
+                        gpr_writes[r] += 1;
+                        wm &= wm - 1;
+                    }
+                    if !matches!(op, 0 | 8..=15 | 0x10 | 0x12 | 0x20..=0x25 | 0x28..=0x2B | 0x32 | 0x3A) {
+                        gpr_written = u32::MAX;
+                        vpr_written = u32::MAX;
+                        vpr_mut_blocked = u32::MAX;
+                    }
+                    let mut m = gr;
+                    while m != 0 {
+                        let r = m.trailing_zeros() as usize;
+                        gpr_reads[r] += 1;
+                        m &= m - 1;
+                    }
+                    match op {
+                        0x12 => {
+                            if instr & (1 << 25) != 0 {
+                                let funct = instr & 63;
+                                let vd = ((instr >> 6) & 31) as usize;
+                                let vs = ((instr >> 11) & 31) as usize;
+                                let vt = ((instr >> 16) & 31) as usize;
+                                match funct {
+                                    0x00 | 0x01 | 0x04..=0x09 | 0x0C..=0x11 | 0x13..=0x15
+                                    | 0x24..=0x2D => {
+                                        vpr_written |= 1u32 << vd;
+                                        vpr_writes[vd] += 1;
+                                        vpr_reads[vs] += 1;
+                                        vpr_reads[vt] += 1;
+                                    }
+                                    0x20..=0x23 => {
+                                        vpr_written |= 1u32 << vd;
+                                        vpr_mut_blocked |= 1u32 << vd;
+                                        vpr_reads[vs] += 1;
+                                        vpr_reads[vt] += 1;
+                                    }
+                                    0x1D => {
+                                        vpr_written |= 1u32 << vd;
+                                        vpr_writes[vd] += 1;
+                                    }
+                                    0x30..=0x36 => {
+                                        vpr_written |= 1u32 << vd;
+                                        vpr_mut_blocked |= (1u32 << vd) | (1u32 << vt);
+                                        vpr_reads[vt] += 1;
+                                    }
+                                    0x37 => {}
+                                    _ => {
+                                        vpr_written = u32::MAX;
+                                        vpr_mut_blocked = u32::MAX;
+                                    }
+                                }
+                            } else {
+                                let mv = (instr >> 21) & 31;
+                                let rd = ((instr >> 11) & 31) as usize;
+                                match mv {
+                                    0 => {
+                                        vpr_reads[rd] += 1;
+                                        vpr_mut_blocked |= 1u32 << rd;
+                                    }
+                                    4 => {
+                                        vpr_written |= 1u32 << rd;
+                                        vpr_mut_blocked |= 1u32 << rd;
+                                    }
+                                    2 | 6 => {}
+                                    _ => {
+                                        vpr_written = u32::MAX;
+                                        vpr_mut_blocked = u32::MAX;
+                                        gpr_written = u32::MAX;
+                                    }
+                                }
+                            }
+                        }
+                        0x32 => {
+                            let rd = (instr >> 11) & 31;
+                            let vt = ((instr >> 16) & 31) as usize;
+                            let e = (instr >> 7) & 15;
+                            if rd == 11 {
+                                vpr_written = u32::MAX;
+                                vpr_mut_blocked = u32::MAX;
+                            } else {
+                                vpr_written |= 1u32 << vt;
+                                vpr_writes[vt] += 1;
+                                let mut_ok = ((rd == 4 || rd == 6 || rd == 7) && e == 0)
+                                    || (rd == 3 && (e == 0 || e == 8));
+                                if !mut_ok {
+                                    vpr_mut_blocked |= 1u32 << vt;
+                                }
+                            }
+                        }
+                        0x3A => {
+                            let rd = (instr >> 11) & 31;
+                            let vt = ((instr >> 16) & 31) as usize;
+                            let e = (instr >> 7) & 15;
+                            if rd == 11 {
+                                vpr_mut_blocked = u32::MAX;
+                            } else {
+                                vpr_reads[vt] += 1;
+                                let mut_ok = ((rd == 4 || rd == 5 || rd == 6 || rd == 7) && e == 0)
+                                    || (rd == 3 && (e == 0 || e == 8))
+                                    || (rd == 2 && (e & 3) == 0 && e <= 12)
+                                    || (rd == 1 && (e & 1) == 0 && e <= 14);
+                                if !mut_ok {
+                                    vpr_mut_blocked |= 1u32 << vt;
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                // Pin hottest read-only AND mutable loop VPRs (accumulators / vertex regs!).
+                let mut v_cands: [(u16, u8, bool); 32] = [(0, 0, false); 32];
+                let mut nv = 0usize;
+                for v in 0..32 {
+                    let is_mut = (vpr_written & (1u32 << v)) != 0;
+                    if !is_mut && vpr_reads[v] > 0 {
+                        v_cands[nv] = (vpr_reads[v], v as u8, false);
+                        nv += 1;
+                    } else if is_mut
+                        && (vpr_mut_blocked & (1u32 << v)) == 0
+                        && (vpr_reads[v] > 0 || vpr_writes[v] >= 2)
+                    {
+                        let score = vpr_reads[v].saturating_add(vpr_writes[v].saturating_mul(2));
+                        v_cands[nv] = (score, v as u8, true);
+                        nv += 1;
+                    }
+                }
+                v_cands[..nv].sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                let has_unpinned_hot_vpr = (0..32).any(|v| {
+                    (vpr_reads[v] > 0)
+                        && !v_cands[..nv.min(VC_SLOTS)].iter().any(|&(_, rv, _)| rv as usize == v)
+                });
+                let max_vpin = if has_unpinned_hot_vpr { VC_SLOTS - 1 } else { VC_SLOTS };
+                let n_vpin = nv.min(max_vpin);
+                for i in 0..n_vpin {
+                    let (_, v_u8, is_mut) = v_cands[i];
+                    let v = v_u8 as usize;
+                    w.local_get(L_RSP);
+                    w.v128_load(2, Rsp::OFF_VPR + (v as u32) * 16);
+                    w.local_set(L_VC_BASE + i as u32);
+                    w.vcache[i] = v_u8;
+                    w.vcache_mut[i] = is_mut;
+                }
+                w.vcache_pin = n_vpin;
+
+                // Pin hottest read-only AND mutable loop GPRs (induction counters / DMEM pointers!).
+                let allow_mut_gpr = gpr_written != u32::MAX;
+                let mut g_cands: [(u16, u8, bool); 32] = [(0, 0, false); 32];
+                let mut ng = 0usize;
+                for r in 1..32 {
+                    let is_mut = (gpr_written & (1u32 << r)) != 0;
+                    if !is_mut && gpr_reads[r] > 0 {
+                        g_cands[ng] = (gpr_reads[r], r as u8, false);
+                        ng += 1;
+                    } else if allow_mut_gpr && is_mut && (gpr_reads[r] > 0 || gpr_writes[r] >= 2) {
+                        let score = gpr_reads[r].saturating_add(gpr_writes[r].saturating_mul(2));
+                        g_cands[ng] = (score, r as u8, true);
+                        ng += 1;
+                    }
+                }
+                g_cands[..ng].sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                let n_gpin = ng.min(GC_SLOTS);
+                for i in 0..n_gpin {
+                    let (_, r_u8, is_mut) = g_cands[i];
+                    let r = r_u8 as usize;
+                    w.local_get(L_RSP);
+                    w.i32_load(2, Rsp::OFF_GPR + (r as u32) * 4);
+                    w.local_set(L_GC_BASE + i as u32);
+                    w.gcache[i] = r_u8;
+                    w.gcache_mut[i] = is_mut;
+                }
+                w.gcache_pin = n_gpin;
+
+                w.op(0x03); // loop $self
+                w.op(0x40);
+                (base_dispatch + 1, base_exit + 1)
+            } else if self_loop {
+                w.op(0x03); // loop $self
+                w.op(0x40);
+                (base_dispatch + 1, base_exit + 1)
+            } else {
+                (base_dispatch, base_exit)
+            };
+
+            // Budget check: if rem < blen { pc = start_pc; br $exit }
+            if blen == 0 {
+                w.i32_const(blk.start_pc as i32);
+                w.local_set(L_PC);
+                w.br(exit_d);
+            } else {
+                w.local_get(L_REM);
+                w.i32_const(blen);
+                w.op(0x49); // lt_u
+                w.op(0x04);
+                w.op(0x40);
+                if self_loop {
+                    w.vcache_flush_mut();
+                    w.gcache_flush_mut();
+                }
+                w.i32_const(blk.start_pc as i32);
+                w.local_set(L_PC);
+                w.br(exit_d + 1);
+                w.op(0x0B);
+
+                w.local_get(L_REM);
+                w.i32_const(blen);
+                w.op(0x6B); // sub
+                w.local_set(L_REM);
+
+                // Compute intra-block dead-vpr[vd] mask (backward) and vco_known_zero (forward)
+                // across `blk.body` + optional `delay_word` (which always executes right after `body`).
+                let delay_opt = match blk.term {
+                    Term::Branch { delay_word, .. } => Some(delay_word),
+                    Term::Fallthrough { .. } | Term::BranchUnsafeDelay { .. } => None,
+                };
+                let n_inst = blk.body.len() + usize::from(delay_opt.is_some());
+                let mut dead_vd_arr = [false; 36];
+                let mut dead_accl_arr = [false; 36];
+                let mut dead_acchm_arr = [false; 36];
+                let mut read_later_arr = [0u32; 36];
+                let mut gpr_read_later_arr = [0u32; 36];
+                let mut vpr_overwritten_later_arr = [0u32; 36];
+                let mut dead_vpr = 0u32;
+                let mut live_read_vpr = 0u32;
+                let mut live_read_gpr = match blk.term {
+                    Term::BranchUnsafeDelay { branch_word, .. } => {
+                        let bop = branch_word >> 26;
+                        let rs = (branch_word >> 21) & 31;
+                        let rt = (branch_word >> 16) & 31;
+                        let r = match bop {
+                            0 | 1 | 6 | 7 => 1u32 << rs,
+                            4 if rs != rt => (1u32 << rs) | (1u32 << rt),
+                            5 => (1u32 << rs) | (1u32 << rt),
+                            _ => 0,
+                        };
+                        r & !1u32
+                    }
+                    _ => 0,
+                };
+                let mut overwritten_vpr = 0u32;
+                let mut dead_accl = false;
+                let mut dead_acchm = false;
+                for i in (0..n_inst).rev() {
+                    read_later_arr[i] = live_read_vpr;
+                    let instr = if i < blk.body.len() {
+                        blk.body[i]
+                    } else {
+                        delay_opt.unwrap()
+                    };
+                    if i == blk.body.len() {
+                        // Delay slot executes after branch condition + link write.
+                        gpr_read_later_arr[i] = 0;
+                        vpr_overwritten_later_arr[i] = 0;
+                        let (gr, _) = gpr_rw(instr);
+                        live_read_gpr = gr;
+                        if let Term::Branch { branch_word, .. } = blk.term {
+                            let bop = branch_word >> 26;
+                            let rs = (branch_word >> 21) & 31;
+                            let rt = (branch_word >> 16) & 31;
+                            let rd = (branch_word >> 11) & 31;
+                            match bop {
+                                0 => {
+                                    if (branch_word & 63) == 9 && rd != 0 {
+                                        live_read_gpr &= !(1u32 << rd);
+                                    }
+                                    live_read_gpr |= 1u32 << rs;
+                                }
+                                1 => {
+                                    if (rt & 0x10) != 0 {
+                                        live_read_gpr &= !(1u32 << 31);
+                                    }
+                                    live_read_gpr |= 1u32 << rs;
+                                }
+                                3 => live_read_gpr &= !(1u32 << 31),
+                                4 if rs != rt => live_read_gpr |= (1u32 << rs) | (1u32 << rt),
+                                5 => live_read_gpr |= (1u32 << rs) | (1u32 << rt),
+                                6 | 7 => live_read_gpr |= 1u32 << rs,
+                                _ => {}
+                            }
+                            live_read_gpr &= !1u32;
+                        }
+                    } else {
+                        gpr_read_later_arr[i] = live_read_gpr;
+                        vpr_overwritten_later_arr[i] = overwritten_vpr;
+                        let (gr, gw) = gpr_rw(instr);
+                        live_read_gpr = (live_read_gpr & !gw) | gr;
+                    }
+                    if instr == 0 {
+                        continue;
+                    }
+                    let op = instr >> 26;
+                    match op {
+                        0x12 => {
+                            if instr & (1 << 25) != 0 {
+                                let funct = instr & 63;
+                                let vd = ((instr >> 6) & 31) as usize;
+                                let vs = ((instr >> 11) & 31) as usize;
+                                let vt = ((instr >> 16) & 31) as usize;
+                                match funct {
+                                    0x00 | 0x01 | 0x04..=0x07 => {
+                                        dead_vd_arr[i] = (dead_vpr & (1u32 << vd)) != 0;
+                                        dead_accl_arr[i] = dead_accl;
+                                        dead_acchm_arr[i] = dead_acchm;
+                                        dead_accl = true;
+                                        dead_acchm = true;
+                                        dead_vpr |= 1u32 << vd;
+                                        dead_vpr &= !((1u32 << vs) | (1u32 << vt));
+                                        live_read_vpr &= !(1u32 << vd);
+                                        live_read_vpr |= (1u32 << vs) | (1u32 << vt);
+                                        overwritten_vpr |= 1u32 << vd;
+                                    }
+                                    0x10 | 0x11 | 0x13 | 0x20..=0x23 | 0x27 | 0x28..=0x2D => {
+                                        dead_vd_arr[i] = (dead_vpr & (1u32 << vd)) != 0;
+                                        dead_accl_arr[i] = dead_accl;
+                                        dead_accl = true;
+                                        dead_vpr |= 1u32 << vd;
+                                        dead_vpr &= !((1u32 << vs) | (1u32 << vt));
+                                        live_read_vpr &= !(1u32 << vd);
+                                        live_read_vpr |= (1u32 << vs) | (1u32 << vt);
+                                        overwritten_vpr |= 1u32 << vd;
+                                    }
+                                    0x0F => {
+                                        // VMADH: reads acc0/acc1, does NOT read or write accl
+                                        dead_vd_arr[i] = (dead_vpr & (1u32 << vd)) != 0;
+                                        dead_acchm = false;
+                                        dead_vpr |= 1u32 << vd;
+                                        dead_vpr &= !((1u32 << vs) | (1u32 << vt));
+                                        live_read_vpr &= !(1u32 << vd);
+                                        live_read_vpr |= (1u32 << vs) | (1u32 << vt);
+                                        overwritten_vpr |= 1u32 << vd;
+                                    }
+                                    0x08 | 0x09 | 0x0C..=0x0E => {
+                                        // VMACF/VMACU/VMADL/VMADM/VMADN: read & write acc0/acc1/accl
+                                        dead_vd_arr[i] = (dead_vpr & (1u32 << vd)) != 0;
+                                        dead_accl_arr[i] = dead_accl;
+                                        dead_accl = false;
+                                        dead_acchm = false;
+                                        dead_vpr |= 1u32 << vd;
+                                        dead_vpr &= !((1u32 << vs) | (1u32 << vt));
+                                        live_read_vpr &= !(1u32 << vd);
+                                        live_read_vpr |= (1u32 << vs) | (1u32 << vt);
+                                        overwritten_vpr |= 1u32 << vd;
+                                    }
+                                    0x14 | 0x15 | 0x24..=0x26 => {
+                                        // VADDC/VSUBC/VCL/VCH/VCR: overwrite accl without reading it
+                                        dead_vd_arr[i] = (dead_vpr & (1u32 << vd)) != 0;
+                                        dead_accl_arr[i] = dead_accl;
+                                        dead_accl = true;
+                                        dead_vpr |= 1u32 << vd;
+                                        dead_vpr &= !((1u32 << vs) | (1u32 << vt));
+                                        live_read_vpr &= !(1u32 << vd);
+                                        live_read_vpr |= (1u32 << vs) | (1u32 << vt);
+                                        overwritten_vpr |= 1u32 << vd;
+                                    }
+                                    0x1D => {
+                                        // VSAR reads accumulator
+                                        dead_accl = false;
+                                        dead_acchm = false;
+                                        dead_vpr |= 1u32 << vd;
+                                        live_read_vpr &= !(1u32 << vd);
+                                        overwritten_vpr |= 1u32 << vd;
+                                    }
+                                    0x30..=0x36 => {
+                                        // VRCP..VRSQH / VMOV: write accl without reading it
+                                        dead_accl_arr[i] = dead_accl;
+                                        dead_accl = true;
+                                        dead_vpr &= !((1u32 << vd) | (1u32 << vs) | (1u32 << vt));
+                                        live_read_vpr |= 1u32 << vt;
+                                    }
+                                    0x37 => {}
+                                    _ => {
+                                        dead_accl = false;
+                                        dead_acchm = false;
+                                        dead_vpr &= !((1u32 << vd) | (1u32 << vs) | (1u32 << vt));
+                                        live_read_vpr |= (1u32 << vs) | (1u32 << vt);
+                                        overwritten_vpr = 0;
+                                    }
+                                }
+                            } else {
+                                let mv = (instr >> 21) & 31;
+                                let rd = ((instr >> 11) & 31) as usize;
+                                if mv == 0 || mv == 4 {
+                                    dead_vpr &= !(1u32 << rd);
+                                    if mv == 0 {
+                                        live_read_vpr |= 1u32 << rd;
+                                    }
+                                }
+                            }
+                        }
+                        0x32 => {
+                            let rd = (instr >> 11) & 31;
+                            let vt = ((instr >> 16) & 31) as usize;
+                            let e = (instr >> 7) & 15;
+                            if rd == 11 {
+                                dead_vpr = 0;
+                                live_read_vpr = 0;
+                                overwritten_vpr = 0;
+                            } else {
+                                dead_vpr &= !(1u32 << vt);
+                                if (rd == 4 || rd == 6 || rd == 7) && e == 0 {
+                                    live_read_vpr &= !(1u32 << vt);
+                                    if rd == 6 || rd == 7 {
+                                        overwritten_vpr |= 1u32 << vt;
+                                    }
+                                }
+                            }
+                        }
+                        0x3A => {
+                            let rd = (instr >> 11) & 31;
+                            let vt = ((instr >> 16) & 31) as usize;
+                            if rd == 11 {
+                                dead_vpr = 0;
+                                live_read_vpr = u32::MAX;
+                                overwritten_vpr = 0;
+                            } else {
+                                dead_vpr &= !(1u32 << vt);
+                                live_read_vpr |= 1u32 << vt;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                let mut vco_zero = false;
+                let mut accl_zero = false;
+                let update_flags = |instr: u32, vco_z: &mut bool, accl_z: &mut bool| {
+                    if (instr >> 26) == 0x12 {
+                        if instr & (1 << 25) != 0 {
+                            let f = instr & 63;
+                            match f {
+                                0x10 | 0x11 | 0x20..=0x24 | 0x26 | 0x27 => *vco_z = true,
+                                0x14 | 0x15 | 0x25 => *vco_z = false,
+                                0x00 | 0x01 | 0x04..=0x09 | 0x0C..=0x0F | 0x13 | 0x1D
+                                | 0x28..=0x2D | 0x30..=0x37 => {}
+                                _ => *vco_z = false,
+                            }
+                            match f {
+                                0x07 => *accl_z = true,
+                                0x2C => {
+                                    let vs = (instr >> 11) & 31;
+                                    let vt = (instr >> 16) & 31;
+                                    let e = (instr >> 21) & 15;
+                                    *accl_z = vs == vt && e == 0;
+                                }
+                                0x0F | 0x1D | 0x37 => {}
+                                _ => *accl_z = false,
+                            }
+                        } else if ((instr >> 21) & 31) == 6 {
+                            *vco_z = false;
+                        }
+                    }
+                };
+                for (i, &instr) in blk.body.iter().enumerate() {
+                    w.read_later = read_later_arr[i];
+                    w.gpr_read_later = gpr_read_later_arr[i];
+                    w.vpr_overwritten_later = vpr_overwritten_later_arr[i];
+                    w.emit_instr(
+                        instr,
+                        dead_vd_arr[i],
+                        dead_accl_arr[i],
+                        dead_acchm_arr[i],
+                        vco_zero,
+                        accl_zero,
+                    );
+                    update_flags(instr, &mut vco_zero, &mut accl_zero);
+                }
+                w.read_later = 0;
+                w.vpr_overwritten_later = 0;
+                w.gpr_read_later = delay_opt.map_or(0, |dw| gpr_rw(dw).0);
+
+                let emit_jump_blk = |w: &mut WasmBuf, target_blk: i32, extra_d: u32| {
+                    if target_blk > k as i32 {
+                        let fwd_d = (target_blk as usize - k - 1) as u32
+                            + u32::from(self_loop)
+                            + extra_d;
+                        if fwd_d != 0 || extra_d != 0 || self_loop {
+                            w.br(fwd_d);
+                        }
+                        // When fwd_d == 0 && extra_d == 0 && !self_loop, falls straight
+                        // through into `end case_{k+1}` with zero bytes and zero br_table!
+                    } else {
+                        w.i32_const(target_blk);
+                        w.local_set(L_BLK);
+                        w.br(dispatch_d + extra_d);
+                    }
+                };
+
+                match blk.term {
+                    Term::Fallthrough { next_pc } => {
+                        w.vcache_flush_all();
+                        let nb = blk_of(next_pc);
+                        if nb >= 0 {
+                            emit_jump_blk(&mut w, nb, 0);
+                        } else {
+                            w.i32_const(next_pc as i32);
+                            w.local_set(L_PC);
+                            w.br(exit_d);
+                        }
+                    }
+                    Term::BranchUnsafeDelay {
+                        branch_pc,
+                        branch_word,
+                    } => {
+                        w.vcache_flush_all();
+                        let bop = branch_word >> 26;
+                        let rs = ((branch_word >> 21) & 31) as usize;
+                        let rt = ((branch_word >> 16) & 31) as usize;
+                        let rd = ((branch_word >> 11) & 31) as usize;
+                        let d = (branch_pc + 1) & 1023;
+                        let fall_pc = (branch_pc + 2) & 1023;
+                        let link = ((fall_pc << 2) & 0xFFC) as i32;
+                        w.gpr_read_later = 0;
+                        match bop {
+                            0 => {
+                                // JR / JALR
+                                let funct = branch_word & 63;
+                                w.load_gpr(rs);
+                                w.i32_const(2);
+                                w.op(0x76);
+                                w.i32_const(1023);
+                                w.op(0x71);
+                                w.local_set(L_T2);
+                                if funct == 0x09 && rd != 0 {
+                                    w.store_gpr(rd, |b| b.i32_const(link));
+                                }
+                            }
+                            2 | 3 => {
+                                // J / JAL
+                                let target_pc = (branch_word as usize) & 1023;
+                                if bop == 3 {
+                                    w.store_gpr(31, |b| b.i32_const(link));
+                                }
+                                w.i32_const(target_pc as i32);
+                                w.local_set(L_T2);
+                            }
+                            _ => {
+                                let target_pc = ((d as i32)
+                                    .wrapping_add(branch_word as i16 as i32)
+                                    as usize)
+                                    & 1023;
+                                if bop == 4 && rs == rt {
+                                    w.i32_const(target_pc as i32);
+                                    w.local_set(L_T2);
+                                } else {
+                                    w.i32_const(target_pc as i32);
+                                    w.i32_const(fall_pc as i32);
+                                    match bop {
+                                        1 => {
+                                            w.load_gpr(rs);
+                                            w.i32_const(0);
+                                            w.op(if rt & 1 != 0 { 0x4E } else { 0x48 });
+                                        }
+                                        4 => {
+                                            if rs == 0 {
+                                                w.load_gpr(rt);
+                                                w.op(0x45);
+                                            } else if rt == 0 {
+                                                w.load_gpr(rs);
+                                                w.op(0x45);
+                                            } else {
+                                                w.load_gpr(rs);
+                                                w.load_gpr(rt);
+                                                w.op(0x46);
+                                            }
+                                        }
+                                        5 => {
+                                            if rs == 0 {
+                                                w.load_gpr(rt);
+                                            } else if rt == 0 {
+                                                w.load_gpr(rs);
+                                            } else {
+                                                w.load_gpr(rs);
+                                                w.load_gpr(rt);
+                                                w.op(0x47);
+                                            }
+                                        }
+                                        6 => {
+                                            w.load_gpr(rs);
+                                            w.i32_const(0);
+                                            w.op(0x4C);
+                                        }
+                                        _ => {
+                                            w.load_gpr(rs);
+                                            w.i32_const(0);
+                                            w.op(0x4A);
+                                        }
+                                    }
+                                    w.op(0x1B); // select(target_pc, fall_pc, cond)
+                                    w.local_set(L_T2);
+                                    if bop == 1 && (rt & 0x10) != 0 {
+                                        w.store_gpr(31, |b| b.i32_const(link));
+                                    }
+                                }
+                            }
+                        }
+                        w.i32_const(d as i32);
+                        w.local_set(L_PC);
+                        w.br(exit_d + 1); // -> $exit_delay
+                    }
+                    Term::Branch {
+                        branch_pc,
+                        branch_word,
+                        delay_word,
+                    } => {
+                        let bop = branch_word >> 26;
+                        let rs = ((branch_word >> 21) & 31) as usize;
+                        let rt = ((branch_word >> 16) & 31) as usize;
+                        let rd = ((branch_word >> 11) & 31) as usize;
+                        let d = (branch_pc + 1) & 1023;
+                        let fall_pc = (branch_pc + 2) & 1023;
+                        let link = ((fall_pc << 2) & 0xFFC) as i32;
+
+                        match bop {
+                            0 => {
+                                // JR / JALR
+                                let funct = branch_word & 63;
+                                // Compute dynamic target BEFORE link write or delay slot!
+                                w.load_gpr(rs);
+                                w.i32_const(2);
+                                w.op(0x76);
+                                w.i32_const(1023);
+                                w.op(0x71);
+                                w.local_set(L_T2);
+                                if funct == 0x09 && rd != 0 {
+                                    w.store_gpr(rd, |b| b.i32_const(link));
+                                }
+                                w.gpr_read_later = 0;
+                                w.emit_instr(delay_word, false, false, false, vco_zero, accl_zero);
+                                w.vcache_flush_all();
+                                // Look up next block from L_T2
+                                w.local_get(L_T2);
+                                w.i32_const(1);
+                                w.op(0x74);
+                                w.local_get(L_LUT);
+                                w.op(0x6A);
+                                w.i32_load16_s(1, 0);
+                                w.local_tee(L_BLK);
+                                w.i32_const(n as i32);
+                                w.op(0x4F); // ge_u -> exit
+                                w.op(0x04);
+                                w.op(0x40);
+                                w.local_get(L_T2);
+                                w.local_set(L_PC);
+                                w.br(exit_d + 1);
+                                w.op(0x0B);
+                                w.br(dispatch_d);
+                            }
+                            2 | 3 => {
+                                // J / JAL
+                                let target_pc = (branch_word as usize) & 1023;
+                                if bop == 3 {
+                                    w.store_gpr(31, |b| b.i32_const(link));
+                                }
+                                w.gpr_read_later = 0;
+                                w.emit_instr(delay_word, false, false, false, vco_zero, accl_zero);
+                                w.vcache_flush_all();
+                                let tb = blk_of(target_pc);
+                                if tb >= 0 {
+                                    emit_jump_blk(&mut w, tb, 0);
+                                } else {
+                                    w.i32_const(target_pc as i32);
+                                    w.local_set(L_PC);
+                                    w.br(exit_d);
+                                }
+                            }
+                            _ => {
+                                // Conditional branch (REGIMM 1, BEQ 4, BNE 5, BLEZ 6, BGTZ 7)
+                                let target_pc =
+                                    ((d as i32).wrapping_add(branch_word as i16 as i32) as usize) & 1023;
+                                if bop == 4 && rs == rt {
+                                    // Unconditional `BEQ $r, $r, target` (`B target`): zero condition test!
+                                    w.gpr_read_later = 0;
+                                    w.emit_instr(delay_word, false, false, false, vco_zero, accl_zero);
+                                    w.vcache_flush_all();
+                                    let tb = blk_of(target_pc);
+                                    if self_loop {
+                                        w.br(0);
+                                    } else if tb >= 0 {
+                                        emit_jump_blk(&mut w, tb, 0);
+                                    } else {
+                                        w.i32_const(target_pc as i32);
+                                        w.local_set(L_PC);
+                                        w.br(exit_d);
+                                    }
+                                } else {
+                                // Evaluate condition into L_T2 BEFORE link write or delay slot!
+                                match bop {
+                                    1 => {
+                                        w.load_gpr(rs);
+                                        w.i32_const(0);
+                                        w.op(if rt & 1 != 0 { 0x4E } else { 0x48 }); // ge_s / lt_s
+                                        w.local_set(L_T2);
+                                        if rt & 0x10 != 0 {
+                                            w.store_gpr(31, |b| b.i32_const(link));
+                                        }
+                                    }
+                                    4 => {
+                                        if rs == 0 {
+                                            w.load_gpr(rt);
+                                            w.op(0x45); // i32.eqz
+                                        } else if rt == 0 {
+                                            w.load_gpr(rs);
+                                            w.op(0x45); // i32.eqz
+                                        } else {
+                                            w.load_gpr(rs);
+                                            w.load_gpr(rt);
+                                            w.op(0x46); // eq
+                                        }
+                                        w.local_set(L_T2);
+                                    }
+                                    5 => {
+                                        if rs == 0 {
+                                            w.load_gpr(rt);
+                                        } else if rt == 0 {
+                                            w.load_gpr(rs);
+                                        } else {
+                                            w.load_gpr(rs);
+                                            w.load_gpr(rt);
+                                            w.op(0x47); // ne
+                                        }
+                                        w.local_set(L_T2);
+                                    }
+                                    6 => {
+                                        w.load_gpr(rs);
+                                        w.i32_const(0);
+                                        w.op(0x4C); // le_s
+                                        w.local_set(L_T2);
+                                    }
+                                    _ => {
+                                        w.load_gpr(rs);
+                                        w.i32_const(0);
+                                        w.op(0x4A); // gt_s
+                                        w.local_set(L_T2);
+                                    }
+                                }
+                                w.gpr_read_later = 0;
+                                w.emit_instr(delay_word, false, false, false, vco_zero, accl_zero);
+                                w.vcache_flush_all();
+
+                                let tb = blk_of(target_pc);
+                                let fb = blk_of(fall_pc);
+                                if self_loop {
+                                    // Direct tight loop back to start of this block!
+                                    w.local_get(L_T2);
+                                    w.br_if(0);
+                                    w.vcache_flush_mut();
+                                    w.gcache_flush_mut();
+                                    if fb >= 0 {
+                                        emit_jump_blk(&mut w, fb, 0);
+                                    } else {
+                                        w.i32_const(fall_pc as i32);
+                                        w.local_set(L_PC);
+                                        w.br(exit_d);
+                                    }
+                                } else if tb > k as i32 {
+                                    // Direct native forward conditional branch — zero br_table!
+                                    w.local_get(L_T2);
+                                    w.br_if((tb as usize - k - 1) as u32);
+                                    if fb >= 0 {
+                                        emit_jump_blk(&mut w, fb, 0);
+                                    } else {
+                                        w.i32_const(fall_pc as i32);
+                                        w.local_set(L_PC);
+                                        w.br(exit_d);
+                                    }
+                                } else if fb > k as i32 {
+                                    // Taken goes backward (or exits), fallthrough goes directly forward!
+                                    w.local_get(L_T2);
+                                    w.op(0x04);
+                                    w.op(0x40);
+                                    if tb >= 0 {
+                                        w.i32_const(tb);
+                                        w.local_set(L_BLK);
+                                        w.br(dispatch_d + 1);
+                                    } else {
+                                        w.i32_const(target_pc as i32);
+                                        w.local_set(L_PC);
+                                        w.br(exit_d + 1);
+                                    }
+                                    w.op(0x0B);
+                                    emit_jump_blk(&mut w, fb, 0);
+                                } else if tb >= 0 && fb >= 0 {
+                                    w.i32_const(tb);
+                                    w.i32_const(fb);
+                                    w.local_get(L_T2);
+                                    w.op(0x1B); // select
+                                    w.local_set(L_BLK);
+                                    w.br(dispatch_d);
+                                } else {
+                                    w.local_get(L_T2);
+                                    w.op(0x04);
+                                    w.op(0x40);
+                                    if tb >= 0 {
+                                        w.i32_const(tb);
+                                        w.local_set(L_BLK);
+                                        w.br(dispatch_d + 1);
+                                    } else {
+                                        w.i32_const(target_pc as i32);
+                                        w.local_set(L_PC);
+                                        w.br(exit_d + 1);
+                                    }
+                                    w.op(0x05);
+                                    if fb >= 0 {
+                                        w.i32_const(fb);
+                                        w.local_set(L_BLK);
+                                        w.br(dispatch_d + 1);
+                                    } else {
+                                        w.i32_const(fall_pc as i32);
+                                        w.local_set(L_PC);
+                                        w.br(exit_d + 1);
+                                    }
+                                    w.op(0x0B);
+                                }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if self_loop {
+                w.op(0x0B); // end loop $self
+            }
+        }
+
+        w.op(0x0B); // end loop $dispatch
+        w.op(0x0B); // end block $exit -> sequential next_pc = (L_PC + 1) & 1023
+
+        w.local_get(L_PC);
+        w.i32_const(1);
+        w.op(0x6A);
+        w.i32_const(1023);
+        w.op(0x71);
+        w.local_set(L_T2);
+
+        w.op(0x0B); // end block $exit_delay -> L_PC and L_T2 (next_pc) ready
+
+        // Store accumulator and updated (pc, next_pc) back into Rsp
+        w.local_get(L_RSP);
+        w.local_get(L_ACC0);
+        w.v128_store(2, Rsp::OFF_ACC_HI_MD);
+        w.local_get(L_RSP);
+        w.local_get(L_ACC1);
+        w.v128_store(2, Rsp::OFF_ACC_HI_MD + 16);
+        w.local_get(L_RSP);
+        w.local_get(L_ACCL);
+        w.v128_store(2, Rsp::OFF_ACC_LO);
+
+        w.local_get(L_RSP);
+        w.local_get(L_PC);
+        w.i32_const(2);
+        w.op(0x74);
+        w.i32_store16(1, Rsp::OFF_PC);
+
+        w.local_get(L_RSP);
+        w.local_get(L_T2);
+        w.i32_const(2);
+        w.op(0x74);
+        w.i32_store16(1, Rsp::OFF_NEXT_PC);
+
+        w.local_get(L_REM);
+        w.op(0x0B); // end function
+    }
+
+    let mut code_sec = Vec::with_capacity(w.b.len() + 16);
+    code_sec.push(1); // 1 function body
+    let mut blen = w.b.len() as u32;
+    loop {
+        let mut byte = (blen & 0x7F) as u8;
+        blen >>= 7;
+        if blen != 0 {
+            byte |= 0x80;
+        }
+        code_sec.push(byte);
+        if blen == 0 {
+            break;
+        }
+    }
+    code_sec.extend_from_slice(&w.b);
+    push_section(out, 10, &code_sec);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn emits_valid_wasm_header_for_simple_loop() {
+        let mut rsp = Rsp::new();
+        // Simple countdown loop in IMEM:
+        // 0: ADDIU r1, r1, -1
+        // 1: BNE r1, r0, -2 (target 0)
+        // 2: NOP
+        // 3: BREAK
+        let prog: [u32; 4] = [0x2421_FFFF, 0x1420_FFFE, 0x0000_0000, 0x0000_000D];
+        for (i, w) in prog.iter().enumerate() {
+            rsp.imem[i * 4..i * 4 + 4].copy_from_slice(&w.to_be_bytes());
+        }
+        let cache = rsp.jit_active_cache();
+        let mut wasm = Vec::new();
+        emit_wasm(&cache, &mut wasm);
+        assert_eq!(&wasm[0..8], &[0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00]);
+        assert!(wasm.len() > 64);
+        assert_eq!(cache.jit_lut[0], 0);
+    }
+
+    #[test]
+    fn emits_inline_cop0_and_clip_ops() {
+        let mut rsp = Rsp::new();
+        // MFC0 r1, c7 (SEMA); MFC0 r2, c10 (DP_CURR); MTC0 r1, c0 (MEM_ADDR);
+        // MTC0 r2, c1 (DRAM_ADDR); MTC0 r0, c7 (SEMA); VCH v1, v2, v3; VCL v4, v2, v3;
+        // VCR v5, v2, v3; BREAK
+        let prog: [u32; 9] = [
+            (0x10 << 26) | (1 << 16) | (7 << 11),
+            (0x10 << 26) | (2 << 16) | (10 << 11),
+            (0x10 << 26) | (4 << 21) | (1 << 16) | (0 << 11),
+            (0x10 << 26) | (4 << 21) | (2 << 16) | (1 << 11),
+            (0x10 << 26) | (4 << 21) | (0 << 16) | (7 << 11),
+            (0x12 << 26) | (1 << 25) | (3 << 16) | (2 << 11) | (1 << 6) | 0x25,
+            (0x12 << 26) | (1 << 25) | (3 << 16) | (2 << 11) | (4 << 6) | 0x24,
+            (0x12 << 26) | (1 << 25) | (3 << 16) | (2 << 11) | (5 << 6) | 0x26,
+            0x0000_000D,
+        ];
+        for (i, w) in prog.iter().enumerate() {
+            rsp.imem[i * 4..i * 4 + 4].copy_from_slice(&w.to_be_bytes());
+        }
+        let cache = rsp.jit_active_cache();
+        assert_eq!(cache.safe_steps[0], 8);
+        let mut wasm = Vec::new();
+        emit_wasm(&cache, &mut wasm);
+        assert_eq!(&wasm[0..8], &[0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00]);
+        assert!(wasm.len() > 256);
+    }
+
+    #[test]
+    fn emits_inline_packed_vector_loads_and_stores() {
+        let mut rsp = Rsp::new();
+        // LPV v1[0], 0(r1); LUV v2[0], 8(r1); SPV v1[0], 16(r1); SUV v2[0], 24(r1); BREAK
+        let lwc2 = |op: u32, base: u32, vt: u32, e: u32, off: i32| {
+            (0x32 << 26) | (base << 21) | (vt << 16) | (op << 11) | (e << 7) | ((off as u32) & 0x7F)
+        };
+        let swc2 = |op: u32, base: u32, vt: u32, e: u32, off: i32| {
+            (0x3A << 26) | (base << 21) | (vt << 16) | (op << 11) | (e << 7) | ((off as u32) & 0x7F)
+        };
+        let prog: [u32; 5] = [
+            lwc2(6, 1, 1, 0, 0),
+            lwc2(7, 1, 2, 0, 1),
+            swc2(6, 1, 1, 0, 2),
+            swc2(7, 1, 2, 0, 3),
+            0x0000_000D,
+        ];
+        for (i, w) in prog.iter().enumerate() {
+            rsp.imem[i * 4..i * 4 + 4].copy_from_slice(&w.to_be_bytes());
+        }
+        let cache = rsp.jit_active_cache();
+        assert_eq!(cache.safe_steps[0], 4);
+        let mut wasm = Vec::new();
+        emit_wasm(&cache, &mut wasm);
+        assert_eq!(&wasm[0..8], &[0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00]);
+        assert!(wasm.len() > 160);
+    }
+
+    #[test]
+    fn emits_inline_div_rcp_and_rsq_ops() {
+        let mut rsp = Rsp::new();
+        // VRCP, VRCPL, VRCPH, VRSQ, VRSQL, VRSQH, BREAK
+        let vop = |funct: u32, vd: u32, vs: u32, vt: u32, e: u32| {
+            (0x12 << 26) | (1 << 25) | (e << 21) | (vt << 16) | (vs << 11) | (vd << 6) | funct
+        };
+        let prog: [u32; 7] = [
+            vop(0x30, 1, 2, 3, 4), // VRCP
+            vop(0x32, 4, 1, 2, 3), // VRCPH
+            vop(0x31, 5, 1, 2, 3), // VRCPL
+            vop(0x34, 6, 0, 7, 1), // VRSQ
+            vop(0x36, 7, 3, 8, 2), // VRSQH
+            vop(0x35, 8, 3, 8, 2), // VRSQL
+            0x0000_000D,
+        ];
+        for (i, w) in prog.iter().enumerate() {
+            rsp.imem[i * 4..i * 4 + 4].copy_from_slice(&w.to_be_bytes());
+        }
+        let cache = rsp.jit_active_cache();
+        assert_eq!(cache.safe_steps[0], 6);
+        let mut wasm = Vec::new();
+        emit_wasm(&cache, &mut wasm);
+        assert_eq!(&wasm[0..8], &[0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00]);
+        assert!(wasm.len() > 256);
+    }
+
+    #[test]
+    fn emits_unsafe_delay_slot_branch_and_24_instr_block() {
+        // 1. Fast3D/F3DEX idiom: ADDIU r1, r0, 1; JR $ra; MTC0 r1, DP_END (non-quiet delay slot).
+        //    Block 0 must include the JR $ra (blen == 2) instead of exiting before it.
+        let mut rsp = Rsp::new();
+        let mtc0_dp_end = (0x10 << 26) | (4 << 21) | (1 << 16) | (9 << 11);
+        let prog: [u32; 4] = [0x2401_0001, 0x03E0_0008, mtc0_dp_end, 0x0000_000D];
+        for (i, w) in prog.iter().enumerate() {
+            rsp.imem[i * 4..i * 4 + 4].copy_from_slice(&w.to_be_bytes());
+        }
+        let cache = rsp.jit_active_cache();
+        assert_eq!(cache.jit_lut[0], 0);
+        assert_eq!(cache.jit_blen[0], 2);
+        let mut wasm = Vec::new();
+        emit_wasm(&cache, &mut wasm);
+        assert_eq!(&wasm[0..8], &[0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00]);
+        assert!(wasm.len() > 96);
+
+        // 2. Straight-line 25-instruction run splits cleanly at 24 instructions.
+        let mut rsp2 = Rsp::new();
+        for i in 0..25 {
+            let addiu = 0x2421_0001u32; // ADDIU r1, r1, 1
+            rsp2.imem[i * 4..i * 4 + 4].copy_from_slice(&addiu.to_be_bytes());
+        }
+        rsp2.imem[25 * 4..26 * 4].copy_from_slice(&0x0000_000Du32.to_be_bytes()); // BREAK
+        let cache2 = rsp2.jit_active_cache();
+        assert_eq!(cache2.jit_blen[0], 24);
+        assert_eq!(cache2.jit_blen[24], 1);
+        emit_wasm(&cache2, &mut wasm);
+        assert_eq!(&wasm[0..8], &[0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00]);
+
+        // 3. Tight 28-instruction self-loop stays unsplit up to 32 body instructions.
+        let mut rsp3 = Rsp::new();
+        for i in 0..28 {
+            let addiu = 0x2421_0001u32; // ADDIU r1, r1, 1
+            rsp3.imem[i * 4..i * 4 + 4].copy_from_slice(&addiu.to_be_bytes());
+        }
+        // 28: BNE r1, r2, -29 (target 0), 29: NOP, 30: BREAK
+        let bne = (0x05u32 << 26) | (1 << 21) | (2 << 16) | ((-29i16 as u16) as u32);
+        rsp3.imem[28 * 4..29 * 4].copy_from_slice(&bne.to_be_bytes());
+        rsp3.imem[30 * 4..31 * 4].copy_from_slice(&0x0000_000Du32.to_be_bytes());
+        let cache3 = rsp3.jit_active_cache();
+        assert_eq!(cache3.jit_blen[0], 30);
+        emit_wasm(&cache3, &mut wasm);
+        assert_eq!(&wasm[0..8], &[0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00]);
+    }
+
+    #[test]
+    fn emits_self_loop_with_mutable_gpr_pinning_and_direct_start_blk() {
+        let mut rsp = Rsp::new();
+        // Self-loop updating pointer r1 and loading r2 via LW:
+        // 0: LW r2, 0(r1)
+        // 1: ADDIU r1, r1, 4
+        // 2: BNE r1, r3, -3 (target 0)
+        // 3: ADDU r4, r4, r2
+        // 4: BREAK
+        let prog: [u32; 5] = [
+            (0x23 << 26) | (1 << 21) | (2 << 16),
+            (0x09 << 26) | (1 << 21) | (1 << 16) | 4,
+            (0x05 << 26) | (1 << 21) | (3 << 16) | 0xFFFD,
+            (4 << 21) | (2 << 16) | (4 << 11) | 0x21,
+            0x0000_000D,
+        ];
+        for (i, w) in prog.iter().enumerate() {
+            rsp.imem[i * 4..i * 4 + 4].copy_from_slice(&w.to_be_bytes());
+        }
+        let cache = rsp.jit_active_cache();
+        let mut wasm = Vec::new();
+        emit_wasm(&cache, &mut wasm);
+        assert_eq!(&wasm[0..8], &[0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00]);
+        // Type section carries 5-arg `run(rsp, dmem, rem, lut, start_blk) -> i32`.
+        assert!(wasm.windows(8).any(|w| w == [0x60, 5, 0x7F, 0x7F, 0x7F, 0x7F, 0x7F, 1]));
+    }
+
+    #[test]
+    fn emits_self_loop_with_mutable_vpr_pinning() {
+        let mut rsp = Rsp::new();
+        let lwc2 = |op: u32, base: u32, vt: u32, e: u32, off: i32| {
+            (0x32 << 26) | (base << 21) | (vt << 16) | (op << 11) | (e << 7) | ((off as u32) & 0x7F)
+        };
+        let swc2 = |op: u32, base: u32, vt: u32, e: u32, off: i32| {
+            (0x3A << 26) | (base << 21) | (vt << 16) | (op << 11) | (e << 7) | ((off as u32) & 0x7F)
+        };
+        let vop = |funct: u32, vd: u32, vs: u32, vt: u32, e: u32| {
+            (0x12 << 26) | (1 << 25) | (e << 21) | (vt << 16) | (vs << 11) | (vd << 6) | funct
+        };
+        // Self-loop loading v1 via LDV e=0 + e=8, accumulating into v2 via VADD, storing v2 via SQV:
+        let prog: [u32; 8] = [
+            lwc2(3, 1, 1, 0, 0),            // LDV v1[0], 0(r1)
+            lwc2(3, 1, 1, 8, 1),            // LDV v1[8], 8(r1)
+            vop(0x10, 2, 2, 1, 0),          // VADD v2, v2, v1
+            swc2(4, 2, 2, 0, 0),            // SQV v2[0], 0(r2)
+            (0x09 << 26) | (1 << 21) | (1 << 16) | 16, // ADDIU r1, r1, 16
+            (0x05 << 26) | (1 << 21) | (3 << 16) | 0xFFFA, // BNE r1, r3, -6 (target 0)
+            (0x09 << 26) | (2 << 21) | (2 << 16) | 16, // ADDIU r2, r2, 16
+            0x0000_000D,                    // BREAK
+        ];
+        for (i, w) in prog.iter().enumerate() {
+            rsp.imem[i * 4..i * 4 + 4].copy_from_slice(&w.to_be_bytes());
+        }
+        let cache = rsp.jit_active_cache();
+        let mut wasm = Vec::new();
+        emit_wasm(&cache, &mut wasm);
+        assert_eq!(&wasm[0..8], &[0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00]);
+        assert!(wasm.len() > 256);
+    }
+}

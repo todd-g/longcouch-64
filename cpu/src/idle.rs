@@ -1,0 +1,1338 @@
+//! Exact, generic idle-loop folding for [`Machine::step_frame_fast`].
+//!
+//! When a small backward loop executes only pure, non-trapping, side-effect-free
+//! instructions (no stores, no traps/overflows, no COP0/FPU/HI/LO writes), takes
+//! its backward branch back to `pc_0`, and leaves all GPRs identical after one
+//! complete iteration, then any whole number of additional iterations strictly
+//! before the next external event (budget exhaustion, COP0 timer compare match,
+//! SI DMA completion, or VI event/observed `V_CURRENT` edge) is provably
+//! bit-identical to single stepping.
+
+// @ref LLP 0002#d3 [implements] — skip only what the game can't notice
+use crate::{sext32, vi, Fault, Machine};
+
+/// Maximum number of instructions in a candidate idle loop (including the branch
+/// and its delay slot).
+pub(crate) const MAX_LOOP_LEN: usize = 8;
+
+/// Maximum `delay_pc - target` distance in bytes for a candidate loop.
+pub(crate) const MAX_BACK_BYTES: u64 = 4 * (MAX_LOOP_LEN as u64 - 1);
+
+/// Returns true if `word` is in the pure, non-trapping, non-branch, side-effect-free
+/// instruction subset (ALU ops that cannot trap or write HI/LO, MFHI/MFLO, and
+/// aligned integer loads).
+#[inline(always)]
+fn is_pure_body_op(word: u32) -> bool {
+    let op = word >> 26;
+    match op {
+        0 => matches!(
+            word & 63,
+            0 | 2
+                | 3
+                | 4
+                | 6
+                | 7
+                | 16
+                | 18
+                | 20
+                | 22
+                | 23
+                | 33
+                | 35
+                | 36
+                | 37
+                | 38
+                | 39
+                | 42
+                | 43
+                | 45
+                | 47
+                | 56
+                | 58
+                | 59
+                | 60
+                | 62
+                | 63
+        ),
+        9..=15 | 25 | 32 | 33 | 35 | 36 | 37 | 39 | 55 => true,
+        _ => false,
+    }
+}
+
+/// Returns true if `word` is a supported loop-closing branch/jump at `branch_pc`
+/// whose taken target equals `pc_0` (with no side effects such as link writes).
+#[inline(always)]
+fn is_loop_branch_to(word: u32, delay_pc: u64, pc_0: u64) -> bool {
+    let op = word >> 26;
+    let rt = (word >> 16) & 31;
+    if op == 2 {
+        let target = (delay_pc & !0x0FFF_FFFF) | ((word as u64 & 0x03FF_FFFF) << 2);
+        return target == pc_0;
+    }
+    let valid_branch = match op {
+        4 | 5 | 20 | 21 => true,
+        6 | 7 | 22 | 23 => rt == 0,
+        1 => rt <= 3,
+        _ => false,
+    };
+    if !valid_branch {
+        return false;
+    }
+    let simm = (word as u16) as i16 as i64 as u64;
+    delay_pc.wrapping_add(simm << 2) == pc_0
+}
+
+#[inline(always)]
+fn eval_branch(word: u32, s: u64, t: u64) -> bool {
+    let op = word >> 26;
+    if op == 2 {
+        return true;
+    }
+    let rt = ((word >> 16) & 31) as usize;
+    match op {
+        4 | 20 => s == t,
+        5 | 21 => s != t,
+        6 | 22 => (s as i64) <= 0,
+        7 | 23 => (s as i64) > 0,
+        1 => ((s as i64) >= 0) == (rt & 1 == 1),
+        _ => unreachable!("checked by is_loop_branch_to"),
+    }
+}
+
+/// Modular inverse of an odd 32-bit integer modulo 2^32 (integer-only Newton-Raphson).
+#[inline]
+fn inv_odd_u32(a: u32) -> u32 {
+    debug_assert!(a & 1 == 1);
+    let mut x = a;
+    for _ in 0..4 {
+        x = x.wrapping_mul(2u32.wrapping_sub(a.wrapping_mul(x)));
+    }
+    x
+}
+
+/// Recognize a pure linear-counter delay loop (at most 4 instructions: one
+/// `ADDIU r, r, imm` with `r != 0, imm != 0`, optional `NOP`s, and a supported
+/// loop-closing branch on `r`), given that dry-run already verified iteration 0
+/// takes the branch. Returns `(counter_reg, delta, max_taken_iters)` where
+/// `max_taken_iters >= 1` is the exact number of consecutive whole iterations
+/// guaranteed to take the branch before exiting (or `u64::MAX` if never).
+fn detect_linear_counter(words: &[u32], gpr: &[u64; 32]) -> Option<(usize, i32, u64)> {
+    let len = words.len();
+    if len > 4 {
+        return None;
+    }
+    let branch_idx = len - 2;
+    let mut inc: Option<(usize, usize, i32)> = None;
+    for (i, &w) in words.iter().enumerate() {
+        if i == branch_idx || w == 0 {
+            continue;
+        }
+        let op = w >> 26;
+        let rs = ((w >> 21) & 31) as usize;
+        let rt = ((w >> 16) & 31) as usize;
+        let delta = (w as u16) as i16 as i32;
+        if op == 9 && rs == rt && rt != 0 && delta != 0 && inc.is_none() {
+            inc = Some((i, rt, delta));
+        } else {
+            return None;
+        }
+    }
+    let (inc_idx, reg, delta) = inc?;
+    if sext32(gpr[reg]) != gpr[reg] {
+        return None;
+    }
+    let x0 = gpr[reg] as u32;
+    let v0 = if inc_idx < branch_idx {
+        x0.wrapping_add(delta as u32)
+    } else {
+        x0
+    };
+
+    let bw = words[branch_idx];
+    let bop = bw >> 26;
+    let brs = ((bw >> 21) & 31) as usize;
+    let brt = ((bw >> 16) & 31) as usize;
+
+    let max_iters = match bop {
+        // BNE / BNEL
+        5 | 21 => {
+            let lim = if brs == reg && brt != reg {
+                brt
+            } else if brt == reg && brs != reg {
+                brs
+            } else {
+                return None;
+            };
+            if sext32(gpr[lim]) != gpr[lim] {
+                u64::MAX
+            } else {
+                let target = gpr[lim] as u32;
+                let step = delta as u32;
+                let diff = target.wrapping_sub(v0);
+                let tz = step.trailing_zeros();
+                let low_mask = (1u32 << tz) - 1;
+                if diff & low_mask != 0 {
+                    u64::MAX
+                } else {
+                    let odd = step >> tz;
+                    let period_mask = u32::MAX >> tz;
+                    ((diff >> tz).wrapping_mul(inv_odd_u32(odd)) & period_mask) as u64
+                }
+            }
+        }
+        // BGTZ / BGTZL with negative delta
+        7 | 23 if brs == reg && brt == 0 && delta < 0 => {
+            let s0 = v0 as i32;
+            debug_assert!(s0 > 0);
+            let step_mag = (-delta) as u64;
+            (s0 as u64 + step_mag - 1) / step_mag
+        }
+        // BGEZ / BGEZL with negative delta
+        1 if brs == reg && (brt == 1 || brt == 3) && delta < 0 => {
+            let s0 = v0 as i32;
+            debug_assert!(s0 >= 0);
+            let step_mag = (-delta) as u64;
+            (s0 as u64 / step_mag) + 1
+        }
+        _ => return None,
+    };
+    if max_iters == 0 {
+        return None;
+    }
+    Some((reg, delta, max_iters))
+}
+
+/// Device reads one loop iteration makes that decide what can run beside it.
+#[derive(Default)]
+struct Reads {
+    /// `VI_V_CURRENT`: the beam may not cross a line.
+    v_current: bool,
+    /// DMEM or IMEM: RSP DMEM stores end a quiet RSP batch.
+    sp_mem: bool,
+    /// `SP_PC`, which every RSP instruction moves: no folding beside the RSP.
+    sp_pc: bool,
+    /// AI registers (`AI_LEN`/`AI_STATUS`): cannot cross an AI sample tick.
+    ai: bool,
+}
+
+/// Tiny overlay tracking at most `MAX_LOOP_LEN` modified GPRs during dry-run,
+/// avoiding a 256-byte GPR array copy and compare on non-idle loops.
+struct GprOverlay<'a> {
+    base: &'a [u64; 32],
+    writes: [(usize, u64); MAX_LOOP_LEN],
+    count: usize,
+}
+
+impl<'a> GprOverlay<'a> {
+    #[inline(always)]
+    fn new(base: &'a [u64; 32]) -> Self {
+        Self {
+            base,
+            writes: [(0, 0); MAX_LOOP_LEN],
+            count: 0,
+        }
+    }
+
+    #[inline(always)]
+    fn get(&self, r: usize) -> u64 {
+        for i in 0..self.count {
+            if self.writes[i].0 == r {
+                return self.writes[i].1;
+            }
+        }
+        self.base[r]
+    }
+
+    #[inline(always)]
+    fn set(&mut self, r: usize, v: u64) {
+        if r == 0 {
+            return;
+        }
+        for i in 0..self.count {
+            if self.writes[i].0 == r {
+                self.writes[i].1 = v;
+                return;
+            }
+        }
+        self.writes[self.count] = (r, v);
+        self.count += 1;
+    }
+
+    #[inline(always)]
+    fn is_unchanged(&self) -> bool {
+        for i in 0..self.count {
+            let (r, v) = self.writes[i];
+            if self.base[r] != v {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+impl Machine {
+    /// Attempt to fold whole iterations of an exact idle loop starting at `pc_0`
+    /// with backward distance `back_bytes` (`delay_pc - pc_0`), consuming at
+    /// most `remaining_budget` step calls. Returns the number of steps folded
+    /// (0 if the loop is not provably safe to fold).
+    ///
+    /// While the RSP runs, the loop instead folds beside a batch of quiet RSP
+    /// ticks (`Rsp::run_quiet`), which it cannot observe, and stops wherever
+    /// the batch stops, mid-iteration included. If the RSP instruction after
+    /// the batch faults, the step that runs it is completed here and its
+    /// fault returned, exactly as [`Machine::step`] would.
+    /// Ultra-fast exact folding for a verified KSEG0/KSEG1 `b .; nop` (`0x1000_FFFF, 0`)
+    /// idle spin loop starting at either `pc_0` (`start_at = 0`, `delay = false`) or its
+    /// `nop` delay slot `pc_0 + 4` (`start_at = 1`, `delay = true`).
+    /// Reads zero memory/devices and writes zero GPRs; 100% bit-exact with single stepping.
+    #[inline(never)]
+    pub(crate) fn fold_trivial_spin(&mut self, remaining_budget: u64) -> Result<u64, Fault> {
+        let pc_0 = self.trivial_spin_pc;
+        if self.fault.is_some()
+            || self.frame_done
+            || remaining_budget == 0
+            || self.dirty.code_epoch() != self.trivial_spin_epoch
+            || self.cartridge.as_deref().map_or(0, |c| c.tlb.cache_gen()) != self.trivial_spin_tlb_gen
+            || self.rdp_guard_overlaps(self.trivial_spin_phys, 8)
+        {
+            return Ok(0);
+        }
+        let delay = self.system.as_ref().is_some_and(|s| s.delay);
+        if self.system.as_ref().is_some_and(|s| s.interrupt_pending()) {
+            return Ok(0);
+        }
+        let start_at: u64 = if !delay
+            && self.cpu.pc == pc_0
+            && self.cpu.next_pc == pc_0.wrapping_add(4)
+        {
+            0
+        } else if delay
+            && self.cpu.pc == pc_0.wrapping_add(4)
+            && self.cpu.next_pc == pc_0
+        {
+            1
+        } else {
+            return Ok(0);
+        };
+
+        let rsp_active = self.cartridge.as_ref().is_some_and(|c| c.rsp.is_active());
+        let need = if rsp_active { 1 } else if start_at == 1 { 1 } else { 2 };
+        if remaining_budget < need {
+            return Ok(0);
+        }
+
+        let mut safe_steps = remaining_budget;
+        if let Some(cart) = &self.cartridge {
+            if cart.state.remaining > 0 {
+                safe_steps = safe_steps.min(u64::from(cart.state.remaining - 1));
+            }
+            if cart.flash.busy_steps > 0 {
+                safe_steps = safe_steps.min(u64::from(cart.flash.busy_steps - 1));
+            }
+            if cart.audio.state.is_clocking() {
+                let ai_hazard = cart.rdp_queue.active
+                    && cart
+                        .audio
+                        .state
+                        .dma_dram_range()
+                        .is_some_and(|(a, l)| cart.rdp_queue.overlaps(a, l));
+                let rem = if ai_hazard {
+                    u64::from(cart.audio.state.steps_to_next_sample())
+                } else {
+                    cart.audio.state.steps_to_fifo_empty()
+                };
+                if rem <= 1 {
+                    return Ok(0);
+                }
+                safe_steps = safe_steps.min(rem - 1);
+            }
+            if safe_steps < need {
+                return Ok(0);
+            }
+        }
+
+        if let Some(sys) = &self.system {
+            let diff = sys.compare.wrapping_sub(sys.count) as u64;
+            let ticks_to_match = if diff == 0 { 1u64 << 32 } else { diff };
+            let steps_to_match = if self.cartridge.is_some() {
+                ticks_to_match
+            } else {
+                ticks_to_match * 2 - (self.cpu.steps & 1)
+            };
+            safe_steps = safe_steps.min(steps_to_match - 1);
+            if safe_steps < need {
+                return Ok(0);
+            }
+        }
+
+        if let Some(si) = &self.serial {
+            let rem = si.remaining();
+            if rem > 0 {
+                safe_steps = safe_steps.min((rem - 1) as u64);
+                if safe_steps < need {
+                    return Ok(0);
+                }
+            }
+        }
+
+        if let Some(v) = &self.video {
+            let s = &v.state;
+            if s.v_sync != 0 {
+                let line_steps = s.line_steps();
+                if s.v_current % 2 != 0 || s.v_current > s.v_sync || s.phase >= line_steps {
+                    return Ok(0);
+                }
+                let line_steps_u64 = line_steps as u64;
+                let total_lines = (s.v_sync as u64 / 2) + 1;
+                let cur_idx = (s.v_current as u64) / 2;
+                let lines_to = |tgt: u32| -> u64 {
+                    let tgt_idx = (tgt as u64) / 2;
+                    if tgt_idx > cur_idx {
+                        tgt_idx - cur_idx
+                    } else {
+                        total_lines - cur_idx + tgt_idx
+                    }
+                };
+                let (intr, frame) = v.event_lines();
+                let mut min_lines = u64::MAX;
+                if let Some(line) = intr {
+                    min_lines = min_lines.min(lines_to(line));
+                }
+                if let Some(line) = frame {
+                    min_lines = min_lines.min(lines_to(line));
+                }
+                if min_lines != u64::MAX {
+                    let steps_to_event =
+                        (line_steps_u64 - s.phase as u64) + (min_lines - 1) * line_steps_u64;
+                    safe_steps = safe_steps.min(steps_to_event - 1);
+                    if safe_steps < need {
+                        return Ok(0);
+                    }
+                }
+            }
+        }
+
+        let (folded, rsp_fault) = if rsp_active {
+            let mut total = 0u64;
+            let mut fault: Option<crate::rsp::RspFault> = None;
+            let mut cached_imem: Option<std::sync::Arc<crate::rsp::ImemCache>> = None;
+            if !self.profiling {
+                self.cartridge.as_deref_mut().unwrap().sync_rsp_dpc_regs();
+            }
+            while total < safe_steps {
+                let rem = safe_steps - total;
+                if !self.profiling {
+                    let mut ran_cached_check = false;
+                    let fast_ticks = {
+                        let cart = self.cartridge.as_deref_mut().unwrap();
+                        let rsp = &mut cart.rsp;
+                        let dr = rsp.dma_remaining();
+                        if dr == 1 {
+                            ran_cached_check = true;
+                            0u64
+                        } else if rsp.halted() {
+                            ran_cached_check = true;
+                            let lim = if dr > 1 { rem.min(u64::from(dr - 1)) } else { rem };
+                            rsp.advance_dma_countdown(lim as u32);
+                            lim
+                        } else if !rsp.single_step() && !rsp.is_dma_full() {
+                            ran_cached_check = true;
+                            let lim = if dr > 1 { rem.min(u64::from(dr - 1)) } else { rem };
+                            let c = cached_imem.get_or_insert_with(|| rsp.take_imem_cache());
+                            let t = rsp.run_quiet_cached(lim, c);
+                            self.profile.rsp_steps += t;
+                            t
+                        } else {
+                            0u64
+                        }
+                    };
+                    if fast_ticks > 0 {
+                        total += fast_ticks;
+                        if total >= safe_steps {
+                            break;
+                        }
+                    }
+                    // Only fall back to `run_quiet_rsp` if we didn't run the cached path (e.g. `dma_full`).
+                    if !ran_cached_check {
+                        let rsp_quiet = {
+                            let rsp = &self.cartridge.as_deref().unwrap().rsp;
+                            !rsp.single_step()
+                                && crate::rsp::Rsp::instr_quiet(rsp.fetch_pc(), false)
+                        };
+                        if rsp_quiet {
+                            if let Some(c) = cached_imem.take() {
+                                self.cartridge.as_deref_mut().unwrap().rsp.put_imem_cache(c);
+                            }
+                            let batch = self.run_quiet_rsp(safe_steps - total, false);
+                            total += batch.ticks;
+                            if batch.fault.is_some() {
+                                fault = batch.fault;
+                                break;
+                            }
+                            if total >= safe_steps {
+                                break;
+                            }
+                        }
+                    }
+                } else {
+                    let rsp_quiet = {
+                        let rsp = &self.cartridge.as_deref().unwrap().rsp;
+                        rsp.dma_remaining() != 1
+                            && (rsp.halted()
+                                || (!rsp.single_step() && {
+                                    let w = rsp.fetch_pc();
+                                    crate::rsp::Rsp::instr_quiet(w, false)
+                                        || (!rsp.is_dma_full()
+                                            && crate::rsp::Rsp::instr_quiet_no_dpc(w))
+                                }))
+                    };
+                    if rsp_quiet {
+                        let batch = self.run_quiet_rsp(rem, false);
+                        total += batch.ticks;
+                        if batch.fault.is_some() {
+                            fault = batch.fault;
+                            break;
+                        }
+                        if total >= safe_steps {
+                            break;
+                        }
+                    }
+                }
+                // Handle one non-quiet / DMA-landing RSP tick directly inside the idle spin
+                // window so we don't bounce back through `rdp_step_chunk` + `safe_steps` +
+                // `clock_devices` on every SP DMA or DPC_END.
+                if self.video.is_none() {
+                    break;
+                }
+                let ram_len = self.ram.len();
+                let dma_landing = {
+                    let cart = self.cartridge.as_deref().unwrap();
+                    let landing = cart.rsp.dma_remaining() == 1;
+                    if landing {
+                        if let Some((da, dl)) = cart.rsp.dma_dram_range(ram_len) {
+                            if self.rdp_guard_active && cart.rdp_queue.overlaps(da, dl) {
+                                break;
+                            }
+                            if total > 0
+                                && cart.audio.state.is_clocking()
+                                && cart
+                                    .audio
+                                    .state
+                                    .dma_dram_range()
+                                    .is_some_and(|(aa, al)| da < aa + al && aa < da + dl)
+                            {
+                                break;
+                            }
+                        }
+                    }
+                    landing
+                };
+                if dma_landing && self.cartridge.as_deref().unwrap().rsp.dma_writes_imem() {
+                    if let Some(c) = cached_imem.take() {
+                        self.cartridge.as_deref_mut().unwrap().rsp.put_imem_cache(c);
+                    }
+                }
+                if !self.profiling {
+                    if let Some(ref c) = cached_imem {
+                        let cart = self.cartridge.as_deref_mut().unwrap();
+                        let fast = cart.rsp.tick_nonquiet_fast(&mut self.ram, &self.dirty, c);
+                        if fast == 1 {
+                            self.profile.rsp_steps += 1;
+                            total += 1;
+                            continue;
+                        }
+                        if fast >= 2 {
+                            self.profile.sp_dmas += 1;
+                            continue;
+                        }
+                        let cur_pc_fast = if ((start_at + total) & 1) == 0 {
+                            pc_0
+                        } else {
+                            pc_0.wrapping_add(4)
+                        };
+                        let v = self.video.as_mut().unwrap();
+                        if let Some(res) = cart.tick_rsp_dpc_fast(
+                            &mut self.ram,
+                            &self.dirty,
+                            &mut v.state,
+                            &mut self.profile,
+                            cur_pc_fast,
+                            c,
+                            self.rdp_guard_active,
+                        ) {
+                            cart.sync_rsp_dpc_regs();
+                            self.rdp_guard_active = cart.rdp_queue.active;
+                            match res {
+                                Err(rf) => {
+                                    fault = Some(rf);
+                                    break;
+                                }
+                                Ok(mi_changed) => {
+                                    total += 1;
+                                    if mi_changed {
+                                        if let (Some(v), Some(sys)) = (&self.video, &mut self.system) {
+                                            crate::drive_ip2(v, sys);
+                                            if sys.interrupt_pending() {
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    let cart = self.cartridge.as_deref().unwrap();
+                                    if cart.rdp_queue.need_sync
+                                        || cart.rdp_queue.want_push
+                                        || !cart.rsp.is_active()
+                                        || self.dirty.code_epoch() != self.trivial_spin_epoch
+                                    {
+                                        break;
+                                    }
+                                    if self.rdp_guard_active {
+                                        if cart.rdp_queue.overlaps(self.trivial_spin_phys, 8) {
+                                            break;
+                                        }
+                                        if cart.audio.state.is_clocking()
+                                            && cart
+                                                .audio
+                                                .state
+                                                .dma_dram_range()
+                                                .is_some_and(|(a, l)| cart.rdp_queue.overlaps(a, l))
+                                        {
+                                            break;
+                                        }
+                                    }
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                }
+                let cur_pc = if ((start_at + total) & 1) == 0 {
+                    pc_0
+                } else {
+                    pc_0.wrapping_add(4)
+                };
+                let tick_res = {
+                    let cart = self.cartridge.as_deref_mut().unwrap();
+                    let v = self.video.as_mut().unwrap();
+                    let suppress =
+                        dma_landing && (!self.rdp_guard_active || !cart.rdp_queue.gpu_mode);
+                    if suppress {
+                        cart.rdp_queue.no_new_batch = true;
+                    }
+                    let r = cart.tick_rsp_only(
+                        &mut self.ram,
+                        &self.dirty,
+                        &mut v.state,
+                        &mut self.profile,
+                        self.profiling,
+                        cur_pc,
+                    );
+                    if suppress {
+                        cart.rdp_queue.no_new_batch = false;
+                    }
+                    if !self.profiling {
+                        cart.sync_rsp_dpc_regs();
+                    }
+                    r
+                };
+                let cart = self.cartridge.as_deref().unwrap();
+                self.rdp_guard_active = cart.rdp_queue.active;
+                match tick_res {
+                    Err(rf) => {
+                        fault = Some(rf);
+                        break;
+                    }
+                    Ok(mi_changed) => {
+                        total += 1;
+                        if mi_changed {
+                            if let (Some(v), Some(sys)) = (&self.video, &mut self.system) {
+                                crate::drive_ip2(v, sys);
+                                if sys.interrupt_pending() {
+                                    break;
+                                }
+                            }
+                        }
+                        if cart.rdp_queue.need_sync
+                            || cart.rdp_queue.want_push
+                            || !cart.rsp.is_active()
+                            || self.dirty.code_epoch() != self.trivial_spin_epoch
+                        {
+                            break;
+                        }
+                        if self.rdp_guard_active {
+                            if cart.rdp_queue.overlaps(self.trivial_spin_phys, 8) {
+                                break;
+                            }
+                            if cart.audio.state.is_clocking()
+                                && cart
+                                    .audio
+                                    .state
+                                    .dma_dram_range()
+                                    .is_some_and(|(a, l)| cart.rdp_queue.overlaps(a, l))
+                            {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(c) = cached_imem {
+                self.cartridge.as_deref_mut().unwrap().rsp.put_imem_cache(c);
+            }
+            if total == 0 && fault.is_none() {
+                return Ok(0);
+            }
+            (total, fault)
+        } else {
+            let f = if start_at == 1 {
+                1 + ((safe_steps - 1) & !1)
+            } else {
+                safe_steps & !1
+            };
+            if f == 0 {
+                return Ok(0);
+            }
+            (f, None)
+        };
+
+        let prev_steps = self.cpu.steps;
+        self.cpu.steps = prev_steps.wrapping_add(folded);
+        if let Some(sys) = &mut self.system {
+            let count_inc = if self.cartridge.is_some() {
+                folded
+            } else {
+                (folded + (prev_steps & 1)) / 2
+            };
+            sys.count = sys.count.wrapping_add(count_inc as u32);
+        }
+        if let Some(cart) = &mut self.cartridge {
+            if cart.state.remaining > 0 {
+                cart.state.remaining -= folded as u32;
+            }
+            if cart.flash.busy_steps > 0 {
+                cart.flash.busy_steps -= folded as u32;
+            }
+            if cart.audio.state.is_clocking() {
+                let mut dummy_mi = 0u32;
+                let irq = cart.audio.advance(folded, &self.ram, &mut dummy_mi);
+                debug_assert!(!irq && dummy_mi == 0);
+            }
+        }
+        if let Some(si) = &mut self.serial {
+            if si.remaining() > 0 {
+                si.advance_idle(folded as u32);
+            }
+        }
+        if let Some(v) = &mut self.video {
+            let s = &mut v.state;
+            if s.v_sync != 0 {
+                let line_steps = s.line_steps() as u64;
+                let total_phase = s.phase as u64 + folded;
+                if total_phase < line_steps {
+                    s.phase = total_phase as u32;
+                } else {
+                    let total_lines = (s.v_sync as u64 / 2) + 1;
+                    let lines_crossed = total_phase / line_steps;
+                    s.phase = (total_phase % line_steps) as u32;
+                    let new_idx =
+                        ((s.v_current as u64 / 2) + (lines_crossed % total_lines)) % total_lines;
+                    s.v_current = (new_idx * 2) as u32;
+                }
+            }
+        }
+
+        let end_at = (start_at + folded) & 1;
+        if end_at == 0 {
+            self.cpu.pc = pc_0;
+            self.cpu.next_pc = pc_0.wrapping_add(4);
+            if let Some(sys) = &mut self.system {
+                sys.delay = false;
+            }
+        } else {
+            self.cpu.pc = pc_0.wrapping_add(4);
+            self.cpu.next_pc = pc_0;
+            if let Some(sys) = &mut self.system {
+                sys.delay = true;
+            }
+        }
+        if let Some(rf) = rsp_fault {
+            let fault_pc = self.cpu.pc;
+            if end_at == 0 {
+                self.cpu.pc = pc_0.wrapping_add(4);
+                self.cpu.next_pc = pc_0;
+                if let Some(sys) = &mut self.system {
+                    sys.delay = true;
+                }
+            } else {
+                self.cpu.pc = pc_0;
+                self.cpu.next_pc = pc_0.wrapping_add(4);
+                if let Some(sys) = &mut self.system {
+                    sys.delay = false;
+                }
+            }
+            return Err(self.finish_rsp_fault_step(fault_pc, rf));
+        }
+        Ok(folded)
+    }
+
+    #[inline(never)]
+    pub(crate) fn try_fold_idle_loop(
+        &mut self,
+        pc_0: u64,
+        back_bytes: u64,
+        remaining_budget: u64,
+    ) -> Result<u64, Fault> {
+        if back_bytes & 3 != 0 || back_bytes < 4 || back_bytes > MAX_BACK_BYTES {
+            return Ok(0);
+        }
+        let len = (back_bytes as usize >> 2) + 1;
+        if self.fault.is_some()
+            || self.frame_done
+            || remaining_budget == 0
+            || self.cpu.pc != pc_0
+            || self.cpu.next_pc != pc_0.wrapping_add(4)
+        {
+            return Ok(0);
+        }
+        if let Some(sys) = &self.system {
+            if sys.delay || sys.interrupt_pending() {
+                return Ok(0);
+            }
+        }
+        let rsp_active = self.cartridge.as_ref().is_some_and(|c| c.rsp.is_active());
+        if rsp_active {
+            let rsp = &self.cartridge.as_deref().unwrap().rsp;
+            if rsp.dma_remaining() == 1
+                || (!rsp.halted()
+                    && (rsp.single_step()
+                        || rsp.is_dma_full()
+                        || !crate::rsp::Rsp::instr_quiet_no_dpc(rsp.fetch_pc())))
+            {
+                return Ok(0);
+            }
+        }
+        // Whole iterations only, unless quiet RSP ticks set the length.
+        let need = if rsp_active { 1 } else { len as u64 };
+        if remaining_budget < need {
+            return Ok(0);
+        }
+
+        // Fetch and validate all `len` instructions from RAM, supporting both
+        // KSEG0/KSEG1 and TLB-mapped KUSEG/KSSEG/KSEG3 (even across 4 KiB page
+        // boundaries). Check body instructions and delay slot first so store-heavy
+        // hot loops reject on the first word.
+        let mut words = [0u32; MAX_LOOP_LEN];
+        let branch_idx = len - 2;
+        let tlb_gen = self.cartridge.as_deref().map_or(0, |c| c.tlb.cache_gen());
+        let cached_trivial = len == 2
+            && pc_0 == self.trivial_spin_pc
+            && self.dirty.code_epoch() == self.trivial_spin_epoch
+            && tlb_gen == self.trivial_spin_tlb_gen
+            && !self.rdp_guard_overlaps(self.trivial_spin_phys, 8);
+        let is_trivial_spin = if cached_trivial {
+            words[0] = 0x1000_FFFF;
+            words[1] = 0;
+            true
+        } else {
+            let delay_pc = pc_0.wrapping_add(4 * (len as u64 - 1));
+            let same_page = (pc_0 & !0xFFF) == (delay_pc & !0xFFF);
+            if same_page {
+                let Some(phys_0) = self.translate_readonly(pc_0, 4) else {
+                    return Ok(0);
+                };
+                let phys_start = phys_0 as usize;
+                if phys_start + 4 * len > self.ram.len() || self.rdp_guard_overlaps(phys_start, 4 * len) {
+                    return Ok(0);
+                }
+                let code_bytes = &self.ram[phys_start..phys_start + 4 * len];
+                let read_word = |idx: usize| -> u32 {
+                    let off = idx * 4;
+                    u32::from_be_bytes([
+                        code_bytes[off],
+                        code_bytes[off + 1],
+                        code_bytes[off + 2],
+                        code_bytes[off + 3],
+                    ])
+                };
+                for i in 0..branch_idx {
+                    let w = read_word(i);
+                    if !is_pure_body_op(w) {
+                        return Ok(0);
+                    }
+                    words[i] = w;
+                }
+                let delay_word = read_word(len - 1);
+                if !is_pure_body_op(delay_word) {
+                    return Ok(0);
+                }
+                words[len - 1] = delay_word;
+                let branch_word = read_word(branch_idx);
+                if !is_loop_branch_to(branch_word, delay_pc, pc_0) {
+                    return Ok(0);
+                }
+                words[branch_idx] = branch_word;
+                let trivial = len == 2
+                    && words[1] == 0
+                    && (words[0] == 0x1000_FFFF || (words[0] >> 26) == 2);
+                if trivial {
+                    self.trivial_spin_pc = pc_0;
+                    self.trivial_spin_phys = phys_start;
+                    self.trivial_spin_epoch = self.dirty.code_epoch();
+                    self.trivial_spin_tlb_gen = tlb_gen;
+                }
+                trivial
+            } else {
+                let read_word_at = |idx: usize| -> Option<u32> {
+                    let va = pc_0.wrapping_add(4 * idx as u64);
+                    let p = self.translate_readonly(va, 4)? as usize;
+                    if p + 4 > self.ram.len() || self.rdp_guard_overlaps(p, 4) {
+                        return None;
+                    }
+                    Some(u32::from_be_bytes([
+                        self.ram[p],
+                        self.ram[p + 1],
+                        self.ram[p + 2],
+                        self.ram[p + 3],
+                    ]))
+                };
+                for i in 0..branch_idx {
+                    let Some(w) = read_word_at(i) else {
+                        return Ok(0);
+                    };
+                    if !is_pure_body_op(w) {
+                        return Ok(0);
+                    }
+                    words[i] = w;
+                }
+                let Some(delay_word) = read_word_at(len - 1) else {
+                    return Ok(0);
+                };
+                if !is_pure_body_op(delay_word) {
+                    return Ok(0);
+                }
+                words[len - 1] = delay_word;
+                let Some(branch_word) = read_word_at(branch_idx) else {
+                    return Ok(0);
+                };
+                if !is_loop_branch_to(branch_word, delay_pc, pc_0) {
+                    return Ok(0);
+                }
+                words[branch_idx] = branch_word;
+                len == 2
+                    && words[1] == 0
+                    && (words[0] == 0x1000_FFFF || (words[0] >> 26) == 2)
+            }
+        };
+
+        // Pure dry-run of one full iteration to verify:
+        // 1. No load faults.
+        // 2. Branch at `branch_idx` is taken.
+        // 3. Either final GPR state is bit-identical (fixed-point idle loop) or
+        //    the loop is an exact pure linear-counter delay loop.
+        // 4. Track which device state the loop reads.
+        // Fast path for the universal N64 OS idle thread loop (`b .; nop`:
+        // `words = [0x1000_FFFF, 0]`), which reads no memory/devices and writes no GPRs.
+        let mut reads = Reads::default();
+        let counter = if is_trivial_spin {
+            None
+        } else {
+            let mut gpr = GprOverlay::new(&self.cpu.gpr);
+            for (i, &word) in words[..len].iter().enumerate() {
+                if i == branch_idx {
+                    let rs = ((word >> 21) & 31) as usize;
+                    let rt = ((word >> 16) & 31) as usize;
+                    if !eval_branch(word, gpr.get(rs), gpr.get(rt)) {
+                        return Ok(0);
+                    }
+                    continue;
+                }
+                if !self.dry_exec_pure(word, &mut gpr, &mut reads) {
+                    return Ok(0);
+                }
+            }
+            if gpr.is_unchanged() {
+                None
+            } else {
+                let Some(c) = detect_linear_counter(&words[..len], &self.cpu.gpr) else {
+                    return Ok(0);
+                };
+                Some(c)
+            }
+        };
+        if rsp_active && reads.sp_pc {
+            return Ok(0);
+        }
+
+        // Compute the strict upper bound of steps before ANY external event.
+        let mut safe_steps = remaining_budget;
+        if let Some(cart) = &self.cartridge {
+            if cart.state.remaining > 0 {
+                safe_steps = safe_steps.min(u64::from(cart.state.remaining - 1));
+            }
+            if cart.flash.busy_steps > 0 {
+                safe_steps = safe_steps.min(u64::from(cart.flash.busy_steps - 1));
+            }
+            if cart.audio.state.is_clocking() {
+                let ai_hazard = cart.rdp_queue.active
+                    && cart
+                        .audio
+                        .state
+                        .dma_dram_range()
+                        .is_some_and(|(a, l)| cart.rdp_queue.overlaps(a, l));
+                let rem = if reads.ai || ai_hazard {
+                    u64::from(cart.audio.state.steps_to_next_sample())
+                } else {
+                    cart.audio.state.steps_to_fifo_empty()
+                };
+                if rem <= 1 {
+                    return Ok(0);
+                }
+                safe_steps = safe_steps.min(rem - 1);
+            }
+            if safe_steps < need {
+                return Ok(0);
+            }
+        }
+
+        if let Some(sys) = &self.system {
+            let diff = sys.compare.wrapping_sub(sys.count) as u64;
+            let ticks_to_match = if diff == 0 { 1u64 << 32 } else { diff };
+            let steps_to_match = if self.cartridge.is_some() {
+                ticks_to_match
+            } else {
+                ticks_to_match * 2 - (self.cpu.steps & 1)
+            };
+            safe_steps = safe_steps.min(steps_to_match - 1);
+            if safe_steps < need {
+                return Ok(0);
+            }
+        }
+
+        if let Some(si) = &self.serial {
+            let rem = si.remaining();
+            if rem > 0 {
+                safe_steps = safe_steps.min((rem - 1) as u64);
+                if safe_steps < need {
+                    return Ok(0);
+                }
+            }
+        }
+
+        if let Some(v) = &self.video {
+            let s = &v.state;
+            if s.v_sync != 0 {
+                let line_steps = s.line_steps();
+                if s.v_current % 2 != 0 || s.v_current > s.v_sync || s.phase >= line_steps {
+                    return Ok(0);
+                }
+                let line_steps_u64 = line_steps as u64;
+                // Both progressive (odd V_SYNC) and interlaced (even V_SYNC)
+                // visit even half-lines 0, 2, ..., V_SYNC & !1.
+                let total_lines = (s.v_sync as u64 / 2) + 1;
+                let cur_idx = (s.v_current as u64) / 2;
+                let lines_to = |tgt: u32| -> u64 {
+                    let tgt_idx = (tgt as u64) / 2;
+                    if tgt_idx > cur_idx {
+                        tgt_idx - cur_idx
+                    } else {
+                        total_lines - cur_idx + tgt_idx
+                    }
+                };
+
+                let min_lines = if reads.v_current {
+                    Some(1u64)
+                } else {
+                    let mut m: Option<u64> = None;
+                    let mut consider = |d: u64| {
+                        m = Some(match m {
+                            Some(cur) => cur.min(d),
+                            None => d,
+                        });
+                    };
+                    let (intr, frame) = v.event_lines();
+                    if let Some(line) = intr {
+                        consider(lines_to(line));
+                    }
+                    if let Some(line) = frame {
+                        consider(lines_to(line));
+                    }
+                    m
+                };
+
+                if let Some(d) = min_lines {
+                    let steps_to_event =
+                        (line_steps_u64 - s.phase as u64) + (d - 1) * line_steps_u64;
+                    safe_steps = safe_steps.min(steps_to_event - 1);
+                    if safe_steps < need {
+                        return Ok(0);
+                    }
+                }
+            }
+        }
+
+        let (folded, rsp_fault) = if rsp_active {
+            // Every step of the batch retires one loop instruction beside one
+            // quiet RSP tick. The two commute, so the loop's reads see what
+            // they saw in the dry run. For linear counter loops, cap strictly
+            // before iteration `max_iters` so any faulting step still runs inside
+            // a guaranteed-taken iteration.
+            let rsp_cap = match counter {
+                Some((_, _, max_iters)) => {
+                    let cap = max_iters.saturating_mul(len as u64).saturating_sub(1);
+                    safe_steps.min(cap)
+                }
+                None => safe_steps,
+            };
+            if rsp_cap == 0 {
+                return Ok(0);
+            }
+            let batch = self.run_quiet_rsp(rsp_cap, reads.sp_mem);
+            if batch.ticks == 0 && batch.fault.is_none() {
+                return Ok(0);
+            }
+            (batch.ticks, batch.fault)
+        } else {
+            let mut iters = safe_steps / (len as u64);
+            if let Some((_, _, max_iters)) = counter {
+                iters = iters.min(max_iters);
+            }
+            if iters == 0 {
+                return Ok(0);
+            }
+            (iters * (len as u64), None)
+        };
+
+        if let Some((reg, delta, _)) = counter {
+            let full_iters = folded / (len as u64);
+            if full_iters > 0 {
+                let next_val = (self.cpu.gpr[reg] as u32)
+                    .wrapping_add((full_iters as u32).wrapping_mul(delta as u32));
+                self.cpu.gpr[reg] = sext32(next_val as u64);
+            }
+        }
+
+        // Apply exact state updates for `folded` completed instructions.
+        let prev_steps = self.cpu.steps;
+        self.cpu.steps = prev_steps.wrapping_add(folded);
+
+        if let Some(sys) = &mut self.system {
+            // `folded < (1 << 32)` on cartridge machines and `< (1 << 33)` on half-rate
+            // machines, so `count_inc < (1 << 32)` and cannot cross `compare`.
+            let count_inc = if self.cartridge.is_some() {
+                folded
+            } else {
+                (folded + (prev_steps & 1)) / 2
+            };
+            sys.count = sys.count.wrapping_add(count_inc as u32);
+        }
+
+        if let Some(cart) = &mut self.cartridge {
+            if cart.state.remaining > 0 {
+                cart.state.remaining -= folded as u32;
+            }
+            if cart.flash.busy_steps > 0 {
+                cart.flash.busy_steps -= folded as u32;
+            }
+            if cart.audio.state.is_clocking() {
+                let mut dummy_mi = 0u32;
+                let irq = cart.audio.advance(folded, &self.ram, &mut dummy_mi);
+                debug_assert!(!irq && dummy_mi == 0);
+            }
+        }
+        if let Some(si) = &mut self.serial {
+            if si.remaining() > 0 {
+                si.advance_idle(folded as u32);
+            }
+        }
+
+        if let Some(v) = &mut self.video {
+            let s = &mut v.state;
+            if s.v_sync != 0 {
+                let line_steps = s.line_steps() as u64;
+                let total_lines = (s.v_sync as u64 / 2) + 1;
+                // phase < 2^32 and folded < 2^33: no overflow.
+                let total_phase = s.phase as u64 + folded;
+                if total_phase < line_steps {
+                    s.phase = total_phase as u32;
+                } else {
+                    let lines_crossed = total_phase / line_steps;
+                    s.phase = (total_phase % line_steps) as u32;
+                    let new_idx =
+                        ((s.v_current as u64 / 2) + (lines_crossed % total_lines)) % total_lines;
+                    s.v_current = (new_idx * 2) as u32;
+                }
+            }
+        }
+
+        if rsp_active {
+            let at = (folded % len as u64) as usize;
+            if is_trivial_spin && rsp_fault.is_none() {
+                if at == 1 {
+                    self.cpu.pc = pc_0.wrapping_add(4);
+                    self.cpu.next_pc = pc_0;
+                    if let Some(sys) = &mut self.system {
+                        sys.delay = true;
+                    }
+                }
+            } else {
+                self.run_loop_span(pc_0, &words[..len], 0, at);
+                if let Some(rf) = rsp_fault {
+                    // The faulting step retires the loop's next instruction first.
+                    let pc = self.cpu.pc;
+                    self.run_loop_span(pc_0, &words[..len], at, at + 1);
+                    return Err(self.finish_rsp_fault_step(pc, rf));
+                }
+            }
+        }
+        Ok(folded)
+    }
+
+    /// Move the CPU from position `from` to position `to` (`from <= to <= len`)
+    /// of the verified idle loop at `pc_0` whose instructions are `words`,
+    /// applying their register writes. Position `len` is the next iteration's
+    /// start. Clocks are the caller's.
+    fn run_loop_span(&mut self, pc_0: u64, words: &[u32], from: usize, to: usize) {
+        let len = words.len();
+        let branch_idx = len - 2;
+        let mut writes = [(0usize, 0u64); MAX_LOOP_LEN];
+        let count = {
+            let mut gpr = GprOverlay::new(&self.cpu.gpr);
+            let mut reads = Reads::default();
+            for (i, &word) in words.iter().enumerate().take(to).skip(from) {
+                if i != branch_idx {
+                    let ok = self.dry_exec_pure(word, &mut gpr, &mut reads);
+                    debug_assert!(ok, "verified loop instruction failed");
+                }
+            }
+            writes[..gpr.count].copy_from_slice(&gpr.writes[..gpr.count]);
+            gpr.count
+        };
+        for &(r, v) in &writes[..count] {
+            self.cpu.gpr[r] = v;
+        }
+        let at = to % len;
+        // Just past the loop branch the delay slot is next and the branch
+        // target after it; anywhere else execution is sequential.
+        let in_delay = at == len - 1;
+        self.cpu.pc = pc_0.wrapping_add(4 * at as u64);
+        self.cpu.next_pc = if in_delay {
+            pc_0
+        } else {
+            self.cpu.pc.wrapping_add(4)
+        };
+        if let Some(sys) = &mut self.system {
+            sys.delay = in_delay;
+        }
+    }
+
+    /// Execute one pre-screened pure instruction against `gpr` without mutating `self`.
+    /// Returns `false` if a load faults.
+    #[inline(always)]
+    fn dry_exec_pure(
+        &self,
+        word: u32,
+        gpr: &mut GprOverlay<'_>,
+        reads: &mut Reads,
+    ) -> bool {
+        let op = word >> 26;
+        let rs = ((word >> 21) & 31) as usize;
+        let rt = ((word >> 16) & 31) as usize;
+        let rd = ((word >> 11) & 31) as usize;
+        let sa = (word >> 6) & 31;
+        let funct = word & 63;
+        let imm = word as u16;
+        let simm = imm as i16 as i64 as u64;
+        let s = gpr.get(rs);
+        let t = gpr.get(rt);
+
+        let (dst, val) = match op {
+            0 => {
+                let v = match funct {
+                    0 => sext32(t << sa),
+                    2 => sext32((t as u32 >> sa) as u64),
+                    3 => sext32(((t as i64) >> sa) as u64),
+                    4 => sext32(t << (s & 31)),
+                    6 => sext32((t as u32 >> (s & 31)) as u64),
+                    7 => sext32(((t as i64) >> (s & 31)) as u64),
+                    16 => self.cpu.hi,
+                    18 => self.cpu.lo,
+                    20 => t << (s & 63),
+                    22 => t >> (s & 63),
+                    23 => ((t as i64) >> (s & 63)) as u64,
+                    33 => sext32(s.wrapping_add(t)),
+                    35 => sext32(s.wrapping_sub(t)),
+                    36 => s & t,
+                    37 => s | t,
+                    38 => s ^ t,
+                    39 => !(s | t),
+                    42 => ((s as i64) < (t as i64)) as u64,
+                    43 => (s < t) as u64,
+                    45 => s.wrapping_add(t),
+                    47 => s.wrapping_sub(t),
+                    56 => t << sa,
+                    58 => t >> sa,
+                    59 => ((t as i64) >> sa) as u64,
+                    60 => t << (sa + 32),
+                    62 => t >> (sa + 32),
+                    63 => ((t as i64) >> (sa + 32)) as u64,
+                    _ => return false,
+                };
+                (rd, v)
+            }
+            9 => (rt, sext32(s.wrapping_add(simm))),
+            10 => (rt, ((s as i64) < simm as i64) as u64),
+            11 => (rt, (s < simm) as u64),
+            12 => (rt, s & imm as u64),
+            13 => (rt, s | imm as u64),
+            14 => (rt, s ^ imm as u64),
+            15 => (rt, sext32((imm as u64) << 16)),
+            25 => (rt, s.wrapping_add(simm)),
+            32 | 33 | 35 | 36 | 37 | 39 | 55 => {
+                let addr = s.wrapping_add(simm);
+                let size = match op {
+                    32 | 36 => 1,
+                    33 | 37 => 2,
+                    35 | 39 => 4,
+                    55 => 8,
+                    _ => unreachable!(),
+                };
+                let Some(phys) = self.translate_readonly(addr, size) else {
+                    return false;
+                };
+                if self.rdp_guard_overlaps(phys as usize, size as usize) {
+                    return false;
+                }
+                let Ok(raw) = self.read_phys(phys, addr, size) else {
+                    return false;
+                };
+                // Direct PIF reads can complete SI; SP_SEMAPHORE and FlashRAM reads mutate latches.
+                if (crate::si::PIF_RAM..crate::si::PIF_RAM + 64).contains(&phys)
+                    || phys == crate::rsp::SP_SEMAPHORE
+                    || ((crate::flashram::BASE..crate::flashram::END).contains(&phys)
+                        && self.cartridge.as_ref().is_some_and(|c| c.flash.is_present()))
+                {
+                    return false;
+                }
+                match phys {
+                    vi::VI_V_CURRENT => reads.v_current = true,
+                    crate::rsp::SP_PC => reads.sp_pc = true,
+                    p if (crate::rsp::DMEM_BASE..crate::rsp::MEM_END).contains(&p) => {
+                        reads.sp_mem = true
+                    }
+                    p if crate::ai::Audio::decodes(p) => reads.ai = true,
+                    _ => {}
+                }
+                let v = match op {
+                    32 => raw as i8 as i64 as u64,
+                    33 => raw as i16 as i64 as u64,
+                    35 => sext32(raw),
+                    36 | 37 | 39 | 55 => raw,
+                    _ => unreachable!(),
+                };
+                (rt, v)
+            }
+            _ => return false,
+        };
+        gpr.set(dst, val);
+        true
+    }
+}

@@ -1,0 +1,647 @@
+// Synthetic headers, payloads and command lists only. No downloaded artifacts.
+use longcouch_64::{
+    asm::*,
+    cartridge::{self, LoadError, PI_STATUS},
+    si, vi, Fault, Machine, Pad, RestoreError,
+};
+const START: usize = 0x1000;
+fn image(words: &[u32]) -> Vec<u8> {
+    let mut bytes = vec![0; START + (1 << 20) + 4];
+    bytes[..4].copy_from_slice(&0x80371240_u32.to_be_bytes());
+    bytes[8..12].copy_from_slice(&0x80001000_u32.to_be_bytes());
+    for (i, word) in words.iter().enumerate() {
+        bytes[START + i * 4..START + i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    bytes
+}
+fn run(m: &mut Machine, n: usize) {
+    for _ in 0..n {
+        m.step().unwrap()
+    }
+}
+fn checkpoint(m: &Machine) -> Vec<u8> {
+    let mut bytes = vec![0; m.checkpoint_size()];
+    m.write_checkpoint(&mut bytes).unwrap();
+    bytes
+}
+#[test]
+fn header_validation_and_mapping() {
+    let mut bytes = image(&[lui(1, 0xb000), lw(2, 0, 1), 0xf, sw(2, 0, 1)]);
+    let load = |b: &[u8]| cartridge::load(b, 4);
+    assert_eq!(load(&bytes[..0x100fff]).err(), Some(LoadError::Size));
+    assert_eq!(cartridge::load(&bytes, 6).err(), Some(LoadError::Ram));
+    let mut m = load(&bytes).unwrap();
+    assert_eq!(m.format(), 14);
+    assert_eq!(m.peek(0xa0001000), Some(lui(1, 0xb000)));
+    run(&mut m, 3);
+    assert_eq!(m.cpu().gpr[2], 0xffffffff80371240);
+    assert!(matches!(m.step(), Err(Fault::Unmapped { .. })));
+    assert_eq!(m.peek(0xb0000000), Some(0x80371240));
+    bytes.swap(0, 1);
+    assert_eq!(load(&bytes).err(), Some(LoadError::Order));
+    bytes.swap(0, 1);
+    for entry in [0x80001001_u32, 0x80300004, 0x7ffffffc, 0xa0001000] {
+        bytes[8..12].copy_from_slice(&entry.to_be_bytes());
+        assert_eq!(load(&bytes).err(), Some(LoadError::Entry));
+    }
+}
+
+fn transfer(last: u16) -> Vec<u8> {
+    image(&[
+        lui(1, 0xa460),
+        lui(2, 0x1000),
+        sw(2, 4, 1),
+        ori(2, 0, 0x2000),
+        sw(2, 0, 1),
+        lui(3, 0xa430),
+        ori(2, 0, 1 << 9),
+        sw(2, 12, 3),
+        ori(2, 0, last),
+        sw(2, 12, 1),
+        0,
+        0,
+        0,
+        0,
+        ori(2, 0, 2),
+        sw(2, 16, 1),
+    ])
+}
+#[test]
+fn pi_completes_atomically_with_irq_and_replays() {
+    let bytes = transfer(31);
+    for capacity in [4, 8] {
+        let mut m = cartridge::load(&bytes, capacity).unwrap();
+        run(&mut m, 11);
+        let pages = m.save_pages(None);
+        let portable = checkpoint(&m);
+        let mut fresh = cartridge::load(&bytes, capacity).unwrap();
+        fresh.restore_checkpoint(&portable).unwrap();
+        let finish = |machine: &mut Machine| {
+            run(machine, 2);
+            assert_eq!(machine.device_peek(PI_STATUS), Some(1));
+            assert_eq!(machine.peek(0x80002000), Some(0));
+            assert_eq!(machine.cop0().unwrap().cause & vi::IP2, 0);
+            run(machine, 1);
+            assert_eq!(machine.peek(0x80002000), Some(0x80371240));
+            assert_eq!(machine.peek(0x80002008), Some(0x80001000));
+            assert_eq!(machine.device_peek(PI_STATUS), Some(8));
+            assert_eq!(machine.cop0().unwrap().cause & vi::IP2, vi::IP2);
+            run(machine, 2);
+            assert_eq!(machine.device_peek(PI_STATUS), Some(0));
+            assert_eq!(machine.cop0().unwrap().cause & vi::IP2, 0);
+            machine.digest()
+        };
+        let expected = finish(&mut m);
+        assert_eq!(finish(&mut fresh), expected);
+        m.restore_pages(&pages).unwrap();
+        assert_eq!(finish(&mut m), expected);
+    }
+}
+#[test]
+fn reject_invalid_dma_and_foreign_or_impossible_state() {
+    // Odd lengths are real (Diddy Kong Racing) and complete; an unmapped
+    // cartridge address still halts.
+    let mut m = cartridge::load(&transfer(2), 4).unwrap();
+    run(&mut m, 10);
+    assert_eq!(m.device_peek(PI_STATUS), Some(1));
+    let mut bad = transfer(31);
+    bad[START + 4..START + 8].copy_from_slice(&lui(2, 0x0000).to_be_bytes());
+    let mut m = cartridge::load(&bad, 4).unwrap();
+    assert!(matches!(m.step(), Ok(())));
+    assert!(matches!(m.step(), Ok(())));
+    assert!(matches!(m.step(), Err(Fault::Unmapped { .. })));
+    assert_eq!(m.device_peek(PI_STATUS), Some(0));
+    let mut bytes = transfer(31);
+    let mut source = cartridge::load(&bytes, 4).unwrap();
+    run(&mut source, 10);
+    let mut saved = checkpoint(&source);
+    *bytes.last_mut().unwrap() = 1; // outside the payload
+    let mut other = cartridge::load(&bytes, 4).unwrap();
+    assert!(matches!(
+        other.restore_checkpoint(&saved),
+        Err(RestoreError::Program(_))
+    ));
+    let digest = source.digest();
+    let sum = saved.len() - 8;
+    let start = sum
+        - source.ram_bytes()
+        - cartridge::STATE_BYTES
+        - longcouch_64::rsp::STATE_BYTES
+        - longcouch_64::fpu::STATE_BYTES
+        - longcouch_64::ai::STATE_BYTES
+        - longcouch_64::tlb::STATE_BYTES
+        - longcouch_64::rdp::STATE_BYTES
+        - longcouch_64::flashram::STATE_BYTES;
+    saved[start..start + 4].copy_from_slice(&0xfffffff8_u32.to_be_bytes());
+    let hash = saved[..sum].iter().fold(0xcbf29ce484222325_u64, |h, b| {
+        (h ^ *b as u64).wrapping_mul(0x100000001b3)
+    });
+    saved[sum..].copy_from_slice(&hash.to_be_bytes());
+    assert_eq!(source.restore_checkpoint(&saved), Err(RestoreError::Cop0));
+    assert_eq!(source.digest(), digest);
+}
+#[test]
+fn pending_dp_command_survives_restore_and_sync_raises_interrupt() {
+    let mut bytes = image(&[
+        lui(1, 0xa410),
+        ori(2, 0, 0x2000),
+        sw(2, 0, 1),
+        ori(2, 0, 0x2008),
+        sw(2, 4, 1),
+        lui(1, 0xa430),
+        ori(2, 0, 1 << 11),
+        sw(2, 0, 1),
+    ]);
+    bytes[0x2000] = 0x29;
+    let mut m = cartridge::load(&bytes, 4).unwrap();
+    run(&mut m, 3);
+    let saved = checkpoint(&m);
+    for _ in 0..2 {
+        run(&mut m, 2);
+        assert_eq!(m.device_peek(vi::MI_INTERRUPT), Some(32));
+        run(&mut m, 3);
+        assert_eq!(m.device_peek(vi::MI_INTERRUPT), Some(0));
+        m.restore_checkpoint(&saved).unwrap();
+    }
+}
+#[test]
+fn direct_pif_reads_serialize_partial_controller_requests() {
+    for ports in 1..=4 {
+        let mut bytes = image(&[
+            lui(1, 0xa480),
+            ori(2, 0, 0x2000),
+            sw(2, 0, 1),
+            lui(3, 0xbfc0),
+            ori(3, 3, 0x7c0),
+            sw(3, 16, 1),
+            lw(4, 60, 3),
+            sw(3, 4, 1),
+            lw(5, 4, 3),
+        ]);
+        for slot in 0..ports {
+            let pos = 0x2000 + slot * 8;
+            bytes[pos..pos + 4].copy_from_slice(&[0xff, 1, 4, 1]);
+        }
+        bytes[0x2020] = 0xfe;
+        bytes[0x203f] = 1;
+        let mut m = cartridge::load(&bytes, 4).unwrap();
+        let pads = [1, 2, 3, 4].map(|buttons| Pad {
+            buttons,
+            ..Pad::default()
+        });
+        assert!(m.latch_four(pads));
+        run(&mut m, 6);
+        assert_eq!(m.peek(0xbfc007fc), Some(1)); // host peek does not drain SI
+        assert_eq!(m.device_peek(si::STATUS), Some(1));
+        run(&mut m, 3);
+        assert_eq!(m.cpu().gpr[4], 0);
+        assert_eq!(m.cpu().gpr[5], pads[0].word() as u64);
+        for (index, pad) in pads.iter().enumerate() {
+            assert_eq!(
+                m.peek(0x80002004 + 8 * index as u32),
+                Some(if index < ports { pad.word() } else { 0 })
+            );
+        }
+    }
+}
+
+#[test]
+fn all_zero_pif_write_completes_and_its_checkpoint_restores() {
+    // PIF RAM is plain memory on a cartridge: writing 64 zero bytes is a
+    // legal request. It completes with MI_SI pending and the packet zero,
+    // and a checkpoint taken then must restore.
+    let bytes = image(&[
+        lui(1, 0xa480),
+        ori(2, 0, 0x2000), // RDRAM 0x2000: zeros
+        sw(2, 0, 1),       // SI_DRAM_ADDR
+        lui(3, 0xbfc0),
+        ori(3, 3, 0x7c0),
+        sw(3, 16, 1), // SI_PIF_ADDR_WR64B
+        beq(0, 0, -1),
+        0,
+    ]);
+    let mut m = cartridge::load(&bytes, 4).unwrap();
+    run(&mut m, 200);
+    assert_eq!(m.device_peek(si::STATUS).unwrap() & 1, 0);
+    assert_ne!(m.device_peek(vi::MI_INTERRUPT).unwrap() & si::MI_SI, 0);
+    for at in (0xbfc007c0..0xbfc00800).step_by(4) {
+        assert_eq!(m.peek(at), Some(0), "PIF RAM {at:08x}");
+    }
+    let cp = checkpoint(&m);
+    let mut restored = cartridge::load(&bytes, 4).unwrap();
+    assert_eq!(restored.restore_checkpoint(&cp), Ok(()));
+    assert_eq!(restored.digest(), m.digest());
+    run(&mut m, 50);
+    run(&mut restored, 50);
+    assert_eq!(restored.digest(), m.digest());
+    assert_eq!(checkpoint(&restored), checkpoint(&m));
+}
+
+#[test]
+fn instruction_fetch_observes_code_writes_and_non_ram_targets() {
+    // Write the next instruction via the uncached alias, then jump into the ROM.
+    let mut bytes = image(&[
+        lui(T0, 0xa000),
+        lui(T1, (ori(V0, ZERO, 77) >> 16) as u16),
+        ori(T1, T1, 77),
+        sw(T1, 0x1010, T0),
+        ori(V0, ZERO, 1),
+        lui(T0, 0xb000),
+        ori(T0, T0, 0x2000),
+        jr(T0),
+        addiu(V0, V0, 1),
+    ]);
+    bytes[0x2000..0x2004].copy_from_slice(&addiu(V0, V0, 2).to_be_bytes());
+    let mut m = cartridge::load(&bytes, 4).unwrap();
+    run(&mut m, 5);
+    assert_eq!(m.cpu().gpr[V0 as usize], 77);
+    run(&mut m, 4);
+    assert_eq!(m.cpu().pc, 0xffff_ffff_b000_2000);
+    assert_eq!(m.cpu().gpr[V0 as usize], 78);
+    run(&mut m, 1);
+    assert_eq!(m.cpu().gpr[V0 as usize], 80);
+}
+
+#[test]
+fn instruction_fetch_checks_alignment_and_bounds_before_reading() {
+    for offset in [1, 4] {
+        let bytes = image(&[lui(T0, 0x8040), addiu(T0, T0, offset - 4), jr(T0), 0]);
+        let mut m = cartridge::load(&bytes, 4).unwrap();
+        run(&mut m, 4);
+        let before = m.digest();
+        let fault = m.step().unwrap_err();
+        if offset == 1 {
+            assert!(matches!(fault, Fault::Unaligned { .. }));
+        } else {
+            assert!(matches!(fault, Fault::Unmapped { .. }));
+        }
+        assert_eq!(m.digest(), before);
+    }
+}
+
+#[test]
+fn joybus_controller_status_reset_and_eeprom_no_device_probe() {
+    // Libultra osContInit / osEepromProbe style PIF packet:
+    // ch0: Info (0x00, tx=1, rx=3) -> 05 00 01
+    // ch1: Reset (0xFF, tx=1, rx=3) -> 05 00 01
+    // ch2: Skip (0x00)
+    // ch3: Read Buttons (0x01, tx=1, rx=4) -> pad 4 word
+    // ch4: EEPROM status probe (0x00, tx=1, rx=3) -> rx |= 0x80 (no device)
+    let mut bytes = image(&[
+        lui(1, 0xa480),
+        ori(2, 0, 0x2000),
+        sw(2, 0, 1),        // SI_DRAM_ADDR = 0x2000
+        lui(3, 0xbfc0),
+        ori(3, 3, 0x7c0),
+        sw(3, 16, 1),       // PIF_WR64B
+        lw(4, 60, 3),       // serialize via PIF read
+        sw(3, 4, 1),        // PIF_RD64B
+        lw(5, 60, 3),       // serialize via PIF read
+    ]);
+    let mut pkt = [0u8; 64];
+    // ch0 @ 0: [1, 3, 0x00, 0, 0, 0]
+    pkt[0..6].copy_from_slice(&[1, 3, 0x00, 0, 0, 0]);
+    // ch1 @ 6: [1, 3, 0xff, 0, 0, 0]
+    pkt[6..12].copy_from_slice(&[1, 3, 0xff, 0, 0, 0]);
+    // ch2 @ 12: skip 0x00
+    pkt[12] = 0x00;
+    // ch3 @ 13: [1, 4, 0x01, 0, 0, 0, 0]
+    pkt[13..20].copy_from_slice(&[1, 4, 0x01, 0, 0, 0, 0]);
+    // ch4 @ 20: [1, 3, 0x00, 0, 0, 0]
+    pkt[20..26].copy_from_slice(&[1, 3, 0x00, 0, 0, 0]);
+    pkt[26] = 0xfe;
+    pkt[63] = 1;
+    bytes[0x2000..0x2040].copy_from_slice(&pkt);
+
+    let mut m = cartridge::load(&bytes, 4).unwrap();
+    let pads = [0x1111, 0x2222, 0x3333, 0x4444].map(|buttons| Pad {
+        buttons,
+        ..Pad::default()
+    });
+    assert!(m.latch_four(pads));
+    run(&mut m, 9);
+
+    let read_byte = |m: &Machine, off: u32| -> u8 {
+        let w = m.peek(0x8000_2000 + (off & !3)).unwrap();
+        ((w >> (24 - 8 * (off & 3))) & 0xff) as u8
+    };
+    // ch0 info: rx=3 (no error), [0x05, 0x00, 0x02]
+    assert_eq!(read_byte(&m, 1), 3);
+    assert_eq!([read_byte(&m, 3), read_byte(&m, 4), read_byte(&m, 5)], [0x05, 0x00, 0x02]);
+    // ch1 reset: rx=3, [0x05, 0x00, 0x02]
+    assert_eq!(read_byte(&m, 7), 3);
+    assert_eq!([read_byte(&m, 9), read_byte(&m, 10), read_byte(&m, 11)], [0x05, 0x00, 0x02]);
+    // ch3 buttons: pad 4 (0x4444_0000)
+    let p3 = u32::from_be_bytes([
+        read_byte(&m, 16),
+        read_byte(&m, 17),
+        read_byte(&m, 18),
+        read_byte(&m, 19),
+    ]);
+    assert_eq!(p3, pads[3].word());
+    // ch4 EEPROM probe: no-device bit 7 set (0x83)
+    assert_eq!(read_byte(&m, 21), 0x83);
+}
+
+#[test]
+fn pi_bsd_timing_and_ri_registers_round_trip_and_checkpoint() {
+    let bytes = image(&[
+        lui(1, 0xa460),
+        ori(2, 0, 0x0040),
+        sw(2, 0x14, 1), // PI_BSD_DOM1_LAT = 0x40
+        ori(2, 0, 0x00ff),
+        sw(2, 0x1c, 1), // PI_BSD_DOM1_PGS = 0x0f (masked to 4 bits)
+        lw(4, 0x14, 1),
+        lw(5, 0x1c, 1),
+        lui(3, 0xa470),
+        lw(6, 0x0c, 3), // RI_SELECT -> 0x14
+        sw(0, 0x00, 3), // RI_MODE write accepted
+    ]);
+    let mut m = cartridge::load(&bytes, 4).unwrap();
+    run(&mut m, 10);
+    assert_eq!(m.cpu().gpr[4], 0x40);
+    assert_eq!(m.cpu().gpr[5], 0x0f);
+    assert_eq!(m.cpu().gpr[6], 0x14);
+    let saved = checkpoint(&m);
+    let mut restored = cartridge::load(&bytes, 4).unwrap();
+    restored.restore_checkpoint(&saved).unwrap();
+    assert_eq!(restored.digest(), m.digest());
+}
+
+#[test]
+fn fpr_snapshot_matches_live_machine_after_v13_checkpoint_restore() {
+    let mtc1 = |rt: u32, fs: u32| (17 << 26) | (4 << 21) | (rt << 16) | (fs << 11);
+    let bytes = image(&[
+        lui(T1, 0x2400),
+        mtc0(T1, longcouch_64::cop0::STATUS), // CU1 = 1, FR = 1
+        lui(T0, 0x3F80),
+        mtc1(T0, 2), // write nonzero float into $f2
+        NOP,
+    ]);
+    let mut live = cartridge::load(&bytes, 4).unwrap();
+    run(&mut live, 5);
+    let saved = checkpoint(&live);
+    let mut restored = cartridge::load(&bytes, 4).unwrap();
+    restored.restore_checkpoint(&saved).unwrap();
+    assert_eq!(live.digest(), restored.digest());
+    assert!(live.snapshot() == restored.snapshot());
+}
+
+#[test]
+fn unmapped_rdram_probe_reads_zero_drops_writes_and_keeps_fetch_strict() {
+    let bytes = image(&[
+        // Probe 0xA040_0000 (just above 4 MiB) like libultra osGetMemSize:
+        lui(T0, 0xA040),
+        lui(T1, 0x1234),
+        ori(T1, T1, 0x5678),
+        sw(T1, 0, T0),  // dropped on 4 MiB, stored on 8 MiB
+        lw(S0, 0, T0),  // 0 on 4 MiB, 0x12345678 on 8 MiB
+        lw(S1, 0x0FFFCu16 as i16, T0),
+        // Jump to unmapped RDRAM 0x8040_0000 -> instruction fetch must still fault on 4 MiB!
+        lui(T2, 0x8040),
+        jr(T2),
+        NOP,
+    ]);
+
+    let mut m4 = cartridge::load(&bytes, 4).unwrap();
+    let d_before = {
+        run(&mut m4, 3);
+        m4.digest()
+    };
+    // SW to 0xA040_0000 must drop silently and leave RAM untouched.
+    m4.step().unwrap();
+    assert_ne!(m4.digest(), d_before); // PC/steps changed
+    assert_eq!(m4.peek(0x8040_0000), None);
+    run(&mut m4, 2);
+    assert_eq!(m4.cpu().gpr[S0 as usize], 0);
+    assert_eq!(m4.cpu().gpr[S1 as usize], 0);
+    // JR to 0x8040_0000 + delay slot, then fetch at 0x8040_0000 faults.
+    run(&mut m4, 3);
+    assert!(matches!(
+        m4.step(),
+        Err(Fault::Unmapped {
+            addr: 0xFFFF_FFFF_8040_0000,
+            ..
+        })
+    ));
+
+    // On 8 MiB, the exact same store/load reads back 0x1234_5678.
+    let mut m8 = cartridge::load(&bytes, 8).unwrap();
+    run(&mut m8, 6);
+    assert_eq!(m8.cpu().gpr[S0 as usize], 0x1234_5678);
+    assert_eq!(m8.cpu().gpr[S1 as usize], 0);
+}
+
+#[test]
+fn pi_dom1_a3_open_bus_and_locked_pif_rom_reads_and_mirrors() {
+    let bytes = image(&[
+        lui(T0, 0xBFF0),
+        lw(S0, 0x0000, T0), // 0xBFF0_0000 (Partner-N64 probe): open bus -> 0
+        lw(S1, 0x1234, T0), // 0xBFF0_1234: open bus -> 0x1234_1234
+        lui(T1, 0xBFC0),
+        lw(S2, 0x0000, T1), // 0xBFC0_0000 (locked PIF ROM): reads 0
+        lui(T2, 0xABCD),
+        sw(T2, 0x0000, T1), // write to locked PIF ROM: ignored
+        lw(S3, 0x0000, T1), // still 0
+        // Write a word to PIF RAM at 0xBFC0_07C0 and read it back via 2 KiB mirror 0xBFC0_0FC0
+        sw(T2, 0x07C0, T1),
+        lw(S4, 0x0FC0, T1),
+    ]);
+    let mut m = cartridge::load(&bytes, 4).unwrap();
+    run(&mut m, 10);
+    assert_eq!(m.cpu().gpr[S0 as usize], 0);
+    assert_eq!(m.cpu().gpr[S1 as usize], 0x1234_1234);
+    assert_eq!(m.cpu().gpr[S2 as usize], 0);
+    assert_eq!(m.cpu().gpr[S3 as usize], 0);
+    assert_eq!(m.cpu().gpr[S4 as usize], 0xFFFF_FFFF_ABCD_0000);
+}
+
+/// Patch the last 4 bytes of `buf` so `cartridge::crc32(buf) == target`.
+fn patch_crc32(buf: &mut [u8], target: u32) {
+    let n = buf.len();
+    // Compute raw (un-inverted) CRC after prefix `buf[..n-4]`.
+    let mut crc = !cartridge::crc32(&buf[..n - 4]);
+    // Invert the 32 reflected CRC steps backward from `!target` to find the 4 trailing bytes.
+    let mut want = !target;
+    let mut xor_bits = 0u32;
+    for _ in 0..32 {
+        let bit = want & 0x8000_0000 != 0;
+        want = if bit {
+            ((want ^ 0xEDB8_8320) << 1) | 1
+        } else {
+            want << 1
+        };
+        xor_bits = (xor_bits >> 1) | if bit { 0x8000_0000 } else { 0 };
+    }
+    let _ = xor_bits;
+    let patch = (want ^ crc).to_le_bytes();
+    buf[n - 4..n].copy_from_slice(&patch);
+    // Double check:
+    crc = cartridge::crc32(buf);
+    assert_eq!(crc, target);
+}
+
+#[test]
+fn cic_6105_boot_state_sets_os_cic_id_and_stage2() {
+    let mut rom = image(&[NOP]);
+    // Put synthetic words at ROM 0x40, 0x6D0 (0x554 + 0x17C), and 0x838 (maps to RDRAM 0x2E8).
+    rom[0x40..0x44].copy_from_slice(&0x03A0_4820u32.to_be_bytes());
+    rom[0x6D0..0x6D4].copy_from_slice(&0x2529_0004u32.to_be_bytes());
+    rom[0x838..0x83C].copy_from_slice(&0xC86E_2000u32.to_be_bytes());
+    // Patch the synthetic IPL3 area (0x40..0x1000) to hash to CIC-6105 (0x98BC_2C86).
+    patch_crc32(&mut rom[0x40..0x1000], 0x98BC_2C86);
+    assert_eq!(
+        cartridge::Cic::detect(&rom),
+        Some(cartridge::Cic {
+            id: 6105,
+            seed: 0x91,
+            entry_offset: 0,
+        })
+    );
+    let m = cartridge::load(&rom, 8).unwrap();
+    assert_eq!(m.cop0().unwrap().count, cartridge::COUNT_POST_IPL3);
+    assert_eq!(m.peek(0x8000_0310), Some(0x17D9)); // osCicId = 6105 (checked by Conker)
+    assert_eq!(m.peek(0x8000_03F0), Some(8 << 20)); // osMemSize mirror
+    assert_eq!(m.peek(0x8000_02E8), Some(0xC86E_2000)); // stage-2 word (checked by Perfect Dark)
+    // CIC-6105 fills DMEM and IMEM with 0xA400_2000.
+    assert_eq!(m.peek(0xA400_0000), Some(0xA400_2000));
+    assert_eq!(m.peek(0xA400_1000), Some(0xA400_2000));
+    assert_eq!(m.peek(0xA400_1FFC), Some(0xA400_2000));
+
+    // Verify CIC-6105 RSP boot registers via a small RSP program that checks a0, a1, a2, t3
+    // (like OoT's rspboot) and writes a pass marker to DMEM[0] before BREAK.
+    let rsp_prog: [u32; 16] = [
+        lui(1, 0x03A0),
+        ori(1, 1, 0x4820),
+        bne(4, 1, 12), // a0 != 0x03A0_4820 -> fail
+        NOP,
+        lui(1, 0x2529),
+        ori(1, 1, 0x0004),
+        bne(6, 1, 8), // a2 != 0x2529_0004 -> fail
+        NOP,
+        ori(1, 0, 0x03D8),
+        bne(11, 1, 5), // t3 != 0x3D8 -> fail
+        NOP,
+        (0 << 26) | (5 << 16) | (1 << 11) | (12 << 6) | 2, // srl $1, a1, 12
+        addiu(1, 1, -0x4C),
+        (0x0B << 26) | (1 << 21) | (1 << 16) | 4, // sltiu $1, $1, 4 (in 0x4C..=0x4F)
+        sw(1, 0, 0),                              // DMEM[0] = 1 iff all checks pass
+        0x0D,                                     // BREAK
+    ];
+    let mut cpu_code = vec![lui(T0, 0xA400), lui(T1, 0xA404), lui(T2, 0xA408)];
+    for (i, w) in rsp_prog.iter().enumerate() {
+        cpu_code.push(lui(T3, (*w >> 16) as u16));
+        cpu_code.push(ori(T3, T3, *w as u16));
+        cpu_code.push(sw(T3, (0x1000 + 4 * i) as i16, T0));
+    }
+    cpu_code.extend([
+        sw(ZERO, 0, T2),          // SP_PC = 0
+        ori(T3, ZERO, 0x0001),    // CLR_HALT
+        sw(T3, 0x10, T1),         // start RSP
+        beq(ZERO, ZERO, -1),      // spin while RSP finishes
+        NOP,
+    ]);
+    let mut rom2 = image(&cpu_code);
+    rom2[0x40..0x44].copy_from_slice(&0x03A0_4820u32.to_be_bytes());
+    rom2[0x6D0..0x6D4].copy_from_slice(&0x2529_0004u32.to_be_bytes());
+    patch_crc32(&mut rom2[0x40..0x1000], 0x98BC_2C86);
+    let mut m2 = cartridge::load(&rom2, 8).unwrap();
+    run(&mut m2, 200);
+    assert_eq!(m2.peek(0xA400_0000), Some(1));
+}
+
+#[test]
+fn cic_6103_boot_state_fills_sp_memory_and_sets_imem_marker() {
+    // CIC-6103 subtracts 0x10_0000 from the header entry point.
+    let mut rom = image(&[NOP]);
+    rom[8..12].copy_from_slice(&0x8010_1000u32.to_be_bytes());
+    patch_crc32(&mut rom[0x40..0x1000], 0x0B05_0EE0);
+    assert_eq!(
+        cartridge::Cic::detect(&rom),
+        Some(cartridge::Cic {
+            id: 6103,
+            seed: 0x78,
+            entry_offset: 0x10_0000,
+        })
+    );
+    let m = cartridge::load(&rom, 4).unwrap();
+    // CIC-6103 fills DMEM and IMEM with 0xFFFF_FFFF, with IMEM[0] = 0x0000_17D7
+    // (checked by Banjo-Kazooie and Diddy Kong Racing before loading rspboot).
+    assert_eq!(m.peek(0xA400_0000), Some(0xFFFF_FFFF));
+    assert_eq!(m.peek(0xA400_0FFC), Some(0xFFFF_FFFF));
+    assert_eq!(m.peek(0xA400_1000), Some(0x0000_17D7));
+    assert_eq!(m.peek(0xA400_1004), Some(0xFFFF_FFFF));
+    assert_eq!(m.peek(0xA400_1FFC), Some(0xFFFF_FFFF));
+}
+
+#[test]
+fn cartridge_cop0_count_ticks_every_step_and_matches_idle_fold() {
+    // Program VI for a short 4-line field, arm COP0 Compare 137 ticks ahead,
+    // start a tiny quiet RSP loop, and spin in the canonical `b .; nop` idle loop.
+    // Verifies:
+    //   1. On cartridge machines, COP0 Count advances +1 per retired instruction
+    //      (matching real N64 46.875 MHz Count against 48.68 MHz VI_H_SYNC).
+    //   2. `step_frame` (plain) and `step_frame_fast` (burst + trivial-spin idle fold)
+    //      produce bit-identical final state, Count, Cause.IP7, and step counts.
+    let mfc0 = |rt: u32, rd: u32| (0x10 << 26) | (rt << 16) | (rd << 11);
+    let mtc0 = |rt: u32, rd: u32| (0x10 << 26) | (4 << 21) | (rt << 16) | (rd << 11);
+    let mut code = vec![
+        lui(T0, 0xA440),
+        ori(T1, ZERO, 0x0302),
+        sw(T1, 0x00, T0), // VI_CTRL = RGBA5551 + AA_REPLICATE
+        ori(T1, ZERO, 0x2000),
+        sw(T1, 0x04, T0), // VI_ORIGIN
+        ori(T1, ZERO, 4),
+        sw(T1, 0x08, T0), // VI_WIDTH
+        ori(T1, ZERO, 10),
+        sw(T1, 0x0C, T0), // VI_V_INTR
+        lui(T1, 16),
+        ori(T1, T1, 20),
+        sw(T1, 0x24, T0), // VI_H_VIDEO
+        lui(T1, 2),
+        ori(T1, T1, 10),
+        sw(T1, 0x28, T0), // VI_V_VIDEO
+        ori(T1, ZERO, 0x0400),
+        sw(T1, 0x30, T0), // VI_X_SCALE
+        sw(T1, 0x34, T0), // VI_Y_SCALE
+        ori(T1, ZERO, 63),
+        sw(T1, 0x1C, T0), // VI_H_SYNC = 63 (64 steps/line)
+        // Arm COP0 Compare 137 ticks ahead (IP7 masked off so we check Cause.IP7 cleanly).
+        mfc0(T2, 9),
+        addiu(T2, T2, 137),
+        mtc0(T2, 11),
+        // Start VI beam (V_SYNC = 11 -> 6 lines).
+        ori(T1, ZERO, 11),
+        sw(T1, 0x18, T0),
+        // Start a tiny quiet RSP loop (`addiu r1, r1, 1; b -2; nop`) in IMEM.
+        lui(T0, 0xA400),
+        lui(T1, 0x2421),
+        ori(T1, T1, 1),
+        sw(T1, 0x1000, T0),
+        lui(T1, 0x1000),
+        ori(T1, T1, 0xFFFE),
+        sw(T1, 0x1004, T0),
+        sw(ZERO, 0x1008, T0),
+        lui(T0, 0xA408),
+        sw(ZERO, 0x00, T0), // SP_PC = 0
+        lui(T0, 0xA404),
+        ori(T1, ZERO, 1),
+        sw(T1, 0x10, T0), // SP_STATUS = CLR_HALT
+    ];
+    code.extend([
+        beq(ZERO, ZERO, -1), // canonical `b .; nop` OS idle spin
+        NOP,
+    ]);
+    let rom = image(&code);
+    let mut plain = cartridge::load(&rom, 4).unwrap();
+    let mut fast = cartridge::load(&rom, 4).unwrap();
+    let c0_start = plain.cop0().unwrap().count;
+    let s_plain = plain.step_frame(Pad::default(), 50_000).unwrap();
+    let s_fast = fast.step_frame_fast(Pad::default(), 50_000).unwrap();
+    assert_eq!(s_plain, s_fast);
+    assert_eq!(plain.digest(), fast.digest());
+    let c0_end = plain.cop0().unwrap();
+    assert_eq!(c0_end.count.wrapping_sub(c0_start), s_plain as u32);
+    assert_ne!(c0_end.cause & (1 << 15), 0, "Compare IP7 should have fired");
+    assert!(fast.frame_profile().idle_steps > 0, "trivial spin should have idle-folded");
+}

@@ -1,0 +1,23 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "NodeNext",
+    "rootDir": "sdk",
+    "outDir": "dist",
+    "strict": true,
+    "declaration": true,
+    "allowJs": true,
+    "rewriteRelativeImportExtensions": true,
+    "types": [
+      "node"
+    ],
+    "noEmitOnError": true
+  },
+  "include": [
+    "sdk"
+  ],
+  "exclude": [
+    "**/*.test.*",
+    "sdk/play/rust-rdp-worker.js"
+  ]
+}

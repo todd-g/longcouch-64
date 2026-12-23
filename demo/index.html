@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'unsafe-inline'; connect-src 'none'; base-uri 'none'; form-action 'none'">
+<title>Long Couch 64 · Local player</title>
+<style>
+*{box-sizing:border-box}
+body{margin:auto;width:min(640px,94vw,calc(122vh - 280px));min-width:min(94vw,350px);padding:clamp(10px,3vh,32px) 0;color:#182c28;background:#f4f2e9;font:15px/1.45 system-ui,sans-serif}
+header,nav,footer,#pad{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+header,footer{justify-content:space-between}
+h1{margin:0;font-size:clamp(21px,4vw,27px);letter-spacing:-1px}
+b{color:#be422a}
+button{font:inherit;font-weight:600;font-size:14px;border:1px solid #bbbeb2;background:#fffdf6;color:inherit;padding:9px 13px;border-radius:8px;cursor:pointer}
+button:hover{border-color:#20483e}
+button:active,button.held{transform:translateY(1px);background:#d4e8d8}
+button:disabled{opacity:.55}
+#load,#pad button:last-child{background:#17483f;color:white;border-color:#17483f}
+#load:hover,#pad button.held:last-child{background:#226e58}
+canvas{display:block;width:100%;height:100%;object-fit:contain;image-rendering:pixelated}
+section{aspect-ratio:4/3;position:relative;overflow:hidden;background:#18132e;border:6px solid #162b26;border-radius:12px;margin:14px 0}
+nav{gap:6px}nav button{flex:1;white-space:nowrap;padding:8px}
+#pad{margin:12px 0;flex-wrap:nowrap}
+#pad button{font-size:18px;flex:1;touch-action:none;user-select:none;-webkit-user-select:none}
+#pad button:last-child{flex:1.9}
+p,summary,footer{font-size:14px}
+p{margin:10px 0}#error{color:#a73422;font-weight:600}
+summary,a{cursor:pointer;color:#205848;text-underline-offset:3px}
+footer{margin-top:18px;border-top:1px solid #c6cbbf;padding-top:12px;font-size:12px}
+#status{font:12px ui-monospace,monospace;letter-spacing:.03em}
+@media(max-width:410px){nav button{font-size:12px;padding:9px 4px}#pad button{font-size:15px}}
+</style>
+<header><h1>Long Couch <b>64</b></h1><input type="file" id="file" accept=".z64,.n64,.v64" hidden><button id="load">Open ROM…</button></header>
+<section><canvas width="160" height="120" aria-label="Emulator video"></canvas></section>
+<nav><button id="pause">Pause</button><button id="reset">Restart</button><button id="audio">Sound off</button><button id="demo">Load demo</button></nav>
+<p role="alert" id="error" hidden></p>
+<div id="pad"><button data-code="ArrowLeft" aria-label="Left">←</button><button data-code="ArrowRight" aria-label="Right">→</button><button data-code="Space">A · Boost</button></div>
+<p id="hint">Press Space to race. Steer with ← and →. Hold Space to boost.</p>
+<details><summary>Controls and local files</summary>
+<p>Arrows move the stick. Space or X presses A, Z presses B, Shift presses Z and Enter presses Start. Q/E are L/R, WASD is the D-pad and IJKL are the C buttons. P pauses. Standard gamepads also work.</p>
+<p>Choose your own .z64, .n64 or .v64 file up to 64 MiB. It stays in this tab. Compatibility varies. Restart or reload clears progress. The included race is silent.</p></details>
+<footer><span id="status">Starting…</span><a href="source.zip">Source &amp; license</a></footer>
+<script>/*PLAYER*/</script>
+</html>

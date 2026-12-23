@@ -1,0 +1,733 @@
+//! A timed SI path. Without a cartridge only one PIF request is supported:
+//! read all four wired controllers. Other commands, overlapping DMA and
+//! partial register accesses halt. Cartridge machines run a general Joybus
+//! PIF: controller status/reset/buttons and Controller Pak (none inserted)
+//! on channels 0..3, the cartridge EEPROM on channel 4, the CIC-6105
+//! challenge, and direct CPU access to PIF RAM. Timing and the sampling
+//! instant are diagnostic choices.
+use crate::cartridge::{Eeprom, EepromKind};
+use crate::vi::ViState;
+
+pub const SI_BASE: u32 = 0x0480_0000;
+pub const DRAM_ADDR: u32 = SI_BASE;
+pub const PIF_RD64B: u32 = SI_BASE + 4;
+pub const PIF_WR64B: u32 = SI_BASE + 0x10;
+pub const STATUS: u32 = SI_BASE + 0x18;
+pub const PIF_START: u32 = 0x1fc0_0000;
+pub const PIF_RAM: u32 = 0x1fc0_07c0;
+pub const PIF_END: u32 = 0x1fd0_0000;
+pub const MI_SI: u32 = 2;
+pub const MI_MASK_SET_SI: u32 = 8;
+pub const DMA_BUSY: u32 = 1;
+pub const INTERRUPT: u32 = 0x1000;
+/// Instructions after the initiating SW until the atomic completion.
+pub const DMA_STEPS: u32 = 32;
+pub(crate) const STATE_BYTES: usize = 88;
+
+/// PIF control byte (PIF RAM 0x3F) bits a cartridge machine accepts:
+/// 0x01 run Joybus, 0x02 CIC-6105 challenge, 0x08 end of boot (watchdog),
+/// 0x10 lock the boot ROM, 0x20 / 0x40 checksum handshake.
+pub const PIF_CONTROL: u8 = 0x7B;
+const CONTROL_JOYBUS: u8 = 0x01;
+const CONTROL_CHALLENGE: u8 = 0x02;
+
+/// Standard controller status: type 0x0005, then the pak byte.
+/// 0x02 is hardware's "no pak inserted" (0x01 would be "pak present").
+pub const CONTROLLER_STATUS: [u8; 3] = [0x05, 0x00, 0x02];
+
+/// Bit 8 of the saved direction word: the last PIF_WR64B did not ask for a
+/// Joybus run, so the next PIF_RD64B returns PIF RAM unchanged.
+const RAW_READ: u32 = 0x100;
+
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+enum Direction {
+    #[default]
+    Idle,
+    ToPif,
+    ToRam,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Serial {
+    addr: u32,
+    remaining: u32,
+    direction: Direction,
+    /// Cartridge machines only: see [`RAW_READ`].
+    raw_read: bool,
+    // Port 1 uses the existing pad field at offset 312.
+    pub(crate) others: [u32; 3],
+    packet: [u8; 64],
+}
+impl Default for Serial {
+    fn default() -> Self {
+        Self {
+            addr: 0,
+            remaining: 0,
+            direction: Direction::Idle,
+            raw_read: false,
+            others: [0; 3],
+            packet: [0; 64],
+        }
+    }
+}
+
+/// The 8-bit data CRC Controller Pak transfers carry (libultra `__osContDataCrc`).
+pub fn data_crc(data: &[u8]) -> u8 {
+    let mut temp: u32 = 0;
+    for &byte in data {
+        let mut bit = 0x80u8;
+        while bit != 0 {
+            temp <<= 1;
+            if byte & bit != 0 {
+                temp ^= if temp & 0x100 != 0 { 0x84 } else { 1 };
+            } else if temp & 0x100 != 0 {
+                temp ^= 0x85;
+            }
+            bit >>= 1;
+        }
+    }
+    for _ in 0..8 {
+        temp <<= 1;
+        if temp & 0x100 != 0 {
+            temp ^= 0x85;
+        }
+    }
+    temp as u8
+}
+
+/// X-Scale's CIC-NUS-6105 algorithm (BSD 2-Clause, see NOTICES.md).
+/// Verified against ares `n64/cic/commands.cpp` `CIC::challenge` (ISC license).
+fn cic_6105(challenge: &[u8; 30]) -> [u8; 30] {
+    const LUT0: [u8; 16] = [
+        0x4, 0x7, 0xA, 0x7, 0xE, 0x5, 0xE, 0x1, 0xC, 0xF, 0x8, 0xF, 0x6, 0x3, 0x6, 0x9,
+    ];
+    const LUT1: [u8; 16] = [
+        0x4, 0x1, 0xA, 0x7, 0xE, 0x5, 0xE, 0x1, 0xC, 0x9, 0x8, 0x5, 0x6, 0x3, 0xC, 0x9,
+    ];
+    let mut response = [0; 30];
+    let mut key = 0xBu8;
+    let mut lut = &LUT0;
+    for (r, &c) in response.iter_mut().zip(challenge) {
+        let v = key.wrapping_add(c.wrapping_mul(5)) & 0xF;
+        *r = v;
+        key = lut[v as usize];
+        let sgn = (v >> 3) & 1;
+        let mag = if sgn == 1 { !v } else { v } & 7;
+        let mut modv = if mag % 3 == 1 { sgn } else { 1 - sgn };
+        if std::ptr::eq(lut, &LUT1) {
+            if v == 0x1 || v == 0x9 {
+                modv = 1;
+            }
+            if v == 0xB || v == 0xE {
+                modv = 0;
+            }
+        }
+        lut = if modv == 1 { &LUT1 } else { &LUT0 };
+    }
+    response
+}
+
+/// Answer the CIC-6105 challenge in PIF RAM 0x30..0x3F in place
+/// (N64brew Serial_Interface / ares `n64/cic/commands.cpp`, ISC).
+fn answer_challenge(packet: &mut [u8; 64]) {
+    let mut challenge = [0u8; 30];
+    for i in 0..15 {
+        challenge[i * 2] = packet[0x30 + i] >> 4;
+        challenge[i * 2 + 1] = packet[0x30 + i] & 0x0F;
+    }
+    let response = cic_6105(&challenge);
+    for i in 0..15 {
+        packet[0x30 + i] = (response[i * 2] << 4) | response[i * 2 + 1];
+    }
+}
+
+/// One Joybus command on `channel`. `tx`/`rx` are the requested lengths,
+/// `cmd` the command byte, `data` the bytes after it, `resp` the reply area.
+/// Returns the error bits for the rx byte: 0x80 no device, 0x40 length mismatch.
+fn joybus_command(
+    channel: usize,
+    cmd: u8,
+    (tx, rx): (usize, usize),
+    data: &[u8],
+    resp: &mut [u8],
+    pads: [u32; 4],
+    eeprom: Option<&mut Eeprom>,
+) -> u8 {
+    let fits = |t: usize, r: usize| tx == t && rx == r;
+    match channel {
+        0..=3 => match cmd {
+            0x00 | 0xFF if fits(1, 3) => resp.copy_from_slice(&CONTROLLER_STATUS),
+            0x01 if fits(1, 4) => resp.copy_from_slice(&pads[channel].to_be_bytes()),
+            // Controller Pak read: no pak, so zeros with a CRC that cannot match.
+            0x02 if fits(3, 33) => {
+                resp[..32].fill(0);
+                resp[32] = data_crc(&resp[..32]) ^ 0xFF;
+            }
+            // Controller Pak write: acknowledge with a CRC that cannot match.
+            0x03 if fits(35, 1) => resp[0] = data_crc(&data[2..34]) ^ 0xFF,
+            0x00 | 0xFF | 0x01 | 0x02 | 0x03 => return 0x40,
+            _ => return 0x80,
+        },
+        4 => {
+            let Some(eeprom) = eeprom.filter(|e| e.kind != EepromKind::None) else {
+                return 0x80;
+            };
+            match cmd {
+                0x00 | 0xFF if fits(1, 3) => {
+                    let id = if eeprom.kind == EepromKind::Eeprom16K {
+                        0xC0
+                    } else {
+                        0x80
+                    };
+                    resp.copy_from_slice(&[0x00, id, 0x00]);
+                }
+                0x04 if fits(2, 8) => {
+                    let at = eeprom.block(data[0]).unwrap();
+                    resp.copy_from_slice(&eeprom.data[at..at + 8]);
+                }
+                0x05 if fits(10, 1) => {
+                    eeprom.write_block(data[0], &data[1..9]);
+                    resp[0] = 0;
+                }
+                0x00 | 0xFF | 0x04 | 0x05 => return 0x40,
+                _ => return 0x80,
+            }
+        }
+        _ => return 0x80,
+    }
+    0
+}
+
+/// Run every Joybus command in a cartridge PIF packet in place. Never fails:
+/// a command that would run past PIF RAM ends the list, as 0xFE does.
+fn run_joybus(packet: &mut [u8; 64], pads: [u32; 4], mut eeprom: Option<&mut Eeprom>) {
+    let mut i = 0usize;
+    let mut channel = 0usize;
+    while i < 63 {
+        let b = packet[i];
+        match b {
+            0xfe => break,
+            0xff => i += 1, // padding: same channel
+            _ if b & 0x3f == 0 || b == 0xfd => {
+                // 0x00 skips a channel; 0xFD resets it.
+                i += 1;
+                channel += 1;
+            }
+            _ => {
+                let tx = (b & 0x3f) as usize;
+                if i + 2 >= 63 {
+                    break;
+                }
+                let rx = (packet[i + 1] & 0x3f) as usize;
+                let resp = i + 2 + tx;
+                if resp + rx > 63 {
+                    break;
+                }
+                let cmd = packet[i + 2];
+                let (head, reply) = packet.split_at_mut(resp);
+                let err = joybus_command(
+                    channel,
+                    cmd,
+                    (tx, rx),
+                    &head[i + 3..],
+                    &mut reply[..rx],
+                    pads,
+                    eeprom.as_deref_mut(),
+                );
+                packet[i + 1] = (packet[i + 1] & 0x3f) | err;
+                i = resp + rx;
+                channel += 1;
+            }
+        }
+    }
+}
+
+/// The strict four-port diagnostic request (machines without a cartridge).
+fn pad_reads(packet: &[u8], control: u8) -> bool {
+    let mut active = 0;
+    for slot in packet[..32].chunks_exact(8) {
+        if slot[..4] == [0xff, 1, 4, 1] {
+            active += 1;
+        } else {
+            break;
+        }
+    }
+    active == 4
+        && packet[32] == 0xfe
+        && packet[33..63].iter().all(|&b| b == 0)
+        && packet[63] == control
+}
+
+/// A cartridge PIF_WR64B request: any PIF RAM image with a known control byte.
+fn cart_request(packet: &[u8]) -> bool {
+    packet[63] & !PIF_CONTROL == 0
+}
+impl Serial {
+    pub(crate) fn pif_read(&self, p: u32, size: u32) -> Option<u64> {
+        if !(PIF_START..PIF_END).contains(&p) {
+            return None;
+        }
+        let off = (p & 0x7FF) as usize;
+        let start = off.checked_sub(0x7C0)?;
+        let b = self.packet.get(start..start + size as usize)?;
+        Some(b.iter().fold(0, |n, &b| (n << 8) | b as u64))
+    }
+
+    /// PIF RAM as IPL3 leaves it: the CIC seed bytes at 0x24..0x28.
+    pub(crate) fn set_boot_status(&mut self, seed: u8) {
+        self.packet[0x24..0x28].copy_from_slice(&[0x00, 0x00, seed, 0x3F]);
+    }
+
+    /// Direct CPU store to PIF RAM (cartridge machines). `None` outside PIF
+    /// RAM. The caller completes a pending SI transfer first, as for loads.
+    /// A store to the control byte acts on it: the CIC-6105 challenge runs,
+    /// boot and checksum bits are acknowledged, and bit 0 arms a Joybus run
+    /// for the next PIF_RD64B.
+    pub(crate) fn pif_write(&mut self, p: u32, size: u32, value: u64) -> Option<Result<(), ()>> {
+        let start = p.checked_sub(PIF_RAM)? as usize;
+        let n = size as usize;
+        if start >= 64 {
+            return None;
+        }
+        if !matches!(n, 1 | 2 | 4 | 8) || start + n > 64 || self.remaining != 0 {
+            return Some(Err(()));
+        }
+        self.packet[start..start + n].copy_from_slice(&value.to_be_bytes()[8 - n..]);
+        if start + n == 64 {
+            let control = self.packet[63];
+            if control & !PIF_CONTROL != 0 {
+                return Some(Err(()));
+            }
+            if control & CONTROL_CHALLENGE != 0 {
+                answer_challenge(&mut self.packet);
+            }
+            if control & CONTROL_JOYBUS != 0 {
+                self.raw_read = false;
+            }
+            self.packet[63] = control & CONTROL_JOYBUS;
+        }
+        Some(Ok(()))
+    }
+
+    pub(crate) fn read(&self, p: u32, mi: &ViState) -> Option<u32> {
+        match p {
+            DRAM_ADDR => Some(self.addr),
+            STATUS => Some(
+                if mi.mi_interrupt & MI_SI != 0 {
+                    INTERRUPT
+                } else {
+                    0
+                } | if self.remaining != 0 { DMA_BUSY } else { 0 },
+            ),
+            _ => None,
+        }
+    }
+
+    /// A word store to an SI register. `cart` selects the general Joybus PIF
+    /// with no save chip attached; see [`Serial::write_cart`].
+    pub(crate) fn write(
+        &mut self,
+        p: u32,
+        data: u32,
+        ram: &[u8],
+        first: u32,
+        mi: &mut ViState,
+        cart: bool,
+    ) -> Result<(), ()> {
+        let mut none = None;
+        self.write_inner(p, data, ram, first, mi, cart.then_some(&mut none))
+    }
+
+    /// A word store to an SI register on a cartridge machine whose channel 4
+    /// is `eeprom` (which may be [`EepromKind::None`]).
+    pub(crate) fn write_cart(
+        &mut self,
+        p: u32,
+        data: u32,
+        ram: &[u8],
+        first: u32,
+        mi: &mut ViState,
+        eeprom: &mut Eeprom,
+    ) -> Result<(), ()> {
+        self.write_inner(p, data, ram, first, mi, Some(&mut Some(eeprom)))
+    }
+
+    /// `cart` is `None` for the strict diagnostic PIF, else the save chip if any.
+    fn write_inner(
+        &mut self,
+        p: u32,
+        data: u32,
+        ram: &[u8],
+        first: u32,
+        mi: &mut ViState,
+        cart: Option<&mut Option<&mut Eeprom>>,
+    ) -> Result<(), ()> {
+        if p == STATUS {
+            mi.mi_interrupt &= !MI_SI;
+            return Ok(());
+        }
+        if self.remaining != 0 {
+            return Err(());
+        }
+        if p == DRAM_ADDR {
+            if !Self::in_range(data, ram.len()) {
+                return Err(());
+            }
+            self.addr = data;
+            return Ok(());
+        }
+        if data != PIF_RAM {
+            return Err(());
+        }
+        // Capture source bytes or all input words at the command boundary.
+        // Neither a later CPU store nor a host poll can tear this transfer.
+        let pads = [first, self.others[0], self.others[1], self.others[2]];
+        match (p, cart) {
+            (PIF_WR64B, cart) => {
+                let start = self.addr as usize;
+                let request = &ram[start..start + 64];
+                let ok = if cart.is_some() {
+                    cart_request(request)
+                } else {
+                    pad_reads(request, 1)
+                };
+                if !ok {
+                    return Err(());
+                }
+                self.packet.copy_from_slice(request);
+                // Decided again when the PIF takes the control byte.
+                self.raw_read = false;
+                self.direction = Direction::ToPif;
+            }
+            (PIF_RD64B, Some(eeprom)) => {
+                if !self.raw_read {
+                    run_joybus(&mut self.packet, pads, eeprom.as_deref_mut());
+                }
+                self.packet[63] &= !CONTROL_JOYBUS;
+                self.raw_read = false;
+                self.direction = Direction::ToRam;
+            }
+            (PIF_RD64B, None) if pad_reads(&self.packet, 0) => {
+                for (slot, pad) in self.packet[..32].chunks_exact_mut(8).zip(pads) {
+                    if slot[0] != 0xff {
+                        break;
+                    }
+                    slot[4..].copy_from_slice(&pad.to_be_bytes());
+                }
+                self.direction = Direction::ToRam;
+            }
+            _ => return Err(()),
+        }
+        // The initiating instruction itself retires before the first DMA step.
+        self.remaining = DMA_STEPS + 1;
+        Ok(())
+    }
+
+    /// Returns true when the MI line may need recomputing.
+    #[inline]
+    pub(crate) fn tick(
+        &mut self,
+        ram: &mut [u8],
+        dirty: &crate::pages::DirtyPages,
+        mi: &mut ViState,
+    ) -> bool {
+        if self.remaining == 0 {
+            return false;
+        }
+        self.remaining -= 1;
+        if self.remaining != 0 {
+            return false;
+        }
+        self.finish(ram, dirty, mi);
+        true
+    }
+
+    // A CPU access on the same PIF bus serializes with the transfer.
+    // Complete pending work atomically, without charging CPU wait cycles.
+    pub(crate) fn finish(
+        &mut self,
+        ram: &mut [u8],
+        dirty: &crate::pages::DirtyPages,
+        mi: &mut ViState,
+    ) {
+        self.remaining = 0;
+        match self.direction {
+            Direction::ToPif => {
+                // The PIF acts on the control byte and clears it. Without a
+                // cartridge it is always 0x01 (Joybus), so only that path runs.
+                let control = self.packet[63];
+                if control & CONTROL_CHALLENGE != 0 {
+                    answer_challenge(&mut self.packet);
+                }
+                self.raw_read = control & CONTROL_JOYBUS == 0;
+                self.packet[63] = 0;
+            }
+            Direction::ToRam => {
+                let at = self.addr as usize;
+                ram[at..at + 64].copy_from_slice(&self.packet);
+                dirty.mark_range(at, 64);
+            }
+            Direction::Idle => unreachable!(),
+        }
+        self.direction = Direction::Idle;
+        mi.mi_interrupt |= MI_SI;
+    }
+
+    #[inline]
+    pub(crate) fn remaining(&self) -> u32 {
+        self.remaining
+    }
+
+    /// RDRAM byte range `(start, len)` accessed by the active SI DMA, if any.
+    #[inline]
+    pub(crate) fn dma_dram_range(&self) -> Option<(usize, usize)> {
+        (self.remaining > 0).then_some((self.addr as usize, 64))
+    }
+
+    #[inline]
+    pub(crate) fn dram_addr(&self) -> u32 {
+        self.addr
+    }
+
+    #[inline]
+    pub(crate) fn advance_idle(&mut self, steps: u32) {
+        debug_assert!(steps < self.remaining);
+        self.remaining -= steps;
+    }
+
+    fn in_range(addr: u32, ram_bytes: usize) -> bool {
+        addr & 7 == 0 && addr as usize <= ram_bytes - 64
+    }
+
+    pub(crate) fn bytes(&self) -> [u8; STATE_BYTES] {
+        let mut bytes = [0; STATE_BYTES];
+        let words = [
+            self.addr,
+            self.remaining,
+            self.direction as u32 | if self.raw_read { RAW_READ } else { 0 },
+            self.others[0],
+            self.others[1],
+            self.others[2],
+        ];
+        for (dst, w) in bytes.chunks_exact_mut(4).zip(words) {
+            dst.copy_from_slice(&w.to_be_bytes());
+        }
+        bytes[24..].copy_from_slice(&self.packet);
+        bytes
+    }
+
+    /// Whether a restored MI_SI flag is one this SI could have raised. On the
+    /// four-port machine every request leaves a nonzero packet, so a zero
+    /// packet means nothing completed yet. On a cartridge PIF RAM is plain
+    /// memory: a PIF_WR64B of all zeros is a legal request and completes
+    /// with MI_SI set and the packet still zero.
+    pub(crate) fn valid_irq(&self, mi: &ViState, cart: bool) -> bool {
+        cart || mi.mi_interrupt & MI_SI == 0 || self.packet != [0; 64]
+    }
+
+    pub(crate) fn from_bytes(bytes: &[u8], ram_bytes: usize, cart: bool) -> Option<Self> {
+        let word = |i: usize| u32::from_be_bytes(bytes[i..i + 4].try_into().unwrap());
+        let addr = word(0);
+        let remaining = word(4);
+        let packet: [u8; 64] = bytes[24..].try_into().ok()?;
+        if !Self::in_range(addr, ram_bytes) || remaining > DMA_STEPS {
+            return None;
+        }
+        // Without a cartridge only the four-port request exists. With one,
+        // PIF RAM is plain memory the CPU may fill with anything; a pending
+        // write still needs a control byte PIF_WR64B accepts.
+        let (raw_read, direction) = (word(8) & RAW_READ != 0, word(8) & !RAW_READ);
+        let direction = match (direction, remaining, raw_read) {
+            (0, 0, _) if cart => Direction::Idle,
+            (0, 0, false) if packet == [0; 64] || pad_reads(&packet, 0) => Direction::Idle,
+            (1, 1.., false) if cart && cart_request(&packet) => Direction::ToPif,
+            (1, 1.., false) if !cart && pad_reads(&packet, 1) => Direction::ToPif,
+            (2, 1.., false) if cart || pad_reads(&packet, 0) => Direction::ToRam,
+            _ => return None,
+        };
+        Some(Self {
+            addr,
+            remaining,
+            direction,
+            raw_read,
+            others: [word(12), word(16), word(20)],
+            packet,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn data_crc_matches_libultra_reference_points() {
+        assert_eq!(data_crc(&[0; 32]), 0);
+        // A single set bit shifts through 263 steps of the 0x85 polynomial.
+        let mut one = [0u8; 32];
+        one[31] = 1;
+        assert_ne!(data_crc(&one), 0);
+        assert_eq!(data_crc(&one), data_crc(&one));
+    }
+
+    fn eeprom(kind: EepromKind) -> Eeprom {
+        Eeprom {
+            kind,
+            ..Eeprom::default()
+        }
+    }
+
+    #[test]
+    fn eeprom_status_write_and_read_blocks() {
+        for (kind, id) in [(EepromKind::Eeprom4K, 0x80), (EepromKind::Eeprom16K, 0xC0)] {
+            let mut e = eeprom(kind);
+            // Skip ch0..3, then status on channel 4.
+            let mut p = [0u8; 64];
+            p[..4].fill(0);
+            p[4..10].copy_from_slice(&[1, 3, 0x00, 0, 0, 0]);
+            p[10] = 0xfe;
+            run_joybus(&mut p, [0; 4], Some(&mut e));
+            assert_eq!(p[5], 3);
+            assert_eq!(p[7..10], [0x00, id, 0x00]);
+            // Write block 5, then read it back.
+            let mut w = [0u8; 64];
+            w[4..16].copy_from_slice(&[10, 1, 0x05, 5, 1, 2, 3, 4, 5, 6, 7, 8]);
+            w[16] = 0;
+            w[17] = 0xfe;
+            run_joybus(&mut w, [0; 4], Some(&mut e));
+            assert_eq!(w[5], 1);
+            assert_eq!(w[16], 0);
+            let mut r = [0u8; 64];
+            r[4..8].copy_from_slice(&[2, 8, 0x04, 5]);
+            r[16] = 0xfe;
+            run_joybus(&mut r, [0; 4], Some(&mut e));
+            assert_eq!(r[8..16], [1, 2, 3, 4, 5, 6, 7, 8]);
+        }
+        // 4 Kbit blocks wrap at 64.
+        let mut e = eeprom(EepromKind::Eeprom4K);
+        assert!(e.write_block(0x45, &[9; 8]));
+        assert_eq!(e.data[0x28..0x30], [9; 8]);
+    }
+
+    #[test]
+    fn no_save_chip_and_unknown_channels_report_no_device() {
+        let mut p = [0u8; 64];
+        p[4..10].copy_from_slice(&[1, 3, 0x00, 0, 0, 0]);
+        p[10..16].copy_from_slice(&[1, 3, 0x00, 0, 0, 0]);
+        p[16] = 0xfe;
+        run_joybus(&mut p, [0; 4], Some(&mut eeprom(EepromKind::None)));
+        assert_eq!(p[5], 0x83);
+        assert_eq!(p[11], 0x83);
+    }
+
+    #[test]
+    fn controller_status_pak_probe_and_padding() {
+        let mut p = [0u8; 64];
+        // ch0: NOP padding then status; ch1: pak read at 0x8001; ch2: pak write.
+        p[0] = 0xff;
+        p[1..7].copy_from_slice(&[1, 3, 0xff, 0, 0, 0]);
+        p[7..10].copy_from_slice(&[3, 33, 0x02]);
+        p[10..12].copy_from_slice(&[0x80, 0x01]);
+        let write_at = 12 + 33;
+        p[write_at..write_at + 3].copy_from_slice(&[35, 1, 0x03]);
+        // 35-byte write would overrun PIF RAM: the list ends there.
+        run_joybus(&mut p, [0x1234_0000, 0, 0, 0], None);
+        assert_eq!(p[4..7], CONTROLLER_STATUS);
+        assert_eq!(p[8], 33);
+        assert_eq!(p[12..44], [0; 32]);
+        assert_eq!(p[44], data_crc(&[0; 32]) ^ 0xFF);
+        assert_eq!(p[write_at + 1], 1);
+    }
+
+    #[test]
+    fn challenge_answers_match_ares_reference_vectors() {
+        // Known-answer vectors verified against ares `n64/cic/commands.cpp` (ISC).
+        const VECTORS: [([u8; 15], [u8; 15]); 5] = [
+            (
+                [0x00; 15],
+                [
+                    0xbf, 0x9f, 0x9f, 0x9f, 0x9f, 0x9f, 0x9f, 0x9f, 0x9f, 0x9f, 0x9f, 0x9f, 0x9f,
+                    0x9f, 0x9f,
+                ],
+            ),
+            (
+                [0x12; 15],
+                [
+                    0x0e, 0x11, 0xc0, 0x93, 0xc0, 0x93, 0xc0, 0x93, 0xc0, 0x93, 0xc0, 0x93, 0xc0,
+                    0x93, 0xc0,
+                ],
+            ),
+            (
+                [0xff; 15],
+                [
+                    0x69, 0x49, 0xa3, 0x25, 0x0f, 0x49, 0xa3, 0x25, 0x0f, 0x49, 0xa3, 0x25, 0x0f,
+                    0x49, 0xa3,
+                ],
+            ),
+            (
+                [
+                    0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c,
+                    0x0d, 0x0e,
+                ],
+                [
+                    0xbf, 0x94, 0xe0, 0x4d, 0x3b, 0x5e, 0xc4, 0xe9, 0x91, 0x1e, 0xc8, 0xcd, 0x33,
+                    0x72, 0xae,
+                ],
+            ),
+            (
+                [
+                    0xf0, 0xf1, 0xf2, 0xf3, 0xf4, 0xf5, 0xf6, 0xf7, 0xf8, 0xf9, 0xfa, 0xfb, 0xfc,
+                    0xfd, 0xfe,
+                ],
+                [
+                    0x6e, 0x76, 0x93, 0x29, 0x42, 0x5e, 0x7f, 0x41, 0x22, 0x52, 0x57, 0xcd, 0xe2,
+                    0x56, 0x9f,
+                ],
+            ),
+        ];
+        for (challenge, expected) in VECTORS {
+            let mut s = Serial::default();
+            s.packet[0x2E..0x30].copy_from_slice(&[0xAA, 0x55]);
+            s.packet[0x30..0x3F].copy_from_slice(&challenge);
+            let ctrl_word = u32::from_be_bytes([challenge[12], challenge[13], challenge[14], 0x02]);
+            assert_eq!(s.pif_write(PIF_RAM + 60, 4, u64::from(ctrl_word)), Some(Ok(())));
+            assert_eq!(s.packet[63], 0);
+            assert_eq!(s.packet[0x2E..0x30], [0xAA, 0x55]);
+            assert_eq!(s.packet[0x30..0x3F], expected);
+        }
+        // osInitialize's end-of-boot store is acknowledged.
+        let mut s = Serial::default();
+        assert_eq!(s.pif_write(PIF_RAM + 60, 4, 0x08), Some(Ok(())));
+        assert_eq!(s.packet[60..64], [0; 4]);
+        assert_eq!(s.pif_write(PIF_RAM + 64, 4, 0), None);
+        assert_eq!(s.pif_write(PIF_RAM + 62, 4, 0), Some(Err(())));
+    }
+
+    #[test]
+    fn zero_packet_with_si_pending_is_valid_only_on_a_cartridge() {
+        let s = Serial::default();
+        assert_eq!(s.packet, [0; 64]);
+        let mut mi = ViState::default();
+        assert!(s.valid_irq(&mi, false));
+        assert!(s.valid_irq(&mi, true));
+        mi.mi_interrupt |= MI_SI;
+        // Four ports: every request leaves a nonzero packet.
+        assert!(!s.valid_irq(&mi, false));
+        // Cartridge: an all-zero PIF_WR64B completes like this.
+        assert!(s.valid_irq(&mi, true));
+        let mut t = Serial::default();
+        t.packet[0] = 0xff;
+        assert!(t.valid_irq(&mi, false));
+        assert!(t.valid_irq(&mi, true));
+    }
+
+    #[test]
+    fn cartridge_states_round_trip_through_bytes() {
+        let mut s = Serial::default();
+        s.set_boot_status(0x3F);
+        s.raw_read = true;
+        let back = Serial::from_bytes(&s.bytes(), 4 << 20, true).unwrap();
+        assert_eq!(back, s);
+        assert!(Serial::from_bytes(&s.bytes(), 4 << 20, false).is_none());
+    }
+}

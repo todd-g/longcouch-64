@@ -1,0 +1,219 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { build } from 'esbuild';
+import { chromium, webkit } from 'playwright';
+import { cartridgeImage } from '../sunset/cartridge.mjs';
+
+const { outputFiles: glBundleFiles } = await build({
+  entryPoints: ['dist/n64.mjs'],
+  bundle: true,
+  write: false,
+  format: 'iife',
+  globalName: 'LC64',
+  target: 'es2022',
+  define: { 'import.meta.url': 'location.href' },
+});
+const glBundle = glBundleFiles[0].text;
+
+async function runRealWebGl2Tests(browser) {
+  const page = await browser.newPage({ viewport: { width: 640, height: 480 } });
+  const errors = [];
+  page.on('pageerror', e => errors.push(e.message));
+  try {
+    await page.setContent('<!doctype html><html><body><canvas id="a" width="320" height="240"></canvas><canvas id="b" width="320" height="240"></canvas></body></html>');
+    await page.addScriptTag({ content: glBundle });
+    await page.evaluate(() => {
+      const makePacket = (words) => {
+        const buf = new ArrayBuffer(words.length * 8);
+        const view = new DataView(buf);
+        for (let i = 0; i < words.length; i++) view.setBigUint64(i * 8, words[i], true);
+        return new Uint8Array(buf);
+      };
+      const pktInit = ({ cycleMode = 0, zCmp = false, zUpd = false, primDepthEn = false, primDepth = 0, combine = 0n, primColor = 0xffffffff, fill = 0xfffcfffc, maskImage = 0, prims = 0, tile0Lo = 0n, tile0Hi = 0n, tile0Sz = 0n } = {}) => {
+        const om = (BigInt(cycleMode) << 52n) | (zCmp ? 1n << 4n : 0n) | (zUpd ? 1n << 5n : 0n) | (primDepthEn ? 1n << 2n : 0n);
+        const scissor = (BigInt(320 << 2) << 12n) | BigInt(240 << 2);
+        const regs = new Array(29).fill(0n);
+        regs[0] = om;
+        regs[1] = combine;
+        regs[2] = scissor;
+        regs[3] = BigInt(primColor >>> 0);
+        regs[5] = BigInt(fill >>> 0);
+        regs[6] = (BigInt(primDepth >>> 0) << 32n) | BigInt(maskImage >>> 0);
+        regs[12] = (tile0Hi << 32n) | tile0Lo;
+        regs[20] = tile0Sz;
+        regs[28] = BigInt(prims >>> 0);
+        return [(2n << 62n), ...regs];
+      };
+      // 1-cycle combiner outputting PRIM color (cycle1 D = 3 -> comb1 bits 6..8 = 3, A=B=C=0; alpha D = 3)
+      const COMB_PRIM = (0xfn << 52n) | (0xfn << 37n) | (0x1fn << 32n) | (3n << 6n) | 3n;
+      // 1-cycle combiner outputting TEX0 color (cycle1 D = 1 -> comb1 bits 6..8 = 1; alpha D = 7 = 1.0)
+      const COMB_TEX0 = (0xfn << 52n) | (0xfn << 37n) | (0x1fn << 32n) | (1n << 6n) | 7n;
+      // 1-cycle combiner outputting NOISE (cycle1 A = 7 -> comb0 bits 5..8 = 7, B = 7 = 0, C = 31 = 0? Use A=7,B=15(0),C=31(0)? Wait: (A-B)*C+D -> A=7(NOISE), B=15(0), C=15(0)? No C=14(PRIM_LOD_FRAC) or C=10(PRIM_ALPHA=1.0)!)
+      // Use cycle1: a=7 (NOISE), b=15 (0), c=10 (PRIM_ALPHA = 255), d=7 (0) -> comb0[5..8]=7, comb1[24..27]=15, comb0[0..4]=10, comb1[6..8]=7
+      const COMB_NOISE = (7n << 37n) | (15n << 24n) | (10n << 32n) | (7n << 6n) | 7n;
+      const fillRect = (x0, y0, x1, y1) => {
+        const hi = (0x36 << 24) | (((x1 << 2) & 0xfff) << 12) | ((y1 << 2) & 0xfff);
+        const lo = (((x0 << 2) & 0xfff) << 12) | ((y0 << 2) & 0xfff);
+        return (BigInt(hi >>> 0) << 32n) | BigInt(lo >>> 0);
+      };
+      const triRect = (x0, y0, x1, y1) => {
+        const w0 = (BigInt(((0x08 << 24) | 0x0080_0000 | ((y1 * 4) & 0x3fff)) >>> 0) << 32n) | BigInt(((((y1 * 4) & 0x3fff) << 16) | ((y0 * 4) & 0x3fff)) >>> 0);
+        return [w0, BigInt((x1 << 16) >>> 0) << 32n, BigInt((x0 << 16) >>> 0) << 32n, BigInt((x1 << 16) >>> 0) << 32n];
+      };
+      const texRect = (x0, y0, x1, y1) => {
+        const hi = (0x24 << 24) | (((x1 << 2) & 0xfff) << 12) | ((y1 << 2) & 0xfff);
+        const lo = (((x0 << 2) & 0xfff) << 12) | ((y0 << 2) & 0xfff);
+        const w0 = (BigInt(hi >>> 0) << 32n) | BigInt(lo >>> 0);
+        const w1 = (0n << 32n) | BigInt(((1 << 10) << 16) | (1 << 10));
+        return [w0, w1];
+      };
+      const vi = { origin: 0x300000, width: 320, ctrl: 2, hVideo: 320, vVideo: 480, xScale: 1024, yScale: 1024 };
+      const readPixel = (gl, x, y) => {
+        const px = new Uint8Array(4);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+        // Canvas Y=0 in GL readPixels is bottom; present shader flips N64 top-down onto canvas.
+        gl.readPixels(x, 239 - y, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px);
+        return Array.from(px);
+      };
+      const expectColor = (actual, expected, msg) => {
+        for (let k = 0; k < 3; k++) {
+          if (Math.abs(actual[k] - expected[k]) > 16) {
+            throw Error(`${msg}: expected ~${JSON.stringify(expected)}, got ${JSON.stringify(actual)}`);
+          }
+        }
+      };
+
+      const cA = document.getElementById('a');
+      const rA = LC64.createWebGl2RdpRenderer(cA, { qualityTier: 1 });
+      if (!rA) throw Error('WebGL2 renderer unavailable');
+
+      // 1. Mixed !hasZ sky + deferred aliased Z-clear + hasZ depth test + !hasZ HUD + color clear
+      rA.executeBatch(makePacket([...pktInit({ cycleMode: 3, fill: 0x001f001f, maskImage: 0x233f40 }), fillRect(0, 0, 319, 239)]), 0x300000, 0, false, 320, 240);
+      rA.executeBatch(makePacket([...pktInit({ cycleMode: 3, fill: 0xfffcfffc, maskImage: 0x233f40 }), fillRect(0, 0, 319, 119)]), 0x233f40, 0, false, 320, 240);
+      // !hasZ red backdrop
+      rA.executeBatch(makePacket([...pktInit({ cycleMode: 0, combine: COMB_PRIM, primColor: 0xff0000ff }), ...triRect(0, 0, 320, 240)]), 0x300000, 0, false, 320, 240);
+      // hasZ near green (primDepth=0x1000) then far blue (primDepth=0x6000) on offset Z-buffer (rows 120..239 alias 0x233f40 rows 0..119!)
+      rA.executeBatch(makePacket([
+        ...pktInit({ cycleMode: 0, zCmp: true, zUpd: true, primDepthEn: true, primDepth: 0x1000 << 16, combine: COMB_PRIM, primColor: 0x00ff00ff }),
+        ...triRect(40, 140, 120, 220),
+        (0x2en << 56n) | BigInt((0x6000 << 16) >>> 0), // Set_Prim_Depth far
+        (0x3an << 56n) | BigInt(0x0000ffff >>> 0),     // Set_Prim_Color blue
+        ...triRect(40, 140, 120, 220),
+      ]), 0x300000, 0x233f40 - 120 * 320 * 2, true, 320, 240);
+      // !hasZ white HUD drawn over green 3D box (must not be depth-rejected even with depth RBO attached!)
+      rA.executeBatch(makePacket([...pktInit({ cycleMode: 0, combine: COMB_PRIM, primColor: 0xffffffff }), ...triRect(60, 160, 80, 180)]), 0x300000, 0, false, 320, 240);
+      if (!rA.presentFboIfFresh(vi)) throw Error('presentFboIfFresh failed');
+      expectColor(readPixel(rA.gl, 10, 10), [255, 0, 0], 'backdrop');
+      expectColor(readPixel(rA.gl, 50, 150), [0, 255, 0], 'depth-tested near green over far blue');
+      expectColor(readPixel(rA.gl, 70, 170), [255, 255, 255], 'HUD over 3D');
+
+      // 2. PKT_FB_TO_TMEM (R2T) must flush queued yellow draw before sampling srcTarget FBO
+      rA.executeBatch(makePacket([...pktInit({ cycleMode: 0, combine: COMB_PRIM, primColor: 0xffff00ff }), ...triRect(0, 0, 32, 32)]), 0x300000, 0, false, 320, 240);
+      // RGBA16 tile0: fmt=0 (RGBA), size=2 (16b), line=4 (32 bytes = 16 px), tmem=0
+      const tile0Hi = BigInt((0x35 << 24) | (2 << 19) | (4 << 9));
+      const tile0Sz = BigInt(((15 << 2) << 12) | (15 << 2));
+      const r2tHdr = (3n << 62n) | (BigInt(0x300000) << 32n) | BigInt(0x300000);
+      const r2tDims = (320n << 48n) | (320n << 32n) | 4n;
+      const r2tSize = (16n << 48n) | (16n << 32n);
+      rA.executeBatch(makePacket([
+        ...pktInit({ cycleMode: 0, combine: COMB_TEX0, tile0Hi, tile0Sz }),
+        r2tHdr, tile0Sz, r2tDims, r2tSize, 0n, 0n,
+        ...texRect(200, 100, 216, 116),
+      ]), 0x300000, 0, false, 320, 240);
+      if (!rA.presentFboIfFresh(vi)) throw Error('R2T present failed');
+      expectColor(readPixel(rA.gl, 208, 108), [255, 255, 0], 'R2T sampled queued yellow');
+
+      // 3. invalidateAll() must discard queued rollback draws without leaking onto restored frame
+      rA.executeBatch(makePacket([...pktInit({ cycleMode: 0, combine: COMB_PRIM, primColor: 0xff0000ff }), ...triRect(0, 0, 320, 240)]), 0x300000, 0, false, 320, 240);
+      rA.invalidateAll();
+      rA.executeBatch(makePacket([...pktInit({ cycleMode: 3, fill: 0x003f003f }), fillRect(0, 0, 319, 239)]), 0x300000, 0, false, 320, 240);
+      if (!rA.presentFboIfFresh(vi)) throw Error('post-invalidateAll present failed');
+      expectColor(readPixel(rA.gl, 10, 10), [0, 0, 255], 'post-invalidateAll must be blue, not leaked red');
+
+      // 4. setQualityTier(0 -> 1) with queued draws must flush & preserve pixels across 2x->1x blit
+      rA.setQualityTier(0);
+      rA.executeBatch(makePacket([...pktInit({ cycleMode: 0, combine: COMB_PRIM, primColor: 0x00ff00ff }), ...triRect(0, 0, 320, 240)]), 0x300000, 0, false, 320, 240);
+      rA.setQualityTier(1);
+      rA.executeBatch(makePacket([...pktInit({ cycleMode: 0, combine: COMB_PRIM, primColor: 0xff0000ff }), ...triRect(100, 100, 140, 140)]), 0x300000, 0, false, 320, 240);
+      if (!rA.presentFboIfFresh(vi)) throw Error('post-tier present failed');
+      expectColor(readPixel(rA.gl, 20, 20), [0, 255, 0], 'tier 0->1 preserved queued green');
+      expectColor(readPixel(rA.gl, 120, 120), [255, 0, 0], 'tier 1 red overlay');
+
+      // 5. Deterministic noise seed (LLP 0004#d5): separate flushes vs coalesced flush must be bit-identical
+      const cB = document.getElementById('b');
+      const rB = LC64.createWebGl2RdpRenderer(cB, { qualityTier: 1 });
+      const n1 = makePacket([...pktInit({ cycleMode: 0, combine: COMB_NOISE, primColor: 0xffffffff, prims: 77 }), ...triRect(0, 0, 160, 240)]);
+      const n2 = makePacket([...pktInit({ cycleMode: 0, combine: COMB_NOISE, primColor: 0xffffffff, prims: 78 }), ...triRect(160, 0, 320, 240)]);
+      rA.executeBatch(n1, 0x300000, 0, false, 320, 240);
+      rA.flush();
+      rA.executeBatch(n2, 0x300000, 0, false, 320, 240);
+      rA.flush();
+      rA.presentFboIfFresh(vi);
+
+      rB.executeBatch(n1, 0x300000, 0, false, 320, 240);
+      rB.executeBatch(n2, 0x300000, 0, false, 320, 240);
+      rB.flush();
+      rB.presentFboIfFresh(vi);
+
+      const bufA = new Uint8Array(320 * 240 * 4);
+      const bufB = new Uint8Array(320 * 240 * 4);
+      rA.gl.bindFramebuffer(rA.gl.FRAMEBUFFER, null);
+      rA.gl.readPixels(0, 0, 320, 240, rA.gl.RGBA, rA.gl.UNSIGNED_BYTE, bufA);
+      rB.gl.bindFramebuffer(rB.gl.FRAMEBUFFER, null);
+      rB.gl.readPixels(0, 0, 320, 240, rB.gl.RGBA, rB.gl.UNSIGNED_BYTE, bufB);
+      let nonZero = 0;
+      for (let i = 0; i < bufA.length; i++) {
+        if (bufA[i] !== bufB[i]) throw Error(`noise mismatch at byte ${i}: sep=${bufA[i]} coal=${bufB[i]}`);
+        if ((i & 3) === 0 && bufA[i] > 0) nonZero++;
+      }
+      if (nonZero < 1000) throw Error('expected non-trivial noise output, got nonZero=' + nonZero);
+      rA.close();
+      rB.close();
+    });
+    assert.deepEqual(errors, []);
+  } finally {
+    await page.close();
+  }
+}
+
+const file = new URL('../site/index.html', import.meta.url).href;
+const cartridge = cartridgeImage(readFileSync('sunset/out/four.elf'));
+for (const engine of [chromium, webkit]) {
+  const browser = await engine.launch(engine === chromium && process.env.CHROME_CHANNEL ? { channel: process.env.CHROME_CHANNEL } : {});
+  try {
+    const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
+    page.setDefaultTimeout(10000);
+    const errors = [], requests = [];
+    page.on('pageerror', e => errors.push(e.message));
+    page.on('console', m => { if (m.type() === 'error') console.error(m.text().slice(0,250)); });
+    page.on('request', r => { if (r.url() !== file) requests.push(r.url()); });
+    await page.goto(file);
+    const status = page.locator('#status');
+    await page.waitForFunction(() => /Frame [1-9]/.test(document.querySelector('#status').textContent));
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
+    const picture = () => page.locator('canvas').evaluate(c => c.toDataURL());
+    const start = await picture();
+    assert.ok(start.length > 500);
+    await page.keyboard.press('Space');
+    await page.waitForFunction(before => document.querySelector('canvas').toDataURL() !== before, start);
+    await page.getByText('Pause', { exact: true }).click();
+    await status.filter({ hasText: 'Paused' }).waitFor();
+    await page.getByText('Resume', { exact: true }).click();
+    const select = buffer => page.locator('#file').setInputFiles({ name: 'test.z64', mimeType: 'application/octet-stream', buffer });
+    await select(Buffer.alloc(16));
+    await page.locator('#error').waitFor();
+    await select(cartridge);
+    await page.waitForFunction(() => /Local ROM .*Frame [1-9]/.test(document.querySelector('#status').textContent));
+    const cartStart = await picture();
+    assert.notEqual(cartStart, start);
+    await page.keyboard.press('Space');
+    await page.waitForFunction(before => document.querySelector('canvas').toDataURL() !== before, cartStart);
+    await page.getByText('Load demo', { exact: true }).click();
+    await page.waitForFunction(() => /Three Frames Late .*Frame [1-9]/.test(document.querySelector('#status').textContent));
+    assert.equal(await page.locator('#error').isVisible(), false);
+    assert.deepEqual(errors, []);
+    assert.deepEqual(requests, []);
+    await runRealWebGl2Tests(browser);
+    console.log(engine.name(), 'offline play, pause, invalid file, cartridge, reload, WebGL2 RDP passed');
+  } finally { await browser.close(); }
+}

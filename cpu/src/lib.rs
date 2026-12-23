@@ -1,0 +1,5950 @@
+//! N64 emulation for native Rust and WebAssembly hosts.
+//!
+//! Use [`cartridge::load`] for a big-endian cartridge image or [`elf`] for
+//! a static MIPS program. The cartridge path starts after IPL3 and models
+//! the VR4300, address translation ([`tlb`]), floating point ([`fpu`]),
+//! the signal processor ([`rsp`]), graphics ([`rdp`]) and I/O devices.
+//!
+//! Small diagnostics can use [`program::machine`] with synthetic input and
+//! frame registers. The system, video and controller constructors expose
+//! progressively more hardware for focused tests.
+//!
+//! Hosts supply controller values and a finite step budget. They decide
+//! when to advance the machine and when to show a picture or play sound.
+//! For a local rewind, save pages before stepping and keep the accepted
+//! inputs. For a transfer between instances, serialize a checkpoint and
+//! carry the frame number and input history separately.
+//!
+//! Unsupported operations can halt with a [`Fault`]. A successful step
+//! establishes an emulated boundary, not hardware accuracy.
+//! The instruction counter and device timers provide deterministic
+//! ordering. They do not model every cycle of physical hardware.
+
+pub mod ai;
+pub mod arith;
+pub mod asm;
+pub mod cartridge;
+mod checkpoint;
+pub use checkpoint::{
+    CHECKPOINT_CAPACITY, CHECKPOINT_SIZE, CHECKPOINT_SIZE_V1, CONTROLLER_CHECKPOINT_SIZE,
+    FLOAT_CHECKPOINT_SIZE, SYSTEM_CHECKPOINT_SIZE, VIDEO_CHECKPOINT_SIZE,
+};
+pub mod cop0;
+pub mod elf;
+pub mod ffi;
+pub mod flashram;
+pub mod fp32;
+pub mod fpu;
+mod idle;
+mod memory_digest;
+mod pages;
+pub use pages::{PageDigest, PageSnapshot};
+pub mod joypad;
+pub mod pattern;
+pub mod profile;
+pub use profile::FrameProfile;
+mod rsp_jit;
+pub mod vr4300_jit;
+pub mod program;
+pub mod rdp;
+pub mod reference;
+pub mod rsp;
+pub mod si;
+pub mod timer;
+pub mod tlb;
+pub mod vi;
+use cop0::{Cop0, SysOp};
+use vi::{Picture, Tick, Unsupported, ViState, Video};
+
+/// Default bytes of RAM, mapped at physical address 0.
+pub const RAM_SIZE: usize = 64 * 1024;
+/// Opt-in RDRAM capacities for freestanding ELF programs.
+pub const RDRAM_SIZE: usize = 4 * 1024 * 1024;
+pub const EXPANDED_RDRAM_SIZE: usize = 8 * 1024 * 1024;
+/// Physical address of the synthetic pad latch (read-only word). Not N64 hardware.
+pub const PAD_ADDR: u32 = 0x1FF0_0000;
+/// Physical address of the synthetic frame-done register (any word store ends the frame).
+pub const FRAME_DONE_ADDR: u32 = 0x1FF0_0004;
+/// Snapshot layout version; bump when `Cpu` or `Machine` state changes.
+/// Version 2 added HI and LO. Version 1 checkpoints still restore (HI = LO = 0).
+pub const SNAPSHOT_FORMAT: u32 = 2;
+/// Snapshot layout of machines with system control: version 2 plus COP0 state.
+pub const SYSTEM_SNAPSHOT_FORMAT: u32 = 3;
+/// Snapshot layout of video machines: version 3 plus MI/VI state.
+pub const VIDEO_SNAPSHOT_FORMAT: u32 = 4;
+/// Version 4 plus SI controller transfer state.
+pub const CONTROLLER_SNAPSHOT_FORMAT: u32 = 5;
+pub const FLOAT_SNAPSHOT_FORMAT: u32 = 6;
+/// Version 6 with a full 4 or 8 MiB RAM payload.
+pub const RDRAM_SNAPSHOT_FORMAT: u32 = 7;
+/// Cartridge machines: RAM, CPU, COP0, VI, SI, COP1, cartridge and PI/DP state (with a DPC_END
+/// held by FREEZE), RSP, AI, TLB and the RDP with TMEM and hidden RDRAM bits (LLP 0006 D3).
+pub const CART_SNAPSHOT_FORMAT: u32 = 14;
+
+/// One controller sample. `buttons` uses bit 15 for A; the stick is signed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Pad {
+    pub buttons: u16,
+    pub x: i8,
+    pub y: i8,
+}
+
+impl Pad {
+    pub const A: u16 = 0x8000;
+    pub fn word(self) -> u32 {
+        (self.buttons as u32) << 16 | (self.x as u8 as u32) << 8 | self.y as u8 as u32
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Cpu {
+    pub gpr: [u64; 32],
+    /// Address of the instruction about to execute.
+    pub pc: u64,
+    /// Address that executes after it; differs from `pc + 4` while a branch's delay slot is pending.
+    pub next_pc: u64,
+    /// Executed instructions, including one that raises an exception.
+    /// Entering an interrupt executes nothing and leaves it unchanged.
+    pub steps: u64,
+    /// Multiply/divide results. Written whole when the instruction retires.
+    pub hi: u64,
+    pub lo: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fault {
+    Unimplemented {
+        pc: u64,
+        word: u32,
+    },
+    Unmapped {
+        pc: u64,
+        addr: u64,
+    },
+    Unaligned {
+        pc: u64,
+        addr: u64,
+    },
+    /// ADD, ADDI, SUB, DADD, DADDI or DSUB overflowed on a machine without
+    /// system control. Hardware would take an integer overflow exception;
+    /// without COP0 the machine halts instead, before the destination changes.
+    Overflow {
+        pc: u64,
+    },
+    /// The frame did not signal completion within its step budget.
+    Budget {
+        steps: u64,
+    },
+    /// The RSP halted on an unsupported instruction, DMA error, or DPC fault.
+    Rsp {
+        pc: u64,
+        fault: rsp::RspFault,
+    },
+    /// An earlier fault stopped the machine; restore a snapshot to continue.
+    Halted,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RestoreError {
+    Size(usize),
+    Magic,
+    Checksum,
+    ZeroRegister,
+    Format(u32),
+    Program(u64),
+    /// COP0 state with bits this core never sets or refuses to model.
+    Cop0,
+}
+
+/// State needed to resume execution. Restore clears transient halt and completion flags.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Snapshot<R = Vec<u8>> {
+    pub format: u32,
+    pub program: u64,
+    cpu: Cpu,
+    ram: R,
+    pad: u32,
+    system: Option<Cop0>,
+    video: Option<ViState>,
+    cart_state: Option<cartridge::CartState>,
+    rsp: Option<Box<rsp::Rsp>>,
+    fpu: Option<Box<fpu::Fpu>>,
+    audio: Option<ai::AiState>,
+    tlb: Option<Box<tlb::Tlb>>,
+    rdp: Option<Box<rdp::RdpState>>,
+    flash: Option<Box<flashram::FlashRam>>,
+    serial: Option<si::Serial>,
+    fpr: Option<Box<[u32; 32]>>,
+}
+
+/// Return codes for [`Machine::rdp_step_chunk`].
+pub const RDP_CHUNK_DONE: i32 = 0;
+pub const RDP_CHUNK_PUSH: i32 = 1;
+pub const RDP_CHUNK_SYNC: i32 = 2;
+pub const RDP_CHUNK_FAULT: i32 = -1;
+
+/// Transient frame-stepper state used by the yielding parallel-RDP frame loop.
+/// Never serialized into snapshots or checkpoints.
+#[derive(Default)]
+struct ParallelFrameState {
+    in_frame: bool,
+    fold_idle: bool,
+    budget: u64,
+    start_steps: u64,
+    calls: u64,
+    skip_idle_pc: u64,
+    pending_clock_devices: Option<u64>,
+    last_retired: u64,
+    rsp_jit_buf: Vec<u8>,
+}
+
+pub struct Machine {
+    cartridge: Option<Box<cartridge::Cartridge>>,
+    cpu: Cpu,
+    ram: Vec<u8>,
+    dirty: pages::DirtyPages,
+    icache: pages::ICache,
+    pad: u32,
+    frame_done: bool,
+    program: u64,
+    fault: Option<Fault>,
+    rsp_fault: Option<rsp::RspFault>,
+    system: Option<Cop0>,
+    /// MI and VI, on machines made with [`Machine::new_video`] (always with `system`).
+    video: Option<Video>,
+    serial: Option<si::Serial>,
+    fpr: Option<Box<[u32; 32]>>,
+    profile: FrameProfile,
+    profiling: bool,
+    /// Hot mirror of `cart.rdp_queue.active` and its bounding `[guard_lo, guard_hi)` span,
+    /// kept in `Machine`'s primary cache line so `load_fast`/`store_fast` do zero pointer chases.
+    rdp_guard_active: bool,
+    rdp_guard_lo: usize,
+    rdp_guard_hi: usize,
+    /// Transient cache of a verified `b .; nop` or `j .; nop` idle spin loop.
+    /// Automatically invalidated whenever `dirty.code_epoch()` or `tlb.cache_gen()` advances.
+    pub(crate) trivial_spin_pc: u64,
+    pub(crate) trivial_spin_phys: usize,
+    pub(crate) trivial_spin_epoch: u32,
+    pub(crate) trivial_spin_tlb_gen: u32,
+    par_frame: ParallelFrameState,
+    cpu_jit_active: bool,
+    cpu_jit_collecting: bool,
+    cpu_jit: Box<vr4300_jit::Vr4300Jit>,
+    rsp_snap: Box<rsp::RspQuietSnap>,
+    burst_slow: BurstSlowCtx,
+}
+
+/// Transient cold-store & in-burst non-quiet RSP context populated once per
+/// `ram_burst` call so all cold paths share a single scalar pointer with zero
+/// Wasm shadow-stack frame in `ram_burst`.
+struct BurstSlowCtx {
+    dirty: *const pages::DirtyPages,
+    ic_p2s: *const [u16; pages::MAX_CODE_PAGES],
+    ic_pages: *mut [[u64; 1024]; pages::ICACHE_SLOTS],
+    ic_v2s_vpage: *mut [u64; pages::PC_V2S_SLOTS],
+    safe_map: *mut u8,
+    ram_ptr: *mut u8,
+    ram_len: usize,
+    wlen: usize,
+    wmask: usize,
+    ai_lo: usize,
+    ai_len: usize,
+    ai_pg_lo: usize,
+    ai_pg_cnt: usize,
+    rdp_c_lo: usize,
+    rdp_c_len: usize,
+    rdp_z_lo: usize,
+    rdp_z_len: usize,
+    cart_ptr: *mut cartridge::Cartridge,
+    video_ptr: *mut Video,
+    sys_ptr: *mut cop0::Cop0,
+    profile_ptr: *mut FrameProfile,
+    rsp_snap: *mut rsp::RspQuietSnap,
+    base_steps: u64,
+    profiling: bool,
+    rsp_fault_out: Option<(u64, rsp::RspFault)>,
+}
+
+impl Default for BurstSlowCtx {
+    fn default() -> Self {
+        Self {
+            dirty: core::ptr::null(),
+            ic_p2s: core::ptr::null(),
+            ic_pages: core::ptr::null_mut(),
+            ic_v2s_vpage: core::ptr::null_mut(),
+            safe_map: core::ptr::null_mut(),
+            ram_ptr: core::ptr::null_mut(),
+            ram_len: 0,
+            wlen: 0,
+            wmask: 0,
+            ai_lo: 0,
+            ai_len: 0,
+            ai_pg_lo: 0,
+            ai_pg_cnt: 0,
+            rdp_c_lo: 0,
+            rdp_c_len: 0,
+            rdp_z_lo: 0,
+            rdp_z_len: 0,
+            cart_ptr: core::ptr::null_mut(),
+            video_ptr: core::ptr::null_mut(),
+            sys_ptr: core::ptr::null_mut(),
+            profile_ptr: core::ptr::null_mut(),
+            rsp_snap: core::ptr::null_mut(),
+            base_steps: 0,
+            profiling: false,
+            rsp_fault_out: None,
+        }
+    }
+}
+
+/// Why an instruction did not complete: a diagnostic halt, or (system
+/// machines only) an architectural exception with its Cause code.
+enum Trap {
+    Fault(Fault),
+    Exception(u32),
+    TlbRefill(u32),
+    /// Active parallel RDP batch owns the RDRAM range this instruction accesses;
+    /// yield to host JS to sync workers, then re-execute the instruction unchanged.
+    RdpSyncBarrier,
+}
+
+impl From<Fault> for Trap {
+    fn from(f: Fault) -> Trap {
+        Trap::Fault(f)
+    }
+}
+
+/// Out-of-line `MFC0` helper for `ram_burst` tag 76 (`c == 0`).
+/// Returns `u64::MAX` on bail, otherwise the zero-extended 32-bit register value (`<= u32::MAX`).
+/// @ref LLP 0002#d2 [implements]
+#[cold]
+#[inline(never)]
+fn ram_burst_cop0_mfc0(ctx_ptr: *mut BurstSlowCtx, b: usize, done: u32) -> u64 {
+    let ctx = unsafe { &*ctx_ptr };
+    if ctx.sys_ptr.is_null() || ctx.cart_ptr.is_null() {
+        return u64::MAX;
+    }
+    let sys = unsafe { &*ctx.sys_ptr };
+    let v = match b {
+        4 => unsafe { (*ctx.cart_ptr).tlb.context as u32 },
+        9 => sys.count.wrapping_add(done),
+        11 => sys.compare,
+        12 => sys.status,
+        13 => sys.cause,
+        _ => sys.epc as u32,
+    };
+    u64::from(v)
+}
+
+/// Out-of-line `MTC0` / `TLBWR` / `ERET` helper for `ram_burst` tag 76 (`c != 0`).
+/// Takes `val` by value so `gpr` never escapes to an out-of-line callee.
+/// Returns `0` (bail), `1` (ok sequential), or a non-zero 4-byte-aligned `ERET` target.
+#[cold]
+#[inline(never)]
+fn ram_burst_cop0_mut(
+    ctx_ptr: *mut BurstSlowCtx,
+    val: u64,
+    b: usize,
+    c: usize,
+    done: u32,
+    in_delay: bool,
+    is_tlb: bool,
+) -> u64 {
+    let ctx = unsafe { &*ctx_ptr };
+    if ctx.sys_ptr.is_null() || ctx.cart_ptr.is_null() {
+        return 0;
+    }
+    let sys = unsafe { &mut *ctx.sys_ptr };
+    let tlb = unsafe { &mut (*ctx.cart_ptr).tlb };
+    if c == 1 {
+        // MTC0 ENTRY_LO0/ENTRY_LO1/PAGE_MASK/STATUS/EPC
+        match b {
+            2 => tlb.entry_lo0 = val & tlb::ENTRY_LO_MASK,
+            3 => tlb.entry_lo1 = val & tlb::ENTRY_LO_MASK,
+            5 => tlb.page_mask = (val as u32) & tlb::PAGE_MASK_BITS,
+            14 => sys.epc = sext32(val),
+            _ => {
+                // MTC0 STATUS (non-interrupting, CU1/FR-preserving fast path)
+                let v = val as u32;
+                if (v & (cop0::KSU | cop0::RE)) != 0 {
+                    return 0;
+                }
+                let ns = v & cop0::STATUS_WRITABLE;
+                if ((ns ^ sys.status) & (cop0::CU1 | cop0::FR)) != 0
+                    || ns == cop0::STATUS_RESET
+                    || ((ns & (cop0::IE | cop0::EXL | cop0::ERL)) == cop0::IE
+                        && (sys.cause & ns & 0xFF00) != 0)
+                {
+                    return 0;
+                }
+                sys.status = ns;
+            }
+        }
+        1
+    } else if c == 2 {
+        // TLBWR (KSEG0/KSEG1 refill handler fast path)
+        if is_tlb {
+            return 0;
+        }
+        if let Some(ev) = tlb.tlbwr_selective(ctx.base_steps.wrapping_add(u64::from(done))) {
+            if !ctx.ic_v2s_vpage.is_null() {
+                pages::ICache::evict_v2s_pages(unsafe { &mut *ctx.ic_v2s_vpage }, ev);
+            }
+        }
+        1
+    } else {
+        // ERET (EXL -> EPC fast path when no interrupt becomes pending)
+        let target = sys.epc;
+        if in_delay
+            || (sys.status & cop0::ERL) != 0
+            || target == 0
+            || (target & 3) != 0
+        {
+            return 0;
+        }
+        let ns = sys.status & !cop0::EXL;
+        if (ns & cop0::IE) != 0 && (sys.cause & ns & 0xFF00) != 0 {
+            return 0;
+        }
+        sys.status = ns;
+        tlb.ll_bit = false;
+        target
+    }
+}
+
+#[inline(never)]
+fn ram_burst_can_step_nonquiet(ctx_ptr: *mut BurstSlowCtx, rdp_guard: bool) -> bool {
+    let ctx = unsafe { &*ctx_ptr };
+    if ctx.cart_ptr.is_null() || ctx.video_ptr.is_null() || ctx.sys_ptr.is_null() {
+        return false;
+    }
+    let cart = unsafe { &*ctx.cart_ptr };
+    if cart.rsp.single_step() {
+        return false;
+    }
+    if cart.rsp.dma_remaining() == 1 {
+        if cart.rsp.dma_writes_imem() {
+            return false;
+        }
+        if let Some((da, dl)) = cart.rsp.dma_dram_range(ctx.ram_len) {
+            if rdp_guard && cart.rdp_queue.overlaps(da, dl) {
+                return false;
+            }
+            if cart.audio.state.is_clocking()
+                && cart
+                    .audio
+                    .state
+                    .dma_dram_range()
+                    .is_some_and(|(aa, al)| da < aa + al && aa < da + dl)
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+#[inline(never)]
+fn ram_burst_rsp_lead(ctx_ptr: *mut BurstSlowCtx, cache: &rsp::ImemCache, cap: u32, safe: u32) -> u32 {
+    let ctx = unsafe { &mut *ctx_ptr };
+    let cart = unsafe { &mut *ctx.cart_ptr };
+    let snap = unsafe { &mut *ctx.rsp_snap };
+    cart.rsp.run_quiet_lead(cap, safe, cache, snap)
+}
+
+#[cold]
+#[inline(never)]
+fn ram_burst_rsp_rollback(ctx_ptr: *mut BurstSlowCtx, cache: &rsp::ImemCache, actual_steps: u32) {
+    let ctx = unsafe { &mut *ctx_ptr };
+    let cart = unsafe { &mut *ctx.cart_ptr };
+    let snap = unsafe { &*ctx.rsp_snap };
+    cart.rsp.rollback_quiet_lead(actual_steps, cache, snap);
+}
+
+/// Returns:
+/// - `0`: tick retired (or fault recorded), exit `ram_burst`
+/// - `1`: tick retired, continue `ram_burst` (`rsp_chunk_start = done`)
+/// - `2`: single-row DMEM DMA completed cleanly, quiet RSP tick deferred (`debt = 1`) so it
+///        coalesces into the next RSP JIT chunk without stepping off-leader!
+#[inline(never)]
+fn ram_burst_step_rsp_nonquiet(
+    ctx_ptr: *mut BurstSlowCtx,
+    prev_pc: u64,
+    rdp_guard: bool,
+    cache: &rsp::ImemCache,
+) -> u32 {
+    let ctx = unsafe { &mut *ctx_ptr };
+    let cart = unsafe { &mut *ctx.cart_ptr };
+    let dirty = unsafe { &*ctx.dirty };
+    let profile = unsafe { &mut *ctx.profile_ptr };
+    let ram = unsafe { core::slice::from_raw_parts_mut(ctx.ram_ptr, ctx.ram_len) };
+    let pre_epoch = dirty.code_epoch();
+    if !ctx.profiling {
+        let fast = cart.rsp.tick_nonquiet_fast(ram, dirty, cache);
+        if fast == 1 {
+            profile.rsp_steps += 1;
+            return 1;
+        }
+        if fast >= 2 {
+            profile.sp_dmas += 1;
+            if fast == 3 && dirty.code_epoch() != pre_epoch {
+                cart.rsp.run_quiet_unchecked_with_cache(1, cache);
+                profile.rsp_steps += 1;
+                return 0;
+            }
+            return 2;
+        }
+        if let Some(res) = cart.tick_rsp_dpc_fast(
+            ram,
+            dirty,
+            &mut unsafe { &mut *ctx.video_ptr }.state,
+            profile,
+            prev_pc,
+            cache,
+            rdp_guard,
+        ) {
+            return match res {
+                Err(rf) => {
+                    ctx.rsp_fault_out = Some((prev_pc, rf));
+                    0
+                }
+                Ok(mi_changed) => {
+                    if mi_changed {
+                        let v = unsafe { &mut *ctx.video_ptr };
+                        let sys = unsafe { &mut *ctx.sys_ptr };
+                        drive_ip2(v, sys);
+                        if sys.interrupt_pending() {
+                            return 0;
+                        }
+                    }
+                    if cart.rdp_queue.active != rdp_guard
+                        || cart.rdp_queue.need_sync
+                        || cart.rdp_queue.want_push
+                        || dirty.code_epoch() != pre_epoch
+                        || (rdp_guard
+                            && (cart.rdp_queue.guard_c_lo != ctx.rdp_c_lo
+                                || cart.rdp_queue.guard_c_len != ctx.rdp_c_len
+                                || cart.rdp_queue.guard_z_lo != ctx.rdp_z_lo
+                                || cart.rdp_queue.guard_z_len != ctx.rdp_z_len))
+                    {
+                        return 0;
+                    }
+                    cart.sync_rsp_dpc_regs();
+                    1
+                }
+            };
+        }
+    }
+    let v = unsafe { &mut *ctx.video_ptr };
+    let sys = unsafe { &mut *ctx.sys_ptr };
+    let dma_landing = cart.rsp.dma_remaining() == 1;
+    let suppress = dma_landing && (!rdp_guard || !cart.rdp_queue.gpu_mode);
+    if suppress {
+        cart.rdp_queue.no_new_batch = true;
+    }
+    let tick_res = cart.tick_rsp_only(
+        ram,
+        dirty,
+        &mut v.state,
+        profile,
+        ctx.profiling,
+        prev_pc,
+    );
+    if suppress {
+        cart.rdp_queue.no_new_batch = false;
+    }
+    match tick_res {
+        Err(rf) => {
+            ctx.rsp_fault_out = Some((prev_pc, rf));
+            0
+        }
+        Ok(mi_changed) => {
+            if mi_changed {
+                drive_ip2(v, sys);
+                if sys.interrupt_pending() {
+                    return 0;
+                }
+            }
+            if cart.rdp_queue.active != rdp_guard
+                || cart.rdp_queue.need_sync
+                || cart.rdp_queue.want_push
+                || !cart.rsp.is_active()
+                || cart.rsp.halted()
+                || cart.rsp.single_step()
+                || dirty.code_epoch() != pre_epoch
+                || (rdp_guard
+                    && (cart.rdp_queue.guard_c_lo != ctx.rdp_c_lo
+                        || cart.rdp_queue.guard_c_len != ctx.rdp_c_len
+                        || cart.rdp_queue.guard_z_lo != ctx.rdp_z_lo
+                        || cart.rdp_queue.guard_z_len != ctx.rdp_z_len))
+            {
+                return 0;
+            }
+            cart.sync_rsp_dpc_regs();
+            1
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn ram_burst_store_slow(ctx_ptr: *mut BurstSlowCtx, p: usize, val: u64, size_tag: u32) -> bool {
+    let ctx = unsafe { &*ctx_ptr };
+    if p.wrapping_sub(ctx.ai_lo) < ctx.ai_len {
+        return false;
+    }
+    if (ctx.rdp_c_len != 0 && p.wrapping_sub(ctx.rdp_c_lo) < ctx.rdp_c_len)
+        || (ctx.rdp_z_len != 0 && p.wrapping_sub(ctx.rdp_z_lo) < ctx.rdp_z_len)
+    {
+        return false;
+    }
+    let words = match size_tag {
+        0 => {
+            unsafe { *ctx.ram_ptr.add(p) = val as u8 };
+            1
+        }
+        1 => {
+            unsafe { *(ctx.ram_ptr.add(p) as *mut [u8; 2]) = (val as u16).to_be_bytes() };
+            1
+        }
+        2 => {
+            unsafe { *(ctx.ram_ptr.add(p) as *mut [u8; 4]) = (val as u32).to_be_bytes() };
+            1
+        }
+        _ => {
+            unsafe { *(ctx.ram_ptr.add(p) as *mut [u8; 8]) = val.to_be_bytes() };
+            2
+        }
+    };
+    let pg = p >> 12;
+    let dirty = unsafe { &*ctx.dirty };
+    if dirty.mark_byte_if_not_code(p) {
+        let pp = pg << 12;
+        if pg < vr4300_jit::SAFE_MAP_PAGES
+            && pg.wrapping_sub(ctx.ai_pg_lo) >= ctx.ai_pg_cnt
+            && (ctx.rdp_c_len == 0 || pp >= ctx.rdp_c_lo + ctx.rdp_c_len || ctx.rdp_c_lo >= pp + 4096)
+            && (ctx.rdp_z_len == 0 || pp >= ctx.rdp_z_lo + ctx.rdp_z_len || ctx.rdp_z_lo >= pp + 4096)
+        {
+            unsafe {
+                *ctx.safe_map.add(pg) = 1;
+            }
+        }
+    } else {
+        let ic_p2s = unsafe { &*ctx.ic_p2s };
+        let ic_pages = unsafe { &mut *ctx.ic_pages };
+        let ram4 = unsafe { core::slice::from_raw_parts(ctx.ram_ptr as *const [u8; 4], ctx.wlen) };
+        pages::ICache::sync_store(ic_p2s, ic_pages, p, words, ram4, ctx.wmask);
+    }
+    true
+}
+
+/// Translate a non-KSEG0/KSEG1 aligned RAM address via the cartridge TLB.
+/// Returns the physical address (or `u32::MAX` on miss/fault/out-of-RAM).
+/// A single-scalar return with no `&mut` arguments avoids allocating a Wasm
+/// shadow stack frame in `ram_burst`.
+#[inline(never)]
+fn resolve_tlb_ram(
+    tlb: Option<&tlb::Tlb>,
+    addr: u64,
+    align_mask: u64,
+    size: usize,
+    is_write: bool,
+    ram_len: usize,
+) -> u32 {
+    if (addr & align_mask) != 0 || sext32(addr) != addr {
+        return u32::MAX;
+    }
+    let Some(tlb) = tlb else {
+        return u32::MAX;
+    };
+    let Ok(phys) = (if addr.wrapping_sub(0xFFFF_FFFF_8000_0000) < 0x4000_0000 {
+        Ok(addr as u32 & 0x1FFF_FFFF)
+    } else {
+        tlb.translate_mapped_canonical(addr, is_write)
+    }) else {
+        return u32::MAX;
+    };
+    if (phys as usize) + size <= ram_len {
+        phys
+    } else {
+        u32::MAX
+    }
+}
+
+// Big-endian unaligned word halves. `t` is the register, `m` the aligned
+// memory word, `k` the address's byte within it (0 = most significant).
+
+/// LWL: memory bytes k..=3 become the register's high bytes; the low bytes
+/// stay. The 32-bit result is sign-extended.
+fn lwl(t: u64, m: u32, k: u32) -> u64 {
+    let keep = (1u32 << (8 * k)).wrapping_sub(1); // k = 0 keeps nothing
+    sext32(((m << (8 * k)) | (t as u32 & keep)) as u64)
+}
+
+/// LWR: memory bytes 0..=k become the register's low bytes. Only k = 3 loads
+/// bit 31, so only it sign-extends; otherwise bits 63..32 are unchanged.
+fn lwr(t: u64, m: u32, k: u32) -> u64 {
+    if k == 3 {
+        return sext32(m as u64);
+    }
+    let shift = 8 * (3 - k);
+    let mask = u32::MAX >> shift;
+    (t & !(mask as u64)) | (m >> shift) as u64
+}
+
+/// SWL: the register's high bytes go to memory bytes k..=3.
+fn swl(t: u64, m: u32, k: u32) -> u32 {
+    let mask = u32::MAX >> (8 * k);
+    (m & !mask) | (t as u32 >> (8 * k))
+}
+
+/// SWR: the register's low bytes go to memory bytes 0..=k.
+fn swr(t: u64, m: u32, k: u32) -> u32 {
+    let shift = 8 * (3 - k);
+    let mask = u32::MAX << shift;
+    (m & !mask) | ((t as u32) << shift)
+}
+
+/// LDL: memory bytes k..=7 become the register's high bytes; low k bytes stay.
+fn ldl(t: u64, m: u64, k: u32) -> u64 {
+    let shift = 8 * k;
+    let keep = if k == 0 { 0 } else { u64::MAX >> (64 - shift) };
+    (m << shift) | (t & keep)
+}
+
+/// LDR: memory bytes 0..=k become the register's low bytes; high 7-k bytes stay.
+fn ldr(t: u64, m: u64, k: u32) -> u64 {
+    let shift = 8 * (7 - k);
+    let keep = if k == 7 { 0 } else { u64::MAX << (64 - shift) };
+    (t & keep) | (m >> shift)
+}
+
+/// SDL: the register's high 8-k bytes go to memory bytes k..=7.
+fn sdl(t: u64, m: u64, k: u32) -> u64 {
+    let shift = 8 * k;
+    let mask = u64::MAX >> shift;
+    (m & !mask) | (t >> shift)
+}
+
+/// SDR: the register's low k+1 bytes go to memory bytes 0..=k.
+fn sdr(t: u64, m: u64, k: u32) -> u64 {
+    let shift = 8 * (7 - k);
+    let mask = u64::MAX << shift;
+    (m & !mask) | (t << shift)
+}
+
+fn fnv(h: u64, bytes: &[u8]) -> u64 {
+    bytes
+        .iter()
+        .fold(h, |h, &b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3))
+}
+const FNV_SEED: u64 = 0xcbf2_9ce4_8422_2325;
+
+fn sext32(v: u64) -> u64 {
+    v as u32 as i32 as i64 as u64
+}
+
+/// MULT..DDIVU (SPECIAL funct 24..=31) as `(hi, lo)`. 32-bit forms read the
+/// low word of each operand and sign-extend both results. Division by zero
+/// and the signed `MIN / -1` overflow have defined results (see README).
+pub fn muldiv(funct: u32, s: u64, t: u64) -> (u64, u64) {
+    match funct & 7 {
+        0 => {
+            let p = (s as i32 as i64).wrapping_mul(t as i32 as i64) as u64;
+            (sext32(p >> 32), sext32(p))
+        } // MULT
+        1 => {
+            let p = (s as u32 as u64) * (t as u32 as u64);
+            (sext32(p >> 32), sext32(p))
+        } // MULTU
+        2 => {
+            let (n, d) = (s as i32, t as i32);
+            if d == 0 {
+                (n as i64 as u64, if n < 0 { 1 } else { u64::MAX })
+            } else {
+                (
+                    n.wrapping_rem(d) as i64 as u64,
+                    n.wrapping_div(d) as i64 as u64,
+                )
+            }
+        } // DIV
+        3 => {
+            let (n, d) = (s as u32, t as u32);
+            match d {
+                0 => (sext32(n as u64), u64::MAX),
+                _ => (sext32((n % d) as u64), sext32((n / d) as u64)),
+            }
+        } // DIVU
+        4 => {
+            let p = (s as i64 as i128) * (t as i64 as i128);
+            ((p >> 64) as u64, p as u64)
+        } // DMULT
+        5 => {
+            let p = s as u128 * t as u128;
+            ((p >> 64) as u64, p as u64)
+        } // DMULTU
+        6 => {
+            let (n, d) = (s as i64, t as i64);
+            if d == 0 {
+                (s, if n < 0 { 1 } else { u64::MAX })
+            } else {
+                (n.wrapping_rem(d) as u64, n.wrapping_div(d) as u64)
+            }
+        } // DDIV
+        _ => match t {
+            0 => (s, u64::MAX),
+            _ => (s % t, s / t),
+        }, // DDIVU
+    }
+}
+
+impl Machine {
+    /// Load `image` (big-endian words) at KSEG0/KSEG1 address `load` and start there.
+    pub fn new(image: &[u32], load: u32) -> Machine {
+        Machine::build(image, load, None, false)
+    }
+
+    /// A machine with system control (COP0 timer, exceptions, ERET), starting
+    /// at `entry` in reset state: Status has BEV and ERL set, so interrupts are
+    /// off and exceptions vector to the unmapped boot ROM until the program
+    /// clears them. `image` loads at `load`; put the handler at 0x80000180.
+    pub fn new_system(image: &[u32], load: u32, entry: u32) -> Machine {
+        Machine::build(image, load, Some(entry), false)
+    }
+
+    /// A system machine (as [`Machine::new_system`]) that also decodes the MI
+    /// and VI registers at physical 0x04300000 and 0x04400000. Its frames end
+    /// when the VI scans a picture out, not on a store: the synthetic
+    /// frame-done register is absent and storing to it halts. The synthetic
+    /// pad latch remains the only input.
+    pub fn new_video(image: &[u32], load: u32, entry: u32) -> Machine {
+        Machine::build(image, load, Some(entry), true)
+    }
+
+    /// Video machine with timed SI transfers. The guest can no longer reach
+    /// the synthetic pad latch. Only the four-controller packet is supported.
+    pub fn new_controller(image: &[u32], load: u32, entry: u32) -> Machine {
+        Self::new_video(image, load, entry).with_controller()
+    }
+
+    fn with_controller(mut self) -> Self {
+        self.program = fnv(self.program, b"SI64");
+        self.serial = Some(si::Serial::default());
+        self
+    }
+
+    /// Controller machine with 32 independent raw single-precision registers.
+    /// Fixed nearest-even rounding. No register pairing, CU1 gate or FCSR.
+    pub fn new_float(image: &[u32], load: u32, entry: u32) -> Machine {
+        Self::new_controller(image, load, entry).with_float()
+    }
+
+    fn with_float(mut self) -> Self {
+        self.program = fnv(self.program, b"FP32");
+        self.fpr = Some(Box::new([0; 32]));
+        self
+    }
+
+    /// Change the next SI sample. Already-issued reads keep their old words.
+    pub fn latch_four(&mut self, pads: [Pad; 4]) -> bool {
+        let Some(si) = self.serial.as_mut() else {
+            return false;
+        };
+        if self.fault.is_some() {
+            return false;
+        }
+        self.pad = pads[0].word();
+        si.others = [pads[1].word(), pads[2].word(), pads[3].word()];
+        true
+    }
+
+    fn build(image: &[u32], load: u32, entry: Option<u32>, video: bool) -> Machine {
+        let phys = (load & 0x1FFF_FFFF) as usize;
+        assert!(
+            phys % 4 == 0 && phys + image.len() * 4 <= RAM_SIZE,
+            "image does not fit RAM"
+        );
+        let mut ram = vec![0; RAM_SIZE];
+        for (i, w) in image.iter().enumerate() {
+            ram[phys + i * 4..phys + i * 4 + 4].copy_from_slice(&w.to_be_bytes());
+        }
+        Self::from_ram(ram, phys..phys + image.len() * 4, load, entry, video)
+    }
+
+    // Word-based diagnostics hash only their image. ELF identities include
+    // the entire zero-filled address space, as in the original 64 KiB loader.
+    fn from_ram(
+        ram: Vec<u8>,
+        image: std::ops::Range<usize>,
+        load: u32,
+        entry: Option<u32>,
+        video: bool,
+    ) -> Machine {
+        let mut program = fnv(FNV_SEED, &load.to_be_bytes());
+        program = fnv(program, &ram[image]);
+        if let Some(entry) = entry {
+            program = fnv(program, b"COP0");
+            program = fnv(program, &entry.to_be_bytes());
+        }
+        if video {
+            program = fnv(program, b"MIVI");
+        }
+        let pc = sext32(entry.unwrap_or(load) as u64);
+        let dirty = pages::DirtyPages::new(ram.len());
+        Machine {
+            cpu: Cpu {
+                gpr: [0; 32],
+                pc,
+                next_pc: pc.wrapping_add(4),
+                steps: 0,
+                hi: 0,
+                lo: 0,
+            },
+            ram,
+            dirty,
+            icache: pages::ICache::new(),
+            pad: 0,
+            frame_done: false,
+            program,
+            fault: None,
+            rsp_fault: None,
+            system: entry.map(|_| Cop0::default()),
+            video: video.then(Video::default),
+            serial: None,
+            cartridge: None,
+            fpr: None,
+            profile: FrameProfile::default(),
+            profiling: false,
+            rdp_guard_active: false,
+            rdp_guard_lo: 0,
+            rdp_guard_hi: 0,
+            trivial_spin_pc: u64::MAX,
+            trivial_spin_phys: 0,
+            trivial_spin_epoch: 0,
+            trivial_spin_tlb_gen: 0,
+            par_frame: ParallelFrameState::default(),
+            cpu_jit_active: false,
+            cpu_jit_collecting: true,
+            cpu_jit: Box::new(vr4300_jit::Vr4300Jit::new()),
+            rsp_snap: Box::new(rsp::RspQuietSnap::default()),
+            burst_slow: BurstSlowCtx::default(),
+        }
+    }
+
+    pub fn cpu(&self) -> &Cpu {
+        &self.cpu
+    }
+    /// Apply a physical byte or big-endian halfword between frames.
+    /// @ref LLP 0006#d5
+    pub fn patch_ram(&mut self, address: usize, width: usize, value: u16) -> bool {
+        if !matches!(width, 1 | 2) {
+            return false;
+        }
+        let Some(dst) = self.ram.get_mut(address..address.saturating_add(width)) else {
+            return false;
+        };
+        let bytes = value.to_be_bytes();
+        let src = &bytes[2 - width..];
+        // A room can reapply the same fix on every tick.
+        if dst != src {
+            dst.copy_from_slice(src);
+            let epoch = self.dirty.code_epoch();
+            self.dirty.mark_range(address, width);
+            if self.dirty.code_epoch() != epoch {
+                self.invalidate_cpu_jit();
+            }
+        }
+        true
+    }
+
+    fn invalidate_cpu_jit(&mut self) {
+        self.cpu_jit.invalidate();
+        self.icache.clear_jit_traps(&mut self.cpu_jit.jit_traps, &self.ram);
+        self.cpu_jit_active = false;
+        self.cpu_jit_collecting = true;
+    }
+
+    /// Byte capacity of physical RAM, including any expansion.
+    pub fn ram_bytes(&self) -> usize {
+        self.ram.len()
+    }
+    /// Read-only base pointer to physical RAM (valid until this machine is freed).
+    pub fn ram_ptr(&self) -> *const u8 {
+        self.ram.as_ptr()
+    }
+    /// Mutable base pointer to physical RAM (for parallel RDP strip merge).
+    pub fn ram_ptr_mut(&mut self) -> *mut u8 {
+        self.ram.as_mut_ptr()
+    }
+    /// True if an active parallel RDP batch owns any byte in `[addr, addr + len)`.
+    #[inline(always)]
+    pub(crate) fn rdp_guard_overlaps(&self, addr: usize, len: usize) -> bool {
+        if !self.rdp_guard_active || addr >= self.rdp_guard_hi || addr.wrapping_add(len) <= self.rdp_guard_lo {
+            return false;
+        }
+        self.rdp_guard_overlaps_slow(addr, len)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn rdp_guard_overlaps_slow(&self, addr: usize, len: usize) -> bool {
+        self.cartridge
+            .as_deref()
+            .is_some_and(|c| c.rdp_queue.overlaps(addr, len))
+    }
+
+    #[inline(always)]
+    fn sync_rdp_guard_flag(&mut self) {
+        if let Some(c) = self.cartridge.as_deref() {
+            let q = &c.rdp_queue;
+            if q.active {
+                self.rdp_guard_active = true;
+                let c_hi = q.guard_c_lo + q.guard_c_len;
+                if q.guard_z_len != 0 {
+                    let z_hi = q.guard_z_lo + q.guard_z_len;
+                    self.rdp_guard_lo = q.guard_c_lo.min(q.guard_z_lo);
+                    self.rdp_guard_hi = c_hi.max(z_hi);
+                } else {
+                    self.rdp_guard_lo = q.guard_c_lo;
+                    self.rdp_guard_hi = c_hi;
+                }
+                return;
+            }
+        }
+        self.rdp_guard_active = false;
+        self.trivial_spin_pc = u64::MAX;
+    }
+
+    /// Enable or disable the host-side deferred RDP queue for parallel worker rasterization.
+    pub fn rdp_parallel_enable(&mut self, enabled: bool) -> bool {
+        if let Some(cart) = self.cartridge.as_deref_mut() {
+            cart.rdp_queue.enabled = enabled;
+            cart.rdp_queue.gpu_mode = false;
+            cart.rdp_queue.invalidate();
+            self.par_frame.in_frame = false;
+            self.rdp_guard_active = false;
+        self.trivial_spin_pc = u64::MAX;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Enable or disable deterministic WebGL2 GPU-assisted RDP batching.
+    pub fn rdp_gpu_enable(&mut self, enabled: bool) -> bool {
+        if let Some(cart) = self.cartridge.as_deref_mut() {
+            cart.rdp_queue.enabled = enabled;
+            cart.rdp_queue.gpu_mode = enabled;
+            cart.rdp_queue.gpu_readback_count = 0;
+            cart.rdp_queue.gpu_batches_flushed = 0;
+            cart.rdp_queue.invalidate();
+            self.par_frame.in_frame = false;
+            self.rdp_guard_active = false;
+        self.trivial_spin_pc = u64::MAX;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Replay the currently queued unpushed GPU batch synchronously on Host software RDP
+    /// into RDRAM (used when `sync_is_readback == true`). Returns `true` on success.
+    pub fn rdp_replay_on_host(&mut self) -> bool {
+        let Some(cart) = self.cartridge.as_deref_mut() else {
+            return false;
+        };
+        if !cart.rdp_queue.active {
+            return true;
+        }
+        let ok = cart
+            .rdp_queue
+            .cancel_on_host_with_dirty(&mut cart.rdp, &mut self.ram, &self.dirty)
+            .is_ok();
+        self.rdp_guard_active = false;
+        self.trivial_spin_pc = u64::MAX;
+        ok
+    }
+
+    /// Toggle skipping VI software RGBA scanout during frame ticks (100% bit-exact with
+    /// emulation state; used for rollback replay frames and GPU-FBO-presented frames).
+    pub fn set_skip_vi(&mut self, skip: bool) {
+        if let Some(v) = self.video.as_mut() {
+            v.skip_scanout = skip;
+        }
+    }
+
+    /// Immediately perform one VI RGBA scanout from current RDRAM into the picture buffer.
+    pub fn vi_scan_now(&mut self) {
+        if let Some(v) = self.video.as_mut() {
+            v.scan_now(&self.ram);
+        }
+    }
+
+    /// Query VI register metadata (`0=origin, 1=width, 2=ctrl, 3=h_video, 4=v_video, 5=x_scale, 6=y_scale`).
+    pub fn vi_meta(&self, field: u32) -> u32 {
+        self.video.as_ref().map_or(0, |v| v.meta(field))
+    }
+
+    /// Begin a yielding parallel-RDP frame. Returns `true` on success, `false` if halted.
+    pub fn rdp_begin_frame(&mut self, pad: Pad, budget: u64, fold_idle: bool) -> bool {
+        if self.fault.is_some() {
+            return false;
+        }
+        self.pad = pad.word();
+        self.frame_done = false;
+        self.profile.reset();
+        if let Some(cart) = &mut self.cartridge {
+            cart.audio.clear_output();
+            let init_status = self.system.as_ref().map_or(0, |s| s.status);
+            let fpu_fr = (init_status & cop0::FR != 0) || (init_status == cop0::STATUS_RESET);
+            self.cpu_jit_collecting = self.cpu_jit.on_frame_begin(
+                &self.ram,
+                fpu_fr,
+                self.rdp_guard_active || cart.rdp_queue.enabled,
+            );
+        }
+        let rsp_jit_buf = core::mem::take(&mut self.par_frame.rsp_jit_buf);
+        self.par_frame = ParallelFrameState {
+            in_frame: true,
+            fold_idle,
+            budget,
+            start_steps: self.cpu.steps,
+            calls: 0,
+            skip_idle_pc: u64::MAX,
+            pending_clock_devices: None,
+            last_retired: 0,
+            rsp_jit_buf,
+        };
+        true
+    }
+
+    /// Retired instructions from the last frame completed via [`Machine::rdp_step_chunk`].
+    pub fn rdp_frame_steps(&self) -> u64 {
+        self.par_frame.last_retired
+    }
+
+    pub fn rdp_queue_ptr(&self) -> *const u8 {
+        self.cartridge
+            .as_deref()
+            .map_or(core::ptr::null(), |c| c.rdp_queue.cmds_ptr())
+    }
+
+    pub fn rdp_queue_len(&self) -> usize {
+        self.cartridge
+            .as_deref()
+            .map_or(0, |c| c.rdp_queue.cmds_byte_len())
+    }
+
+    pub fn rdp_queue_clear(&mut self) {
+        if let Some(cart) = self.cartridge.as_deref_mut() {
+            cart.rdp_queue.clear_staged_cmds();
+        }
+    }
+
+    /// Query active batch metadata:
+    /// `0=c_base, 1=z_base, 2=has_z, 3=fb_w, 4=batch_rows, 5=need_init_fb,
+    ///  6=sync_is_readback, 7=queued_draws, 8=color_image_hi, 9=gpu_readbacks, 10=gpu_batches`.
+    pub fn rdp_batch_meta(&self, field: u32) -> u32 {
+        let Some(cart) = self.cartridge.as_deref() else {
+            return 0;
+        };
+        let q = &cart.rdp_queue;
+        match field {
+            0 => q.c_base as u32,
+            1 => q.z_base as u32,
+            2 => u32::from(q.has_z),
+            3 => q.fb_w,
+            4 => q.batch_rows,
+            5 => u32::from(q.need_init_fb),
+            6 => u32::from(q.sync_is_readback),
+            7 => q.queued_draws,
+            8 => (q.color_image >> 32) as u32,
+            9 => q.gpu_readback_count,
+            10 => q.gpu_batches_flushed,
+            _ => 0,
+        }
+    }
+
+    pub fn rdp_hidden_tmp_ptr(&mut self, min_bytes: usize) -> *mut u8 {
+        if let Some(cart) = self.cartridge.as_deref_mut() {
+            cart.rdp_queue.hidden_tmp_ptr_mut(min_bytes)
+        } else {
+            core::ptr::null_mut()
+        }
+    }
+
+    /// True if all `count` unpacked hidden bytes from Host `rdp.hidden` starting at `base_word`
+    /// are default `3` (all sparse pages `None`).
+    pub fn rdp_hidden_is_default(&self, base_word: usize, count: usize) -> bool {
+        self.cartridge
+            .as_deref()
+            .is_none_or(|c| c.rdp.hidden.is_all_default(base_word, count))
+    }
+
+    /// True if `[byte_base, byte_base + byte_len)` in RDRAM consists of a single repeated
+    /// 4-byte pattern (e.g., cleared Z-buffer `0xFFFC_FFFC` or `FillRect`-cleared framebuffer).
+    pub fn rdp_ram_is_uniform_u32(&self, byte_base: usize, byte_len: usize) -> bool {
+        if byte_len < 4 || (byte_len & 3) != 0 {
+            return false;
+        }
+        let Some(slice) = self.ram.get(byte_base..byte_base.saturating_add(byte_len)) else {
+            return false;
+        };
+        let first = u32::from_ne_bytes([slice[0], slice[1], slice[2], slice[3]]);
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        {
+            use core::arch::wasm32::*;
+            let pat = u32x4_splat(first);
+            let chunks16 = slice.len() / 16;
+            let ptr = slice.as_ptr();
+            for i in 0..chunks16 {
+                let v = unsafe { v128_load(ptr.add(i * 16).cast::<v128>()) };
+                if !i8x16_all_true(i32x4_eq(v, pat)) {
+                    return false;
+                }
+            }
+            for c in slice[chunks16 * 16..].chunks_exact(4) {
+                if u32::from_ne_bytes([c[0], c[1], c[2], c[3]]) != first {
+                    return false;
+                }
+            }
+            true
+        }
+        #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+        {
+            let pat64 = u64::from(first) | (u64::from(first) << 32);
+            let mut it = slice.chunks_exact(8);
+            for c in &mut it {
+                if u64::from_ne_bytes(c.try_into().unwrap()) != pat64 {
+                    return false;
+                }
+            }
+            for c in it.remainder().chunks_exact(4) {
+                if u32::from_ne_bytes(c.try_into().unwrap()) != first {
+                    return false;
+                }
+            }
+            true
+        }
+    }
+
+    /// Copy `count` unpacked hidden bytes from Host `rdp.hidden` starting at `base_word` into `hidden_tmp`.
+    pub fn rdp_copy_hidden_out(&mut self, base_word: usize, count: usize) {
+        if let Some(cart) = self.cartridge.as_deref_mut() {
+            if count > 0 {
+                if cart.rdp_queue.hidden_tmp.len() < count {
+                    cart.rdp_queue.hidden_tmp.resize(count, 3);
+                }
+                cart.rdp
+                    .hidden
+                    .copy_out(base_word, &mut cart.rdp_queue.hidden_tmp[..count]);
+            }
+        }
+    }
+
+    /// Copy `count` unpacked hidden bytes from `hidden_tmp[..count]` into Host `rdp.hidden` at `base_word`.
+    pub fn rdp_copy_hidden_in(&mut self, base_word: usize, count: usize) {
+        if let Some(cart) = self.cartridge.as_deref_mut() {
+            if count > 0 && count <= cart.rdp_queue.hidden_tmp.len() {
+                cart.rdp
+                    .hidden
+                    .copy_in(base_word, &cart.rdp_queue.hidden_tmp[..count]);
+            }
+        }
+    }
+
+    /// Complete a `RDP_CHUNK_SYNC` barrier after workers have merged dirty strips back into Host RDRAM/hidden.
+    pub fn rdp_sync_done(&mut self, c_lo: usize, c_hi: usize, z_lo: usize, z_hi: usize) {
+        if c_hi > c_lo && c_hi <= self.ram.len() {
+            self.dirty.mark_range(c_lo, c_hi - c_lo);
+        }
+        if z_hi > z_lo && z_hi <= self.ram.len() {
+            self.dirty.mark_range(z_lo, z_hi - z_lo);
+        }
+        if let Some(cart) = self.cartridge.as_deref_mut() {
+            cart.rdp_queue.finish_sync();
+        }
+        self.rdp_guard_active = false;
+        self.trivial_spin_pc = u64::MAX;
+    }
+
+    /// Returns `(has_hazard, is_dma_readback)` if any device event landing on the very next
+    /// `clock_devices` step would read or write RDRAM overlapping the active parallel RDP batch.
+    /// VI scanout alone is a display flush (`is_dma_readback == false`) in `gpu_mode`.
+    #[inline(never)]
+    fn step_device_rdp_hazard(&self) -> (bool, bool) {
+        if !self.rdp_guard_active {
+            return (false, false);
+        }
+        let Some(cart) = self.cartridge.as_deref() else {
+            return (false, false);
+        };
+        let mut dma = false;
+        if cart.state.remaining == 1
+            && cart
+                .pi_dma_range()
+                .is_some_and(|(a, l)| self.rdp_guard_overlaps(a, l))
+        {
+            dma = true;
+        } else if cart.rsp.dma_remaining() == 1
+            && cart
+                .rsp
+                .dma_dram_range(self.ram.len())
+                .is_some_and(|(a, l)| self.rdp_guard_overlaps(a, l))
+        {
+            dma = true;
+        } else if let Some(si) = self.serial.as_ref() {
+            if si.remaining() == 1
+                && si
+                    .dma_dram_range()
+                    .is_some_and(|(a, l)| self.rdp_guard_overlaps(a, l))
+            {
+                dma = true;
+            }
+        }
+        if !dma
+            && cart.audio.state.is_clocking()
+            && cart.audio.state.steps_to_next_sample() == 1
+            && cart
+                .audio
+                .state
+                .dma_dram_range()
+                .is_some_and(|(a, l)| self.rdp_guard_overlaps(a, l))
+        {
+            dma = true;
+        }
+        if dma {
+            return (true, true);
+        }
+        if self.video.as_ref().is_some_and(|v| v.will_scanout_on_next_tick()) {
+            return (true, false);
+        }
+        (false, false)
+    }
+
+    /// True if any DMA completion or VI scanout will land on the very next `clock_devices` step,
+    /// so `CartDpc::run` should not open a brand-new deferred batch during this step.
+    #[inline]
+    fn step_suppresses_new_rdp_batch(&self) -> bool {
+        if self.video.as_ref().is_some_and(|v| v.will_scanout_on_next_tick()) {
+            return true;
+        }
+        if self.serial.as_ref().is_some_and(|s| s.remaining() == 1) {
+            return true;
+        }
+        if let Some(cart) = self.cartridge.as_deref() {
+            if cart.state.remaining == 1 || cart.rsp.dma_remaining() == 1 {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// If the active batch is tiny and hasn't been pushed to workers yet, replay it synchronously
+    /// on Host and return `Ok(true)` (no JS sync barrier needed!). Otherwise return `Ok(false)`.
+    fn try_cancel_tiny_rdp_batch(&mut self) -> Result<bool, ()> {
+        let can = self
+            .cartridge
+            .as_deref()
+            .is_some_and(|c| c.rdp_queue.can_cancel_on_host());
+        if !can {
+            return Ok(false);
+        }
+        let cart = self.cartridge.as_deref_mut().unwrap();
+        cart.rdp_queue
+            .cancel_on_host_with_dirty(&mut cart.rdp, &mut self.ram, &self.dirty)?;
+        self.rdp_guard_active = false;
+        self.trivial_spin_pc = u64::MAX;
+        Ok(true)
+    }
+
+    /// Advance the active frame started by [`Machine::rdp_begin_frame`] until it finishes
+    /// (`RDP_CHUNK_DONE`), stages a chunk for workers (`RDP_CHUNK_PUSH`), hits a sync barrier
+    /// (`RDP_CHUNK_SYNC`), or faults (`RDP_CHUNK_FAULT`).
+    pub fn rdp_step_chunk(&mut self) -> i32 {
+        if !self.par_frame.in_frame || self.fault.is_some() {
+            return RDP_CHUNK_FAULT;
+        }
+
+        // Phase A: Resume any paused RDP display list after a completed sync barrier or mid-list push.
+        while self
+            .cartridge
+            .as_deref()
+            .is_some_and(|c| c.rdp_queue.has_pending())
+        {
+            if let Some(cart) = self.cartridge.as_deref() {
+                if cart.rdp_queue.need_sync {
+                    return RDP_CHUNK_SYNC;
+                }
+                if cart.rdp_queue.want_push {
+                    return RDP_CHUNK_PUSH;
+                }
+            }
+            let (from_rsp, pc) = {
+                let q = &self.cartridge.as_deref().unwrap().rdp_queue;
+                (q.pending_from_rsp, q.pending_pc)
+            };
+            let res = {
+                let cart = self.cartridge.as_deref_mut().unwrap();
+                let v = self.video.as_mut().unwrap();
+                cart.resume_rdp_pending(
+                    &mut self.ram,
+                    &self.dirty,
+                    &mut v.state,
+                    &mut self.profile,
+                    self.profiling,
+                )
+            };
+            self.sync_rdp_guard_flag();
+            match res {
+                Ok(true) => {
+                    if let (Some(v), Some(sys)) = (&self.video, &mut self.system) {
+                        drive_ip2(v, sys);
+                    }
+                }
+                Ok(false) => {}
+                Err(()) => {
+                    let f = if from_rsp {
+                        let rf = rsp::RspFault::BadRegisterWrite {
+                            pc: 0,
+                            reg: 9,
+                            value: 0,
+                        };
+                        self.rsp_fault = Some(rf);
+                        rsp_fault_to_fault(rf, pc)
+                    } else {
+                        Fault::Unmapped { pc, addr: 0 }
+                    };
+                    self.halt(f);
+                    self.par_frame.in_frame = false;
+                    return RDP_CHUNK_FAULT;
+                }
+            }
+            if let Some(cart) = self.cartridge.as_deref() {
+                if cart.rdp_queue.need_sync {
+                    return RDP_CHUNK_SYNC;
+                }
+                if cart.rdp_queue.want_push {
+                    return RDP_CHUNK_PUSH;
+                }
+            }
+        }
+        if self
+            .cartridge
+            .as_deref()
+            .is_some_and(|c| c.rdp_queue.want_push)
+        {
+            return RDP_CHUNK_PUSH;
+        }
+
+        // Phase B: Complete `clock_devices` deferred from a CPU DPC_END write that hit a barrier.
+        if let Some(pc) = self.par_frame.pending_clock_devices.take() {
+            let (has_hazard, is_dma) = self.step_device_rdp_hazard();
+            if has_hazard {
+                if self.try_cancel_tiny_rdp_batch().is_err() {
+                    self.halt(Fault::Unmapped { pc, addr: 0 });
+                    self.par_frame.in_frame = false;
+                    return RDP_CHUNK_FAULT;
+                }
+                if self.rdp_guard_active {
+                    self.par_frame.pending_clock_devices = Some(pc);
+                    if let Some(cart) = self.cartridge.as_deref_mut() {
+                        if is_dma {
+                            cart.rdp_queue.sync_is_readback = true;
+                        }
+                        cart.rdp_queue.need_sync = true;
+                    }
+                    return RDP_CHUNK_SYNC;
+                }
+            }
+            let suppress = self.step_suppresses_new_rdp_batch();
+            if let Some(cart) = self.cartridge.as_deref_mut() {
+                cart.rdp_queue.no_new_batch = suppress;
+            }
+            let res = if let (Some(v), Some(sys)) = (&mut self.video, &mut self.system) {
+                clock_devices(
+                    v,
+                    &mut self.cartridge,
+                    &mut self.serial,
+                    sys,
+                    &mut self.ram,
+                    &self.dirty,
+                    &mut self.frame_done,
+                    &mut self.profile,
+                    self.profiling,
+                    &mut self.rsp_fault,
+                    pc,
+                )
+            } else {
+                Ok(())
+            };
+            if let Some(cart) = self.cartridge.as_deref_mut() {
+                cart.rdp_queue.no_new_batch = false;
+            }
+            self.sync_rdp_guard_flag();
+            if let Err(f) = res {
+                self.halt(f);
+                self.par_frame.in_frame = false;
+                return RDP_CHUNK_FAULT;
+            }
+            if let Some(cart) = self.cartridge.as_deref() {
+                if cart.rdp_queue.need_sync {
+                    return RDP_CHUNK_SYNC;
+                }
+                if cart.rdp_queue.want_push {
+                    return RDP_CHUNK_PUSH;
+                }
+            }
+        }
+
+        // Phase C: Main frame execution loop.
+        let fold_idle = self.par_frame.fold_idle;
+        let budget = self.par_frame.budget;
+        let mut dpc_regs_dirty = true;
+        while !self.frame_done {
+            if let Some(cart) = self.cartridge.as_deref() {
+                if cart.rdp_queue.need_sync {
+                    return RDP_CHUNK_SYNC;
+                }
+                if cart.rdp_queue.want_push {
+                    return RDP_CHUNK_PUSH;
+                }
+            }
+            if self.par_frame.calls == budget {
+                let f = Fault::Budget { steps: budget };
+                self.fault = Some(f);
+                self.par_frame.in_frame = false;
+                return RDP_CHUNK_FAULT;
+            }
+            // Classify RSP state once per loop iteration:
+            // 0 = inactive, 1 = halted with DMA countdown, 2 = running & quiet, 3 = blocked.
+            let (rsp_mode, rsp_dma_rem): (u8, u32) = match self.cartridge.as_deref() {
+                Some(c) if c.rsp.is_active() => {
+                    let dr = c.rsp.dma_remaining();
+                    if dr == 1 {
+                        (3, 1)
+                    } else if c.rsp.halted() {
+                        (1, dr)
+                    } else if c.rsp.single_step()
+                        || c.rsp.is_dma_full()
+                        || !rsp::Rsp::instr_quiet_no_dpc(c.rsp.fetch_pc())
+                    {
+                        (3, dr)
+                    } else {
+                        (2, dr)
+                    }
+                }
+                _ => (0, 0),
+            };
+            let rsp_blocks_burst = rsp_mode == 3;
+            // Direct re-entry into verified `b .; nop` idle spin loop (both `pc_0` and its
+            // delay-slot `pc_0 + 4`!). When RSP is quiet, fold straight into `fold_trivial_spin`;
+            // when RSP hits a non-quiet op (SP DMA / DPC_END), retire `b .` or `nop` directly
+            // without entering `ram_burst` or `step_for_parallel` (`fetch`/`exec`).
+            if fold_idle
+                && self.trivial_spin_pc != u64::MAX
+                && (self.cpu.pc.wrapping_sub(self.trivial_spin_pc) & !4) == 0
+                && self.dirty.code_epoch() == self.trivial_spin_epoch
+                && self.cartridge.as_deref().map_or(0, |c| c.tlb.cache_gen()) == self.trivial_spin_tlb_gen
+                && self.system.as_ref().is_some_and(|s| !s.interrupt_pending())
+            {
+                let pc_0 = self.trivial_spin_pc;
+                let sys_delay = self.system.as_ref().unwrap().delay;
+                let at0 = !sys_delay && self.cpu.pc == pc_0 && self.cpu.next_pc == pc_0.wrapping_add(4);
+                let at1 = sys_delay && self.cpu.pc == pc_0.wrapping_add(4) && self.cpu.next_pc == pc_0;
+                if at0 || at1 {
+                    match self.fold_trivial_spin(budget - self.par_frame.calls) {
+                        Ok(folded) if folded > 0 => {
+                            self.profile.idle_steps += folded;
+                            self.par_frame.calls += folded;
+                            self.par_frame.skip_idle_pc = u64::MAX;
+                            dpc_regs_dirty = true;
+                            continue;
+                        }
+                        Ok(_) => {}
+                        Err(_) => {
+                            self.par_frame.in_frame = false;
+                            return RDP_CHUNK_FAULT;
+                        }
+                    }
+                    if rsp_blocks_burst
+                        && self.cartridge.is_some()
+                        && self.video.is_some()
+                        && !self.rdp_guard_overlaps(self.trivial_spin_phys, 8)
+                    {
+                        let (has_hazard, is_dma) = if self.rdp_guard_active {
+                            self.step_device_rdp_hazard()
+                        } else {
+                            (false, false)
+                        };
+                        if !has_hazard {
+                            let suppress = if !self.rdp_guard_active
+                                || self.cartridge.as_deref().is_some_and(|c| !c.rdp_queue.gpu_mode)
+                            {
+                                self.step_suppresses_new_rdp_batch()
+                            } else {
+                                false
+                            };
+                            if suppress {
+                                if let Some(cart) = self.cartridge.as_deref_mut() {
+                                    cart.rdp_queue.no_new_batch = true;
+                                }
+                            }
+                            let cur_pc = self.cpu.pc;
+                            if at0 {
+                                self.cpu.pc = pc_0.wrapping_add(4);
+                                self.cpu.next_pc = pc_0;
+                            } else {
+                                self.cpu.pc = pc_0;
+                                self.cpu.next_pc = pc_0.wrapping_add(4);
+                            }
+                            self.cpu.steps = self.cpu.steps.wrapping_add(1);
+                            let sys = self.system.as_mut().unwrap();
+                            sys.delay = at0;
+                            sys.tick_one();
+                            let v = self.video.as_mut().unwrap();
+                            let clk_res = clock_devices(
+                                v,
+                                &mut self.cartridge,
+                                &mut self.serial,
+                                sys,
+                                &mut self.ram,
+                                &self.dirty,
+                                &mut self.frame_done,
+                                &mut self.profile,
+                                self.profiling,
+                                &mut self.rsp_fault,
+                                cur_pc,
+                            );
+                            if suppress {
+                                if let Some(cart) = self.cartridge.as_deref_mut() {
+                                    cart.rdp_queue.no_new_batch = false;
+                                }
+                            }
+                            self.sync_rdp_guard_flag();
+                            if let Err(f) = clk_res {
+                                self.halt(f);
+                                self.par_frame.in_frame = false;
+                                return RDP_CHUNK_FAULT;
+                            }
+                            self.par_frame.skip_idle_pc = u64::MAX;
+                            self.par_frame.calls += 1;
+                            dpc_regs_dirty = true;
+                            continue;
+                        }
+                        let _ = is_dma;
+                    }
+                }
+            }
+            // Skip `safe_burst_steps` + `ram_burst` prologue/epilogue when the next instruction
+            // is a bailout COP0 op (e.g. back-to-back `MTC0` TLB/`TLBWR`/`ERET` in GoldenEye's
+            // TLB refill handler), which `ram_burst` always rejects with `done=0`.
+            let skip_for_cop0 = if !rsp_blocks_burst && (self.cpu.pc & 3) == 0 {
+                let pc = self.cpu.pc;
+                let rel = pc.wrapping_sub(0xFFFF_FFFF_8000_0000);
+                let phys_opt = if rel < 0x4000_0000 {
+                    Some((rel as usize) & 0x1FFF_FFFF)
+                } else if let Some(c) = self.cartridge.as_deref() {
+                    let (pc_vpage, pc_ppage) = c.tlb.pc_burst_page();
+                    if (pc & !0xFFF) == pc_vpage {
+                        Some(pc_ppage | (pc as usize & 0xFFF))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some(p) = phys_opt {
+                    if p + 4 <= self.ram.len() && (self.ram[p] >> 2) == 0x10 {
+                        let w = u32::from_be_bytes([
+                            self.ram[p],
+                            self.ram[p + 1],
+                            self.ram[p + 2],
+                            self.ram[p + 3],
+                        ]);
+                        let rs = (w >> 21) & 31;
+                        let rd = (w >> 11) & 31;
+                        let in_burst = ((w & 0x7FF) == 0
+                            && ((rs == 0 && matches!(rd, 4 | 9 | 11 | 12 | 13 | 14))
+                                || (rs == 4 && matches!(rd, 2 | 3 | 5 | 12 | 14))))
+                            || (rs == 16
+                                && (w & 0x01FF_FFC0) == 0
+                                && matches!(w & 63, 6 | 24));
+                        !in_burst
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            let mut max_burst = if rsp_blocks_burst || skip_for_cop0 {
+                0
+            } else {
+                self.safe_burst_steps(budget - self.par_frame.calls)
+            };
+            if max_burst > 0 {
+                if self.cpu_jit_collecting && self.cartridge.is_some() {
+                    self.sample_cpu_jit_pc();
+                    max_burst = max_burst.min(64);
+                }
+                #[cfg(target_arch = "wasm32")]
+                if self.cpu_jit_active && max_burst >= 2 {
+                    if let Some(cur_target) = self.cpu_jit.lookup_vpc(self.cpu.pc) {
+                        match self.step_cpu_jit_burst(
+                            cur_target,
+                            max_burst,
+                            rsp_mode,
+                            rsp_dma_rem,
+                            fold_idle,
+                            budget,
+                            &mut dpc_regs_dirty,
+                        ) {
+                            1 => continue,
+                            2 => return RDP_CHUNK_FAULT,
+                            _ => {}
+                        }
+                    }
+                }
+                let kuseg = self.cartridge.is_some()
+                    && self.cpu.pc.wrapping_sub(0xFFFF_FFFF_8000_0000) >= 0x4000_0000;
+                let rdp_active = self.rdp_guard_active;
+                let (done, prev_pc) = if rsp_mode == 0 {
+                    match (rdp_active, kuseg) {
+                        (true, false) => self.run_ram_burst_kseg0_guarded(
+                            max_burst,
+                            fold_idle,
+                            self.par_frame.skip_idle_pc,
+                        ),
+                        (true, true) => self.run_ram_burst_guarded(
+                            max_burst,
+                            fold_idle,
+                            self.par_frame.skip_idle_pc,
+                        ),
+                        (false, false) => self.run_ram_burst(
+                            max_burst,
+                            fold_idle,
+                            self.par_frame.skip_idle_pc,
+                        ),
+                        (false, true) => self.run_ram_burst_tlb(
+                            max_burst,
+                            fold_idle,
+                            self.par_frame.skip_idle_pc,
+                        ),
+                    }
+                } else if rsp_mode == 1 {
+                    let dma_cap = if rsp_dma_rem > 1 {
+                        max_burst.min(u64::from(rsp_dma_rem - 1))
+                    } else {
+                        max_burst
+                    };
+                    let (done, prev_pc) = match (rdp_active, kuseg) {
+                        (true, false) => self.run_ram_burst_kseg0_guarded(
+                            dma_cap,
+                            fold_idle,
+                            self.par_frame.skip_idle_pc,
+                        ),
+                        (true, true) => self.run_ram_burst_guarded(
+                            dma_cap,
+                            fold_idle,
+                            self.par_frame.skip_idle_pc,
+                        ),
+                        (false, false) => self.run_ram_burst(
+                            dma_cap,
+                            fold_idle,
+                            self.par_frame.skip_idle_pc,
+                        ),
+                        (false, true) => self.run_ram_burst_tlb(
+                            dma_cap,
+                            fold_idle,
+                            self.par_frame.skip_idle_pc,
+                        ),
+                    };
+                    if done > 0 {
+                        self.cartridge
+                            .as_deref_mut()
+                            .unwrap()
+                            .rsp
+                            .advance_dma_countdown(done as u32);
+                    }
+                    (done, prev_pc)
+                } else {
+                    let (cache, mut tlb_regs) = {
+                        let cart = self.cartridge.as_deref_mut().unwrap();
+                        if dpc_regs_dirty {
+                            cart.sync_rsp_dpc_regs();
+                            dpc_regs_dirty = false;
+                        }
+                        let cache = cart.rsp.take_imem_cache();
+                        let tlb_regs = if kuseg {
+                            cart.tlb.burst_regs()
+                        } else {
+                            tlb::BurstTlbRegs::empty()
+                        };
+                        (cache, tlb_regs)
+                    };
+                    let (done, prev_pc, rsp_fault) = match (rdp_active, kuseg) {
+                        (true, false) => self.run_ram_burst_rsp_kseg0_guarded_chunked(
+                            max_burst,
+                            fold_idle,
+                            self.par_frame.skip_idle_pc,
+                            &cache,
+                        ),
+                        (true, true) => self.run_ram_burst_rsp_guarded_chunked(
+                            max_burst,
+                            fold_idle,
+                            self.par_frame.skip_idle_pc,
+                            &mut tlb_regs,
+                            &cache,
+                        ),
+                        (false, false) => self.run_ram_burst_rsp_chunked(
+                            max_burst,
+                            fold_idle,
+                            self.par_frame.skip_idle_pc,
+                            &cache,
+                        ),
+                        (false, true) => self.run_ram_burst_rsp_tlb_chunked(
+                            max_burst,
+                            fold_idle,
+                            self.par_frame.skip_idle_pc,
+                            &mut tlb_regs,
+                            &cache,
+                        ),
+                    };
+                    let cart = self.cartridge.as_deref_mut().unwrap();
+                    cart.rsp.put_imem_cache(cache);
+                    if kuseg && done > 0 {
+                        cart.tlb.set_burst_regs(tlb_regs);
+                    }
+                    self.sync_rdp_guard_flag();
+                    if rsp_fault.is_some() {
+                        self.par_frame.in_frame = false;
+                        return RDP_CHUNK_FAULT;
+                    }
+                    (done, prev_pc)
+                };
+                self.par_frame.calls += done;
+                if done > 0 {
+                    if rsp_mode == 2 {
+                        let cart = self.cartridge.as_deref().unwrap();
+                        if cart.rdp_queue.need_sync
+                            || cart.rdp_queue.want_push
+                            || !cart.rsp.is_active()
+                            || cart.rsp.dma_remaining() == 1
+                            || self.system.as_ref().is_some_and(|s| s.interrupt_pending())
+                        {
+                            dpc_regs_dirty = true;
+                            continue;
+                        }
+                    }
+                    if fold_idle {
+                        let pc = self.cpu.pc;
+                        let back = prev_pc.wrapping_sub(pc);
+                        if pc != self.par_frame.skip_idle_pc
+                            && back.wrapping_sub(4) <= idle::MAX_BACK_BYTES - 4
+                        {
+                            match self.try_fold_idle_loop(pc, back, budget - self.par_frame.calls) {
+                                Ok(folded) => {
+                                    if folded > 0 {
+                                        self.profile.idle_steps += folded;
+                                        self.par_frame.calls += folded;
+                                        self.par_frame.skip_idle_pc = u64::MAX;
+                                        dpc_regs_dirty = true;
+                                    } else {
+                                        self.par_frame.skip_idle_pc = pc;
+                                    }
+                                }
+                                Err(_) => {
+                                    self.par_frame.in_frame = false;
+                                    return RDP_CHUNK_FAULT;
+                                }
+                            }
+                            continue;
+                        }
+                    }
+                    // If the burst stopped strictly before `max_burst` (and `dma_cap`) without a
+                    // backward-branch idle check, and either RSP isn't chunked-running or RSP has
+                    // already reached a non-quiet op / isn't just mid-debt, fall straight into
+                    // `step_for_parallel` instead of looping back for a wasted `done=0` burst!
+                    let capped_by_dma = rsp_mode != 0 && rsp_dma_rem > 1 && done == u64::from(rsp_dma_rem - 1);
+                    if done == max_burst
+                        || capped_by_dma
+                        || (self.cpu_jit_active && self.cpu_jit.is_loop_header(self.cpu.pc))
+                    {
+                        continue;
+                    }
+                    if rsp_mode == 2 {
+                        let cart = self.cartridge.as_deref().unwrap();
+                        if rsp::Rsp::instr_quiet_no_dpc(cart.rsp.fetch_pc())
+                            && self.cpu.pc.wrapping_sub(0xFFFF_FFFF_8000_0000) < 0x4000_0000
+                        {
+                            // Could be either an instruction bailout OR `safe <= debt`; check if
+                            // RSP still has safe steps after debt — if not, fall through to step!
+                            let p = (self.cpu.pc as usize) & 0x1FFF_FFFF;
+                            if p + 4 <= self.ram.len() {
+                                let w = u32::from_be_bytes([
+                                    self.ram[p],
+                                    self.ram[p + 1],
+                                    self.ram[p + 2],
+                                    self.ram[p + 3],
+                                ]);
+                                let op = w >> 26;
+                                // Only skip falling through if next PC looks like a plain RAM op
+                                // (i.e. burst exited at RSP `safe <= debt` boundary).
+                                if op != 0x10 && !(0x20..=0x2E).contains(&op) && !(0x30..=0x3F).contains(&op) {
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            // When `max_burst > 0`, `safe_burst_steps()` + `!rsp_blocks_burst` already proved no
+            // PI/SP/SI/AI DMA lands and no VI scanout occurs on this tick.
+            let (has_hazard, is_dma) = if max_burst == 0 && self.rdp_guard_active {
+                self.step_device_rdp_hazard()
+            } else {
+                (false, false)
+            };
+            if has_hazard {
+                match self.try_cancel_tiny_rdp_batch() {
+                    Ok(true) => continue,
+                    Ok(false) => {
+                        if let Some(cart) = self.cartridge.as_deref_mut() {
+                            if is_dma {
+                                cart.rdp_queue.sync_is_readback = true;
+                            }
+                            cart.rdp_queue.need_sync = true;
+                        }
+                        return RDP_CHUNK_SYNC;
+                    }
+                    Err(()) => {
+                        self.halt(Fault::Unmapped { pc: self.cpu.pc, addr: 0 });
+                        self.par_frame.in_frame = false;
+                        return RDP_CHUNK_FAULT;
+                    }
+                }
+            }
+            let suppress = if max_burst == 0
+                && (!self.rdp_guard_active
+                    || self.cartridge.as_deref().is_some_and(|c| !c.rdp_queue.gpu_mode))
+            {
+                self.step_suppresses_new_rdp_batch()
+            } else {
+                false
+            };
+            if suppress {
+                if let Some(cart) = self.cartridge.as_deref_mut() {
+                    cart.rdp_queue.no_new_batch = true;
+                }
+            }
+            let prev_pc = self.cpu.pc;
+            let step_res = self.step_for_parallel();
+            dpc_regs_dirty = true;
+            if suppress {
+                if let Some(cart) = self.cartridge.as_deref_mut() {
+                    cart.rdp_queue.no_new_batch = false;
+                }
+            }
+            self.sync_rdp_guard_flag();
+            match step_res {
+                Ok(true) => {
+                    // Instruction hit `Trap::RdpSyncBarrier` before mutating state.
+                    match self.try_cancel_tiny_rdp_batch() {
+                        Ok(true) => continue,
+                        Ok(false) => {
+                            if let Some(cart) = self.cartridge.as_deref_mut() {
+                                cart.rdp_queue.sync_is_readback = true;
+                                cart.rdp_queue.need_sync = true;
+                            }
+                            return RDP_CHUNK_SYNC;
+                        }
+                        Err(()) => {
+                            self.halt(Fault::Unmapped { pc: self.cpu.pc, addr: 0 });
+                            self.par_frame.in_frame = false;
+                            return RDP_CHUNK_FAULT;
+                        }
+                    }
+                }
+                Ok(false) => {
+                    self.par_frame.skip_idle_pc = u64::MAX;
+                    self.par_frame.calls += 1;
+                    if self.par_frame.pending_clock_devices.is_some() {
+                        if self
+                            .cartridge
+                            .as_deref()
+                            .is_some_and(|c| c.rdp_queue.need_sync)
+                        {
+                            return RDP_CHUNK_SYNC;
+                        }
+                        return RDP_CHUNK_PUSH;
+                    }
+                    if let Some(cart) = self.cartridge.as_deref() {
+                        if cart.rdp_queue.need_sync {
+                            return RDP_CHUNK_SYNC;
+                        }
+                        if cart.rdp_queue.want_push {
+                            return RDP_CHUNK_PUSH;
+                        }
+                    }
+                    if fold_idle && !self.frame_done {
+                        let pc = self.cpu.pc;
+                        let back = prev_pc.wrapping_sub(pc);
+                        if back.wrapping_sub(4) <= idle::MAX_BACK_BYTES - 4 {
+                            match self.try_fold_idle_loop(pc, back, budget - self.par_frame.calls) {
+                                Ok(folded) => {
+                                    self.profile.idle_steps += folded;
+                                    self.par_frame.calls += folded;
+                                }
+                                Err(_) => {
+                                    self.par_frame.in_frame = false;
+                                    return RDP_CHUNK_FAULT;
+                                }
+                            }
+                        }
+                    }
+                }
+                Err(_) => {
+                    self.par_frame.in_frame = false;
+                    return RDP_CHUNK_FAULT;
+                }
+            }
+        }
+
+        // Phase D: Frame finished — ensure any active worker batch is merged before returning.
+        if self.rdp_guard_active {
+            match self.try_cancel_tiny_rdp_batch() {
+                Ok(true) => {}
+                Ok(false) => {
+                    if let Some(cart) = self.cartridge.as_deref_mut() {
+                        cart.rdp_queue.need_sync = true;
+                    }
+                    return RDP_CHUNK_SYNC;
+                }
+                Err(()) => {
+                    self.halt(Fault::Unmapped { pc: self.cpu.pc, addr: 0 });
+                    self.par_frame.in_frame = false;
+                    return RDP_CHUNK_FAULT;
+                }
+            }
+        }
+        let retired = self.cpu.steps.wrapping_sub(self.par_frame.start_steps);
+        self.profile.cpu_steps = retired;
+        self.par_frame.last_retired = retired;
+        self.par_frame.in_frame = false;
+        RDP_CHUNK_DONE
+    }
+
+    pub fn program_id(&self) -> u64 {
+        self.program
+    }
+    pub fn fault(&self) -> Option<Fault> {
+        self.fault
+    }
+    pub fn rsp_fault(&self) -> Option<rsp::RspFault> {
+        self.rsp_fault
+    }
+    /// Return the active RSP IMEM hash if it has no attached wasm32 JIT module yet (`0` otherwise).
+    pub fn rsp_jit_pending_hash(&self) -> u64 {
+        self.cartridge
+            .as_deref()
+            .map_or(0, |c| c.rsp.jit_pending_hash())
+    }
+
+    /// Emit a valid wasm32 (`+simd128`) JIT module for the active RSP IMEM into an internal buffer
+    /// and return its byte length (`0` if no cartridge is loaded).
+    pub fn rsp_jit_emit(&mut self) -> usize {
+        let Some(cart) = self.cartridge.as_deref_mut() else {
+            return 0;
+        };
+        let cache = cart.rsp.jit_active_cache();
+        rsp_jit::emit_wasm(&cache, &mut self.par_frame.rsp_jit_buf);
+        self.par_frame.rsp_jit_buf.len()
+    }
+
+    /// Pointer to the Wasm module bytes emitted by the last [`Machine::rsp_jit_emit`] call.
+    pub fn rsp_jit_buf_ptr(&self) -> *const u8 {
+        self.par_frame.rsp_jit_buf.as_ptr()
+    }
+
+    /// Attach a compiled wasm32 `__indirect_function_table` index to the active RSP `ImemCache`.
+    pub fn rsp_jit_attach(&mut self, table_idx: u32) {
+        if let Some(cart) = self.cartridge.as_deref_mut() {
+            cart.rsp.jit_attach(table_idx);
+        }
+    }
+
+    /// Non-zero 64-bit content hash if a hot-region VR4300 Wasm JIT module is ready to compile.
+    pub fn cpu_jit_pending_hash(&self) -> u64 {
+        self.cpu_jit.pending_hash
+    }
+
+    /// Emit the pending single-module VR4300 Wasm JIT into an internal buffer and return byte len.
+    pub fn cpu_jit_emit(&mut self) -> usize {
+        self.cpu_jit.emit_pending(&self.ram)
+    }
+
+    /// Pointer to the Wasm module bytes emitted by the last [`Machine::cpu_jit_emit`] call.
+    pub fn cpu_jit_buf_ptr(&self) -> *const u8 {
+        self.cpu_jit.buf.as_ptr()
+    }
+
+    /// Attach a compiled wasm32 `__indirect_function_table` index for the VR4300 JIT module.
+    pub fn cpu_jit_attach(&mut self, table_idx: u32) -> bool {
+        let ok = self
+            .cpu_jit
+            .attach(table_idx, &self.ram, &self.dirty, &mut self.icache);
+        if ok {
+            self.cpu_jit_active = true;
+        }
+        ok
+    }
+
+    /// Diagnostic counters for the VR4300 JIT (`0=hits, 1=misses, 2=jit_steps, 3=interp_steps, 4=pages, 5=blocks, 6=recompiles`).
+    pub fn cpu_jit_diag(&self, field: u32) -> u64 {
+        match field {
+            0 => u64::from(self.cpu_jit.hits),
+            1 => u64::from(self.cpu_jit.misses),
+            2 => self.cpu_jit.jit_steps,
+            3 => self.cpu.steps.saturating_sub(self.cpu_jit.jit_steps),
+            4 => self.cpu_jit.active_pages.len() as u64,
+            5 => u64::from(self.cpu_jit.active_blocks),
+            6 => u64::from(self.cpu_jit.recompiles),
+            7..=14 => u64::from(self.cpu_jit.exit_counts[(field - 7) as usize]),
+            _ => 0,
+        }
+    }
+
+    /// Runtime helper imported by compiled VR4300 JIT modules (`e.f`): execute one COP1 op.
+    /// Returns `0` on success, `1` on exception/unimplemented (triggers clean side-exit).
+    pub(crate) fn cpu_jit_fpu(&mut self, word: u32, fr: bool) -> i32 {
+        let Some(cart) = self.cartridge.as_deref_mut() else {
+            return 1;
+        };
+        if cart.fpu.exec_op_burst(word, fr) { 0 } else { 1 }
+    }
+
+    /// Runtime helper imported by compiled VR4300 JIT modules (`e.d`): execute 64-bit `DMULT..DDIVU`.
+    pub(crate) fn cpu_jit_muldiv(&self, funct: u32, rs: usize, rt: usize) -> (u64, u64) {
+        muldiv(funct, self.cpu.gpr[rs & 31], self.cpu.gpr[rt & 31])
+    }
+
+    /// Runtime helper imported by compiled VR4300 JIT modules (`e.s`): slow-path RAM store
+    /// when `safe_store_map[phys >> 12] == 0`. Returns `0` = committed, `1` = hazard BEFORE store
+    /// (side-exit), `2` = committed to a compiled code page (exit cleanly at next PC).
+    pub(crate) fn cpu_jit_store_slow(&mut self, phys: u32, bytes: u32, val: u64) -> i32 {
+        let p = phys as usize;
+        let pg = p >> 12;
+        if let Some(cart) = self.cartridge.as_deref() {
+            if let Some((a, l)) = cart.audio.state.dma_dram_range() {
+                let lo = a & !7;
+                let hi = (a + l + 7) & !7;
+                if p.wrapping_sub(lo) < (hi - lo) {
+                    return 1;
+                }
+            }
+            if self.rdp_guard_active {
+                let q = &cart.rdp_queue;
+                if p.wrapping_sub(q.guard_c_lo) < q.guard_c_len
+                    || (q.guard_z_len != 0 && p.wrapping_sub(q.guard_z_lo) < q.guard_z_len)
+                {
+                    return 1;
+                }
+            }
+        }
+        match bytes {
+            1 => self.ram[p] = val as u8,
+            2 => self.ram[p..p + 2].copy_from_slice(&(val as u16).to_be_bytes()),
+            4 => self.ram[p..p + 4].copy_from_slice(&(val as u32).to_be_bytes()),
+            8 => self.ram[p..p + 8].copy_from_slice(&val.to_be_bytes()),
+            _ => return 1,
+        }
+        let words = if bytes == 8 { 2 } else { 1 };
+        if self.dirty.mark_byte_if_not_code(p) {
+            let mut safe_dirty = true;
+            if let Some(cart) = self.cartridge.as_deref() {
+                if let Some((a, l)) = cart.audio.state.dma_dram_range() {
+                    let lo = a & !7;
+                    let hi = (a + l + 7) & !7;
+                    let ai_pg_lo = lo >> 12;
+                    let ai_pg_hi = (hi - 1) >> 12;
+                    if pg >= ai_pg_lo && pg <= ai_pg_hi {
+                        safe_dirty = false;
+                    }
+                }
+                if safe_dirty && self.rdp_guard_active {
+                    let q = &cart.rdp_queue;
+                    let pp = pg << 12;
+                    if (pp < q.guard_c_lo + q.guard_c_len && q.guard_c_lo < pp + 4096)
+                        || (q.guard_z_len != 0
+                            && pp < q.guard_z_lo + q.guard_z_len
+                            && q.guard_z_lo < pp + 4096)
+                    {
+                        safe_dirty = false;
+                    }
+                }
+            }
+            if safe_dirty && pg < vr4300_jit::SAFE_MAP_PAGES {
+                self.cpu_jit.safe_store_map[pg] = 1;
+            }
+            0
+        } else {
+            let wlen = self.ram.len() >> 2;
+            let wmask = wlen - 1;
+            let ram4 =
+                unsafe { core::slice::from_raw_parts(self.ram.as_ptr() as *const [u8; 4], wlen) };
+            let (ic_p2s, _, _, ic_pages, _, _, _) = self.icache.split_mut();
+            pages::ICache::sync_store(ic_p2s, ic_pages, p, words, ram4, wmask);
+            let pp = pg << 12;
+            if self.cpu_jit.active_pages.iter().any(|ap| ap.ppage == pp) {
+                2
+            } else {
+                0
+            }
+        }
+    }
+
+    /// Runtime helper imported by compiled VR4300 JIT modules (`e.r`): refill RSP chunk budget
+    /// in-place without exiting `run()` or spilling pinned GPRs!
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn cpu_jit_rsp_refill(&mut self, cur_rem: u32, min_steps: u32) -> u32 {
+        let cache_ptr = self.cpu_jit.rsp_cache_ptr as *const rsp::ImemCache;
+        if cache_ptr.is_null() {
+            return cur_rem;
+        }
+        let cache = unsafe { &*cache_ptr };
+        let ran_cpu = self.cpu_jit.rsp_chunk_rem.saturating_sub(cur_rem);
+        self.cpu_jit.rsp_total_done += ran_cpu;
+        self.cpu_jit.rsp_debt += ran_cpu;
+        let rem_cap = self.cpu_jit.rsp_rem_cap;
+        let left_cap = rem_cap.saturating_sub(self.cpu_jit.rsp_total_done);
+        if left_cap < min_steps {
+            self.cpu_jit.rsp_chunk_rem = 0;
+            return 0;
+        }
+        let rsp = &mut self.cartridge.as_deref_mut().unwrap().rsp;
+        if self.cpu_jit.rsp_debt > 0 {
+            let r = rsp.run_quiet_jit_prefer(u64::from(self.cpu_jit.rsp_debt), cache) as u32;
+            self.cpu_jit.rsp_debt -= r;
+            self.cpu_jit.rsp_ran += r;
+        }
+        let mut safe = u32::from(rsp.safe_steps_with(cache));
+        let mut avail = safe.saturating_sub(self.cpu_jit.rsp_debt);
+        if avail < min_steps && self.cpu_jit.rsp_debt > 0 {
+            let d = self.cpu_jit.rsp_debt;
+            rsp.run_quiet_unchecked_with_cache(u64::from(d), cache);
+            self.cpu_jit.rsp_ran += d;
+            self.cpu_jit.rsp_debt = 0;
+            safe = u32::from(rsp.safe_steps_with(cache));
+            avail = safe;
+        }
+        if avail < min_steps {
+            self.cpu_jit.rsp_chunk_rem = 0;
+            return 0;
+        }
+        let new_rem = left_cap.min(avail);
+        self.cpu_jit.rsp_chunk_rem = new_rem;
+        new_rem
+    }
+
+    /// Runtime helper imported by compiled VR4300 JIT modules (`e.x`): execute rare burst-safe ops
+    /// (`CFC1`/`CTC1`, `MFC0`/`MTC0 STATUS`, `LWL`/`LWR`/`SWL`/`SWR`).
+    /// Returns `0` = ok, `1` = bailout BEFORE side-effects, `2` = self-mod code store committed.
+    pub(crate) fn cpu_jit_misc(&mut self, raw_lo: u32, raw_hi: u32, cur_done: u32) -> i32 {
+        let tag = raw_lo & 0xFF;
+        let a = ((raw_lo >> 8) & 31) as usize;
+        let b = ((raw_lo >> 16) & 31) as usize;
+        let c = ((raw_lo >> 24) & 31) as usize;
+        let imm = raw_hi;
+        match tag {
+            32 => {
+                // CFC1 (b=2) / CTC1 (b=6)
+                let Some(cart) = self.cartridge.as_deref_mut() else {
+                    return 1;
+                };
+                if b == 2 {
+                    if a != 0 {
+                        self.cpu.gpr[a] = sext32(u64::from(cart.fpu.cfc1(c)));
+                    }
+                    0
+                } else {
+                    let old_fcsr = cart.fpu.fcsr;
+                    cart.fpu.ctc1(c, self.cpu.gpr[a] as u32);
+                    if cart.fpu.exception_pending() {
+                        cart.fpu.fcsr = old_fcsr;
+                        1
+                    } else {
+                        0
+                    }
+                }
+            }
+            76 => {
+                // MFC0 CONTEXT/COUNT/COMPARE/STATUS/CAUSE/EPC (c==0) or MTC0 STATUS (c==1, b==12);
+                // other COP0 mutations (MTC0 != STATUS, TLBWR, ERET) side-exit to the interpreter.
+                let Some(sys) = self.system.as_mut() else {
+                    return 1;
+                };
+                if c == 0 {
+                    let v = match b {
+                        4 => {
+                            let Some(cart) = self.cartridge.as_deref() else {
+                                return 1;
+                            };
+                            cart.tlb.context as u32
+                        }
+                        9 => sys.count.wrapping_add(cur_done),
+                        11 => sys.compare,
+                        12 => sys.status,
+                        13 => sys.cause,
+                        14 => sys.epc as u32,
+                        _ => return 1,
+                    };
+                    if a != 0 {
+                        self.cpu.gpr[a] = sext32(u64::from(v));
+                    }
+                    0
+                } else if c == 1 && b == 12 {
+                    let v = self.cpu.gpr[a] as u32;
+                    if (v & (cop0::KSU | cop0::RE)) != 0 {
+                        return 1;
+                    }
+                    let ns = v & cop0::STATUS_WRITABLE;
+                    if ((ns ^ sys.status) & (cop0::CU1 | cop0::FR)) != 0
+                        || ns == cop0::STATUS_RESET
+                        || ((ns & (cop0::IE | cop0::EXL | cop0::ERL)) == cop0::IE
+                            && (sys.cause & ns & 0xFF00) != 0)
+                    {
+                        return 1;
+                    }
+                    sys.status = ns;
+                    0
+                } else {
+                    1
+                }
+            }
+            77 | 78 => {
+                // LWL (77) / LWR (78)
+                let addr = self.cpu.gpr[b].wrapping_add(imm as i32 as i64 as u64);
+                let aligned = addr & !3;
+                let rel = aligned.wrapping_sub(0xFFFF_FFFF_8000_0000);
+                let masked = rel & !0x2000_0000;
+                let ram_len = self.ram.len();
+                if (masked & (!(ram_len as u64 - 1) | 3)) != 0 {
+                    return 1;
+                }
+                let p = masked as usize;
+                if self.rdp_guard_active {
+                    let q = &self.cartridge.as_deref().unwrap().rdp_queue;
+                    if p.wrapping_sub(q.guard_c_lo) < q.guard_c_len
+                        || (q.guard_z_len != 0 && p.wrapping_sub(q.guard_z_lo) < q.guard_z_len)
+                    {
+                        return 1;
+                    }
+                }
+                if a != 0 {
+                    let m = u32::from_be_bytes([
+                        self.ram[p],
+                        self.ram[p + 1],
+                        self.ram[p + 2],
+                        self.ram[p + 3],
+                    ]);
+                    self.cpu.gpr[a] = if tag == 77 {
+                        lwl(self.cpu.gpr[a], m, addr as u32 & 3)
+                    } else {
+                        lwr(self.cpu.gpr[a], m, addr as u32 & 3)
+                    };
+                }
+                0
+            }
+            79 | 80 => {
+                // SWL (79) / SWR (80)
+                let addr = self.cpu.gpr[b].wrapping_add(imm as i32 as i64 as u64);
+                let aligned = addr & !3;
+                let rel = aligned.wrapping_sub(0xFFFF_FFFF_8000_0000);
+                let masked = rel & !0x2000_0000;
+                let ram_len = self.ram.len();
+                if (masked & (!(ram_len as u64 - 1) | 3)) != 0 {
+                    return 1;
+                }
+                let p = masked as usize;
+                let m = u32::from_be_bytes([
+                    self.ram[p],
+                    self.ram[p + 1],
+                    self.ram[p + 2],
+                    self.ram[p + 3],
+                ]);
+                let v = if tag == 79 {
+                    swl(self.cpu.gpr[a], m, addr as u32 & 3)
+                } else {
+                    swr(self.cpu.gpr[a], m, addr as u32 & 3)
+                };
+                self.cpu_jit_store_slow(p as u32, 4, u64::from(v))
+            }
+            _ => 1,
+        }
+    }
+
+    #[inline(never)]
+    fn sample_cpu_jit_pc(&mut self) {
+        if let Some(p) = self.translate_readonly(self.cpu.pc, 4) {
+            let pp = (p as usize) & !0xFFF;
+            if pp + 4096 <= self.ram.len() {
+                self.cpu_jit.sample_pc(self.cpu.pc, pp);
+            }
+        }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn step_cpu_jit_burst(
+        &mut self,
+        cur_target: u32,
+        max_burst: u64,
+        rsp_mode: u8,
+        rsp_dma_rem: u32,
+        fold_idle: bool,
+        budget: u64,
+        dpc_regs_dirty: &mut bool,
+    ) -> u8 {
+        if self.cartridge.is_none() {
+            return 0;
+        }
+        let jit_cap = if rsp_mode == 1 || rsp_mode == 2 {
+            if rsp_dma_rem > 1 {
+                max_burst.min(u64::from(rsp_dma_rem - 1))
+            } else {
+                max_burst
+            }
+        } else {
+            max_burst
+        };
+        let (jit_done, jit_prev_pc) = if rsp_mode == 2 {
+            let cache = {
+                let cart = self.cartridge.as_deref_mut().unwrap();
+                if *dpc_regs_dirty {
+                    cart.sync_rsp_dpc_regs();
+                    *dpc_regs_dirty = false;
+                }
+                cart.rsp.take_imem_cache()
+            };
+            let res = self.try_run_cpu_jit(
+                cur_target,
+                jit_cap,
+                fold_idle,
+                self.par_frame.skip_idle_pc,
+                self.rdp_guard_active,
+                Some(&cache),
+            );
+            self.cartridge.as_deref_mut().unwrap().rsp.put_imem_cache(cache);
+            res
+        } else {
+            let res = self.try_run_cpu_jit(
+                cur_target,
+                jit_cap,
+                fold_idle,
+                self.par_frame.skip_idle_pc,
+                self.rdp_guard_active,
+                None,
+            );
+            if rsp_mode == 1 && res.0 > 0 {
+                self.cartridge
+                    .as_deref_mut()
+                    .unwrap()
+                    .rsp
+                    .advance_dma_countdown(res.0 as u32);
+            }
+            res
+        };
+        if jit_done == 0 {
+            return 0;
+        }
+        self.par_frame.calls += jit_done;
+        // Self-tuning profitability guard: if after 512 entries average steps/entry is < 160
+        // (e.g. tight RSP microcode forcing frequent short bursts), detach cleanly so we incur
+        // 0.0% overhead on RSP-chopped workloads while keeping 10-20% wins on long-trip loops!
+        if self.cpu_jit.hits == 512 && self.cpu_jit.jit_steps < 512 * 160 {
+            self.icache.clear_jit_traps(&mut self.cpu_jit.jit_traps, &self.ram);
+            self.icache.invalidate_v2s();
+            self.cpu_jit.fn_idx = 0;
+            self.cpu_jit.collecting = false;
+            self.cpu_jit_active = false;
+            self.cpu_jit_collecting = false;
+        }
+        if fold_idle {
+            let pc = self.cpu.pc;
+            let back = jit_prev_pc.wrapping_sub(pc);
+            if pc != self.par_frame.skip_idle_pc
+                && back.wrapping_sub(4) <= idle::MAX_BACK_BYTES - 4
+            {
+                match self.try_fold_idle_loop(pc, back, budget - self.par_frame.calls) {
+                    Ok(folded) => {
+                        if folded > 0 {
+                            self.profile.idle_steps += folded;
+                            self.par_frame.calls += folded;
+                            self.par_frame.skip_idle_pc = u64::MAX;
+                            *dpc_regs_dirty = true;
+                        } else {
+                            self.par_frame.skip_idle_pc = pc;
+                        }
+                    }
+                    Err(_) => {
+                        self.par_frame.in_frame = false;
+                        return 2;
+                    }
+                }
+            }
+        }
+        1
+    }
+
+    /// Execute up to `max_steps` through the attached single-module VR4300 Wasm JIT when
+    /// `self.cpu.pc` matches a compiled hot-loop leader. When `rsp_cache` is `Some`,
+    /// refills RSP chunks in-place via `e.r` (`oc_cpu_jit_rsp_refill`) without exiting Wasm!
+    #[cfg(target_arch = "wasm32")]
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn try_run_cpu_jit(
+        &mut self,
+        cur_target: u32,
+        max_steps: u64,
+        stop_on_back_branch: bool,
+        skip_idle_pc: u64,
+        rdp_guard: bool,
+        rsp_cache: Option<&rsp::ImemCache>,
+    ) -> (u64, u64) {
+        let fn_idx = self.cpu_jit.fn_idx;
+        if fn_idx == 0 || max_steps < 2 {
+            return (0, self.cpu.pc);
+        }
+        if rdp_guard && !self.cpu_jit.active_has_rdp_guard {
+            self.cpu_jit.rdp_guard_seen = true;
+            return (0, self.cpu.pc);
+        }
+        if self.system.as_ref().is_some_and(|s| s.delay) {
+            return (0, self.cpu.pc);
+        }
+        let init_status = self.system.as_ref().map_or(0, |s| s.status);
+        let cu1_init = (init_status & cop0::CU1 != 0) || (init_status == cop0::STATUS_RESET);
+        let fpu_fr = (init_status & cop0::FR != 0) || (init_status == cop0::STATUS_RESET);
+        if !cu1_init || self.cpu_jit.active_fpu_fr != fpu_fr {
+            return (0, self.cpu.pc);
+        }
+        if !self.cpu_jit.check_pages_clean(&self.dirty) {
+            self.icache.clear_jit_traps(&mut self.cpu_jit.jit_traps, &self.ram);
+            self.icache.invalidate_v2s();
+            self.cpu_jit_active = false;
+            self.cpu_jit_collecting = self.cpu_jit.collecting;
+            return (0, self.cpu.pc);
+        }
+        let pc = self.cpu.pc;
+        let tlb_opt = self.cartridge.as_deref().map(|c| &*c.tlb);
+        let mut tlb_mask = self.cpu_jit.refresh_tlb_mask(tlb_opt);
+
+        let (rdp_c_lo, rdp_c_len, rdp_z_lo, rdp_z_len) = if rdp_guard {
+            let (c_lo, c_len, z_lo, z_len) = {
+                let q = &self.cartridge.as_deref().unwrap().rdp_queue;
+                (q.guard_c_lo, q.guard_c_len, q.guard_z_lo, q.guard_z_len)
+            };
+            tlb_mask &= self.cpu_jit.rdp_safe_mask(c_lo, c_len, z_lo, z_len);
+            (c_lo, c_len, z_lo, z_len)
+        } else {
+            (0usize, 0usize, 0usize, 0usize)
+        };
+
+        let start_page = ((cur_target >> 10) & 63) as usize;
+        if ((tlb_mask >> start_page) & 1) == 0 {
+            return (0, pc);
+        }
+
+        let (ai_lo, ai_len) = self
+            .cartridge
+            .as_deref()
+            .and_then(|c| c.audio.state.dma_dram_range())
+            .unwrap_or((0, 0));
+        self.cpu_jit.sync_safe_store_map(
+            self.dirty.safe_store_gen(),
+            rdp_c_lo,
+            rdp_c_len,
+            rdp_z_lo,
+            rdp_z_len,
+            ai_lo,
+            ai_len,
+        );
+
+        let rem_cap = max_steps.min(u32::MAX as u64 - 1) as u32;
+        let min_steps = ((cur_target >> 16) & 0xFF).max(2);
+        if rem_cap < min_steps {
+            return (0, pc);
+        }
+        let (init_rem, has_rsp) = if let Some(cache) = rsp_cache {
+            let safe = u32::from(
+                self.cartridge.as_deref().unwrap().rsp.safe_steps_with(cache),
+            );
+            let chunk = rem_cap.min(safe);
+            if chunk < min_steps {
+                return (0, pc);
+            }
+            self.cpu_jit.rsp_cache_ptr = cache as *const rsp::ImemCache as usize;
+            self.cpu_jit.rsp_rem_cap = rem_cap;
+            self.cpu_jit.rsp_total_done = 0;
+            self.cpu_jit.rsp_debt = 0;
+            self.cpu_jit.rsp_ran = 0;
+            self.cpu_jit.rsp_chunk_rem = chunk;
+            (chunk, 1u32)
+        } else {
+            self.cpu_jit.rsp_cache_ptr = 0;
+            (rem_cap, 0u32)
+        };
+
+        let machine_ptr = self as *mut Machine as usize as u32;
+        let gpr_ptr = self.cpu.gpr.as_mut_ptr() as usize as u32;
+        let ram_ptr = self.ram.as_mut_ptr() as usize as u32;
+        let fpu_ptr = self
+            .cartridge
+            .as_deref_mut()
+            .map_or(0u32, |c| (&mut c.fpu as *mut fpu::Fpu) as usize as u32);
+        if fpu_ptr == 0 {
+            return (0, pc);
+        }
+
+        let jit = &mut *self.cpu_jit;
+        jit.ctx = vr4300_jit::CpuJitCtx {
+            pc,
+            next_pc: self.cpu.next_pc,
+            prev_pc: pc,
+            hi: self.cpu.hi,
+            lo: self.cpu.lo,
+            skip_idle_pc,
+            machine: machine_ptr,
+            rdp_c_lo: rdp_c_lo as u32,
+            rdp_c_len: rdp_c_len as u32,
+            rdp_z_lo: rdp_z_lo as u32,
+            rdp_z_len: rdp_z_len as u32,
+            stop_on_back: u32::from(stop_on_back_branch),
+            in_delay: 0,
+            self_mod: 0,
+            fpu_flags: 1 | (u32::from(fpu_fr) << 1),
+            exit_reason: 7,
+        };
+        let ctx_ptr = (&mut jit.ctx as *mut vr4300_jit::CpuJitCtx) as usize as u32;
+        let lut_ptr = jit.lut.as_ptr() as usize as u32;
+        let safe_map_ptr = jit.safe_store_map.as_ptr() as usize as u32;
+        let jit_fn: extern "C" fn(u32, u32, u32, u32, u32, u32, u32, u32, u64, u32) -> u32 =
+            unsafe { core::mem::transmute(fn_idx as usize) };
+
+        let new_rem = jit_fn(
+            ctx_ptr,
+            gpr_ptr,
+            ram_ptr,
+            lut_ptr,
+            fpu_ptr,
+            safe_map_ptr,
+            cur_target,
+            init_rem,
+            tlb_mask,
+            has_rsp,
+        );
+
+        let total_done = if let Some(cache) = rsp_cache {
+            self.cpu_jit.rsp_cache_ptr = 0;
+            let final_ran = self.cpu_jit.rsp_chunk_rem.saturating_sub(new_rem);
+            let td = self.cpu_jit.rsp_total_done + final_ran;
+            let rem_debt = self.cpu_jit.rsp_debt + final_ran;
+            if rem_debt > 0 {
+                let rsp = &mut self.cartridge.as_deref_mut().unwrap().rsp;
+                rsp.run_quiet_unchecked_with_cache(u64::from(rem_debt), cache);
+            }
+            if td > 0 {
+                self.cartridge
+                    .as_deref_mut()
+                    .unwrap()
+                    .rsp
+                    .advance_dma_countdown(td);
+                self.profile.rsp_steps += u64::from(td);
+            }
+            td
+        } else {
+            init_rem.saturating_sub(new_rem)
+        };
+
+        let ctx = self.cpu_jit.ctx;
+        let er = (ctx.exit_reason as usize).min(7);
+        self.cpu_jit.exit_counts[er] = self.cpu_jit.exit_counts[er].saturating_add(1);
+        if ctx.self_mod != 0 {
+            self.cpu_jit.invalidate();
+            self.icache.clear_jit_traps(&mut self.cpu_jit.jit_traps, &self.ram);
+            self.icache.invalidate_v2s();
+            self.cpu_jit_active = false;
+            self.cpu_jit_collecting = self.cpu_jit.collecting;
+        }
+        if total_done > 0 {
+            self.cpu_jit.hits = self.cpu_jit.hits.saturating_add(1);
+            self.cpu_jit.jit_steps = self.cpu_jit.jit_steps.wrapping_add(u64::from(total_done));
+            self.cpu.hi = ctx.hi;
+            self.cpu.lo = ctx.lo;
+            self.cpu.pc = ctx.pc;
+            self.cpu.next_pc = ctx.next_pc;
+            self.commit_burst_clocks(u64::from(total_done), ctx.in_delay != 0);
+        }
+        (u64::from(total_done), ctx.prev_pc)
+    }
+
+    /// Enable or disable native nanosecond wall-clock subsystem profiling.
+    pub fn set_profiling(&mut self, enabled: bool) {
+        self.profiling = enabled;
+    }
+    /// Whether wall-clock subsystem profiling is enabled.
+    pub fn profiling(&self) -> bool {
+        self.profiling
+    }
+    /// Per-subsystem counters and (when enabled on native) wall-clock timings from the last frame.
+    pub fn frame_profile(&self) -> &FrameProfile {
+        &self.profile
+    }
+    /// COP0 state, on machines made with [`Machine::new_system`].
+    pub fn cop0(&self) -> Option<&Cop0> {
+        self.system.as_ref()
+    }
+    /// Snapshot layout this machine writes: 2, 3 with system control, 4 with video, 5 with controllers, 6 with FP32, 7 with full RDRAM, 14 ([`CART_SNAPSHOT_FORMAT`]) with cartridge, RSP, COP1 FPU, AI, TLB and full RDP/TMEM.
+    pub fn format(&self) -> u32 {
+        if self.cartridge.is_some() {
+            return CART_SNAPSHOT_FORMAT;
+        }
+        if self.ram.len() != RAM_SIZE {
+            return RDRAM_SNAPSHOT_FORMAT;
+        }
+        if self.fpr.is_some() {
+            return FLOAT_SNAPSHOT_FORMAT;
+        }
+        if self.serial.is_some() {
+            return CONTROLLER_SNAPSHOT_FORMAT;
+        }
+        match (&self.system, &self.video) {
+            (_, Some(_)) => VIDEO_SNAPSHOT_FORMAT,
+            (Some(_), None) => SYSTEM_SNAPSHOT_FORMAT,
+            (None, None) => SNAPSHOT_FORMAT,
+        }
+    }
+    /// MI and VI state, on machines made with [`Machine::new_video`].
+    pub fn vi(&self) -> Option<&ViState> {
+        self.video.as_ref().map(|v| &v.state)
+    }
+    /// The picture the VI scanned out most recently. Output, not state: a
+    /// restore clears it until the next scanout.
+    pub fn picture(&self) -> Option<Picture<'_>> {
+        self.video.as_ref().and_then(|v| v.picture())
+    }
+    /// Why a video machine halted on something it does not model, while halted.
+    pub fn unsupported(&self) -> Option<Unsupported> {
+        self.fault?;
+        self.video.as_ref().and_then(|v| v.unsupported)
+    }
+    /// Interleaved 16-bit signed stereo PCM emitted during the current frame.
+    /// Output, not state: cleared on restore and at the start of each `step_frame`.
+    pub fn audio_pcm(&self) -> &[i16] {
+        self.cartridge
+            .as_ref()
+            .map_or(&[], |c| c.audio.pcm.as_slice())
+    }
+    /// Sample rate in Hz of [`Machine::audio_pcm`], or 0 when unconfigured.
+    pub fn audio_rate(&self) -> u32 {
+        self.cartridge.as_ref().map_or(0, |c| c.audio.pcm_rate)
+    }
+    /// True when COP1 is unusable on a cartridge machine (`Status.CU1 == 0`).
+    /// Zero-IPL3 test cartridges remain at `STATUS_RESET` and stay exempt, matching `fpu_fr`.
+    /// (VR4300 User's Manual ch. 6 "Coprocessor Unusable exception"; ares n64/cpu, ISC.)
+    #[inline]
+    fn cu1_unusable(&self) -> bool {
+        let status = self.system.as_ref().map_or(0, |s| s.status);
+        status & cop0::CU1 == 0 && status != cop0::STATUS_RESET
+    }
+    /// Effective COP0 Status.FR bit for VR4300 COP1 register addressing.
+    /// Post-IPL3 cartridges default to FR=1 until guest code writes COP0 Status.
+    #[inline]
+    fn fpu_fr(&self) -> bool {
+        let status = self.system.as_ref().map_or(0, |s| s.status);
+        (status & cop0::FR != 0) || (status == cop0::STATUS_RESET)
+    }
+    /// Host readback of a modeled MI, VI, SI, PI, SP or AI register by physical address, with
+    /// no side effects. Unlike the guest, the host may read every one of them.
+    pub fn device_peek(&self, phys: u32) -> Option<u32> {
+        let video = self.video.as_ref()?;
+        if let Some(cart) = &self.cartridge {
+            if let Some(v) = cart.rsp.peek_reg(phys) {
+                return Some(v);
+            }
+            if let Some(v) = cart.audio.peek_reg(phys) {
+                return Some(v);
+            }
+            if (cartridge::PI_DRAM..=cartridge::PI_STATUS).contains(&phys)
+                || phys == vi::MI_MODE
+                || ((rdp::START..=rdp::TMEM).contains(&phys) && phys % 4 == 0)
+            {
+                return cart.read(phys, 4, &video.state).map(|v| v as u32);
+            }
+        }
+        video
+            .read(phys, 4, true)
+            .ok()
+            .or_else(|| self.serial.as_ref()?.read(phys, &video.state))
+    }
+
+    /// Latch `pad` without running, for hosts that single-step into a frame.
+    /// `step_frame` latches its own pad again, so pass the same one.
+    pub fn latch(&mut self, pad: Pad) {
+        self.pad = pad.word();
+    }
+
+    /// Latch `pad`, then run until the program stores to the frame-done register.
+    /// Returns the instructions executed. More than `budget` step calls
+    /// (instructions plus interrupt entries) faults the machine.
+    pub fn step_frame(&mut self, pad: Pad, budget: u64) -> Result<u64, Fault> {
+        self.run_frame(pad, budget, false)
+    }
+
+    /// Like [`Machine::step_frame`], with an optional exact idle-loop fast path
+    /// that folds provably bit-identical side-effect-free spin iterations strictly
+    /// before the next budget, timer, SI or VI event. Falls back to single stepping.
+    pub fn step_frame_fast(&mut self, pad: Pad, budget: u64) -> Result<u64, Fault> {
+        self.run_frame(pad, budget, true)
+    }
+
+    // @ref LLP 0001#d4 [constrained-by] — fast and plain paths must give identical results
+    fn run_frame(&mut self, pad: Pad, budget: u64, fold_idle: bool) -> Result<u64, Fault> {
+        if self.fault.is_some() {
+            return Err(Fault::Halted);
+        }
+        self.pad = pad.word();
+        self.frame_done = false;
+        self.profile.reset();
+        if let Some(cart) = &mut self.cartridge {
+            cart.audio.clear_output();
+            let init_status = self.system.as_ref().map_or(0, |s| s.status);
+            let fpu_fr = (init_status & cop0::FR != 0) || (init_status == cop0::STATUS_RESET);
+            self.cpu_jit_collecting = self.cpu_jit.on_frame_begin(
+                &self.ram,
+                fpu_fr,
+                self.rdp_guard_active || cart.rdp_queue.enabled,
+            );
+        }
+        let t_frame = self.profiling.then(profile::Stamp::now);
+        let start = self.cpu.steps;
+        let mut calls = 0u64;
+        let mut skip_idle_pc = u64::MAX;
+        while !self.frame_done {
+            if calls == budget {
+                let f = Fault::Budget { steps: budget };
+                self.fault = Some(f);
+                return Err(f);
+            }
+            let rsp_blocks_burst = self.cartridge.as_deref().is_some_and(|c| {
+                c.rsp.is_active()
+                    && (c.rsp.dma_remaining() == 1
+                        || (!c.rsp.halted()
+                            && (c.rsp.single_step()
+                                || c.rsp.is_dma_full()
+                                || !rsp::Rsp::instr_quiet_no_dpc(c.rsp.fetch_pc()))))
+            });
+            // Direct re-entry into verified `b .; nop` idle spin loop: avoids entering `ram_burst`
+            // (taking/returning `ImemCache`, loading/saving TLB regs, committing 2-step burst) on
+            // every single SP DMA / DPC_END wake while the CPU is sitting in the OS idle thread.
+            if fold_idle
+                && self.trivial_spin_pc != u64::MAX
+                && self.dirty.code_epoch() == self.trivial_spin_epoch
+                && self.cartridge.as_deref().map_or(0, |c| c.tlb.cache_gen()) == self.trivial_spin_tlb_gen
+                && self.system.as_ref().is_some_and(|s| !s.interrupt_pending())
+            {
+                let pc_0 = self.trivial_spin_pc;
+                let sys_delay = self.system.as_ref().unwrap().delay;
+                let at0 = !sys_delay && self.cpu.pc == pc_0 && self.cpu.next_pc == pc_0.wrapping_add(4);
+                let at1 = sys_delay && self.cpu.pc == pc_0.wrapping_add(4) && self.cpu.next_pc == pc_0;
+                if at0 || at1 {
+                    let folded = self.fold_trivial_spin(budget - calls)?;
+                    if folded > 0 {
+                        self.profile.idle_steps += folded;
+                        calls += folded;
+                        skip_idle_pc = u64::MAX;
+                        continue;
+                    }
+                    if rsp_blocks_burst
+                        && self.cartridge.is_some()
+                        && self.video.is_some()
+                        && !self.rdp_guard_overlaps(self.trivial_spin_phys, 8)
+                    {
+                        let cur_pc = self.cpu.pc;
+                        if at0 {
+                            self.cpu.pc = pc_0.wrapping_add(4);
+                            self.cpu.next_pc = pc_0;
+                        } else {
+                            self.cpu.pc = pc_0;
+                            self.cpu.next_pc = pc_0.wrapping_add(4);
+                        }
+                        self.cpu.steps = self.cpu.steps.wrapping_add(1);
+                        let sys = self.system.as_mut().unwrap();
+                        sys.delay = at0;
+                        sys.tick_one();
+                        let v = self.video.as_mut().unwrap();
+                        if let Err(f) = clock_devices(
+                            v,
+                            &mut self.cartridge,
+                            &mut self.serial,
+                            sys,
+                            &mut self.ram,
+                            &self.dirty,
+                            &mut self.frame_done,
+                            &mut self.profile,
+                            self.profiling,
+                            &mut self.rsp_fault,
+                            cur_pc,
+                        ) {
+                            self.halt(f);
+                            return Err(f);
+                        }
+                        skip_idle_pc = u64::MAX;
+                        calls += 1;
+                        continue;
+                    }
+                }
+            }
+            let max_burst = if rsp_blocks_burst {
+                0
+            } else {
+                self.safe_burst_steps(budget - calls)
+            };
+            if max_burst > 0 {
+                let rsp_active = self.cartridge.as_ref().is_some_and(|c| c.rsp.is_active());
+                let kuseg = self.cartridge.is_some()
+                    && self.cpu.pc.wrapping_sub(0xFFFF_FFFF_8000_0000) >= 0x4000_0000;
+                let (done, prev_pc) = match (rsp_active, kuseg) {
+                    (false, false) => self.run_ram_burst(max_burst, fold_idle, skip_idle_pc),
+                    (true, false) => self.run_ram_burst_rsp(max_burst, fold_idle, skip_idle_pc)?,
+                    (false, true) => self.run_ram_burst_tlb(max_burst, fold_idle, skip_idle_pc),
+                    (true, true) => self.run_ram_burst_rsp_tlb(max_burst, fold_idle, skip_idle_pc)?,
+                };
+                calls += done;
+                if done > 0 {
+                    if fold_idle {
+                        let pc = self.cpu.pc;
+                        let back = prev_pc.wrapping_sub(pc);
+                        if pc != skip_idle_pc && back.wrapping_sub(4) <= idle::MAX_BACK_BYTES - 4 {
+                            let folded = self.try_fold_idle_loop(pc, back, budget - calls)?;
+                            if folded > 0 {
+                                self.profile.idle_steps += folded;
+                                calls += folded;
+                                skip_idle_pc = u64::MAX;
+                            } else {
+                                // Non-foldable read-only loop: avoid breaking on every iteration
+                                // until the next device/exception step resets `skip_idle_pc`.
+                                skip_idle_pc = pc;
+                            }
+                        }
+                    }
+                    continue;
+                }
+            }
+            skip_idle_pc = u64::MAX;
+            calls += 1;
+            let prev_pc = self.cpu.pc;
+            self.step()?;
+            if fold_idle && !self.frame_done {
+                let pc = self.cpu.pc;
+                let back = prev_pc.wrapping_sub(pc);
+                if back.wrapping_sub(4) <= idle::MAX_BACK_BYTES - 4 {
+                    let folded = self.try_fold_idle_loop(pc, back, budget - calls)?;
+                    self.profile.idle_steps += folded;
+                    calls += folded;
+                }
+            }
+        }
+        let retired = self.cpu.steps.wrapping_sub(start);
+        self.profile.cpu_steps = retired;
+        if let Some(t) = t_frame {
+            self.profile.total_ns = t.elapsed_ns();
+            self.profile.settle_rsp();
+        }
+        Ok(retired)
+    }
+
+    // @ref LLP 0002#d2 [implements] — too many steps is a bug, too few is only slower
+    /// Strict upper bound of consecutive instructions guaranteed to encounter no
+    /// interrupt entry, timer match, PI/SI DMA completion, AI sample, or VI line
+    /// boundary. A running RSP is the burst's to check, tick by tick.
+    #[inline]
+    fn safe_burst_steps(&self, remaining_budget: u64) -> u64 {
+        let mut limit = remaining_budget;
+        if let Some(sys) = &self.system {
+            if sys.interrupt_pending() {
+                return 0;
+            }
+            let diff = sys.compare.wrapping_sub(sys.count) as u64;
+            let ticks = if diff == 0 { 1u64 << 32 } else { diff };
+            let steps_to_match = if self.cartridge.is_some() {
+                ticks
+            } else {
+                ticks * 2 - (self.cpu.steps & 1)
+            };
+            limit = limit.min(steps_to_match - 1);
+        }
+        if let Some(cart) = &self.cartridge {
+            if cart.state.remaining > 0 {
+                limit = limit.min(u64::from(cart.state.remaining - 1));
+            }
+            if cart.flash.busy_steps > 0 {
+                limit = limit.min(u64::from(cart.flash.busy_steps - 1));
+            }
+            if cart.audio.state.is_clocking() {
+                let mut ai_limit = cart.audio.state.steps_to_fifo_empty() - 1;
+                if self.rdp_guard_active {
+                    if let Some((a, l)) = cart.audio.state.dma_dram_range() {
+                        if self.rdp_guard_overlaps(a, l) {
+                            ai_limit = u64::from(cart.audio.state.steps_to_next_sample() - 1);
+                        }
+                    }
+                }
+                limit = limit.min(ai_limit);
+            }
+        }
+        if let Some(si) = &self.serial {
+            let rem = si.remaining();
+            if rem > 0 {
+                limit = limit.min(u64::from(rem - 1));
+            }
+        }
+        if let Some(v) = &self.video {
+            if let Some(ev) = v.steps_to_next_event() {
+                limit = limit.min(ev - 1);
+            }
+        }
+        limit
+    }
+
+    /// Execute up to `max_steps` common pure-RAM integer/branch instructions
+    /// with deferred clock accounting, stopping cleanly before any fault, device
+    /// access, COP0/FPU/rare op, or (when `stop_on_back_branch`) backward loop edge.
+    /// Returns `(retired_steps, pc_of_last_retired_instruction)`.
+    #[inline(never)]
+    fn run_ram_burst(&mut self, max_steps: u64, stop_on_back_branch: bool, skip_idle_pc: u64) -> (u64, u64) {
+        let mut tlb_regs = tlb::BurstTlbRegs::empty();
+        let (done, prev_pc, fault) =
+            self.ram_burst::<false, false, false, false>(max_steps, stop_on_back_branch, skip_idle_pc, &mut tlb_regs, None);
+        debug_assert!(fault.is_none());
+        (done, prev_pc)
+    }
+
+    #[inline(never)]
+    fn run_ram_burst_tlb(&mut self, max_steps: u64, stop_on_back_branch: bool, skip_idle_pc: u64) -> (u64, u64) {
+        let mut tlb_regs = self.cartridge.as_deref().map_or(tlb::BurstTlbRegs::empty(), |c| c.tlb.burst_regs());
+        let (done, prev_pc, fault) =
+            self.ram_burst::<false, true, false, false>(max_steps, stop_on_back_branch, skip_idle_pc, &mut tlb_regs, None);
+        debug_assert!(fault.is_none());
+        if let Some(cart) = self.cartridge.as_deref_mut() {
+            cart.tlb.set_burst_regs(tlb_regs);
+        }
+        (done, prev_pc)
+    }
+
+    #[inline(never)]
+    fn run_ram_burst_kseg0_guarded(&mut self, max_steps: u64, stop_on_back_branch: bool, skip_idle_pc: u64) -> (u64, u64) {
+        let mut tlb_regs = tlb::BurstTlbRegs::empty();
+        let (done, prev_pc, fault) =
+            self.ram_burst::<false, false, false, true>(max_steps, stop_on_back_branch, skip_idle_pc, &mut tlb_regs, None);
+        debug_assert!(fault.is_none());
+        (done, prev_pc)
+    }
+
+    #[inline(never)]
+    fn run_ram_burst_rsp_kseg0_guarded_chunked(
+        &mut self,
+        max_steps: u64,
+        stop_on_back_branch: bool,
+        skip_idle_pc: u64,
+        cache: &rsp::ImemCache,
+    ) -> (u64, u64, Option<Fault>) {
+        let mut tlb_regs = tlb::BurstTlbRegs::empty();
+        self.ram_burst::<false, false, true, true>(max_steps, stop_on_back_branch, skip_idle_pc, &mut tlb_regs, Some(cache))
+    }
+
+    #[inline(never)]
+    fn run_ram_burst_guarded(&mut self, max_steps: u64, stop_on_back_branch: bool, skip_idle_pc: u64) -> (u64, u64) {
+        let mut tlb_regs = self.cartridge.as_deref().map_or(tlb::BurstTlbRegs::empty(), |c| c.tlb.burst_regs());
+        let (done, prev_pc, fault) =
+            self.ram_burst::<false, true, false, true>(max_steps, stop_on_back_branch, skip_idle_pc, &mut tlb_regs, None);
+        debug_assert!(fault.is_none());
+        if let Some(cart) = self.cartridge.as_deref_mut() {
+            cart.tlb.set_burst_regs(tlb_regs);
+        }
+        (done, prev_pc)
+    }
+
+    #[inline(never)]
+    fn run_ram_burst_rsp_chunked(
+        &mut self,
+        max_steps: u64,
+        stop_on_back_branch: bool,
+        skip_idle_pc: u64,
+        cache: &rsp::ImemCache,
+    ) -> (u64, u64, Option<Fault>) {
+        let mut tlb_regs = tlb::BurstTlbRegs::empty();
+        self.ram_burst::<false, false, true, false>(max_steps, stop_on_back_branch, skip_idle_pc, &mut tlb_regs, Some(cache))
+    }
+
+    #[inline(never)]
+    fn run_ram_burst_rsp_tlb_chunked(
+        &mut self,
+        max_steps: u64,
+        stop_on_back_branch: bool,
+        skip_idle_pc: u64,
+        tlb_regs: &mut tlb::BurstTlbRegs,
+        cache: &rsp::ImemCache,
+    ) -> (u64, u64, Option<Fault>) {
+        self.ram_burst::<false, true, true, false>(max_steps, stop_on_back_branch, skip_idle_pc, tlb_regs, Some(cache))
+    }
+
+    #[inline(never)]
+    fn run_ram_burst_rsp_guarded_chunked(
+        &mut self,
+        max_steps: u64,
+        stop_on_back_branch: bool,
+        skip_idle_pc: u64,
+        tlb_regs: &mut tlb::BurstTlbRegs,
+        cache: &rsp::ImemCache,
+    ) -> (u64, u64, Option<Fault>) {
+        self.ram_burst::<false, true, true, true>(max_steps, stop_on_back_branch, skip_idle_pc, tlb_regs, Some(cache))
+    }
+
+    #[inline]
+    fn commit_burst_clocks(&mut self, full: u64, in_delay: bool) {
+        let old_steps = self.cpu.steps;
+        self.cpu.steps = old_steps.wrapping_add(full);
+        if let Some(sys) = &mut self.system {
+            sys.delay = in_delay;
+            let ticks = if self.cartridge.is_some() {
+                full
+            } else {
+                (full + (old_steps & 1)) >> 1
+            };
+            sys.count = sys.count.wrapping_add(ticks as u32);
+            if let Some(v) = &mut self.video {
+                v.advance_lines(full);
+            }
+            if let Some(si) = &mut self.serial {
+                if si.remaining() > 0 {
+                    si.advance_idle(full as u32);
+                }
+            }
+            if let Some(cart) = &mut self.cartridge {
+                if cart.state.remaining > 0 {
+                    cart.state.remaining -= full as u32;
+                }
+                if cart.flash.busy_steps > 0 {
+                    cart.flash.busy_steps -= full as u32;
+                }
+                if cart.audio.state.is_clocking() {
+                    let mut dummy_mi = 0u32;
+                    let mi_changed = cart.audio.advance(full, &self.ram, &mut dummy_mi);
+                    debug_assert!(!mi_changed);
+                }
+            }
+        }
+    }
+
+    /// [`Machine::run_ram_burst`] beside a running RSP: each retired
+    /// instruction is followed by one RSP tick, as in [`Machine::step`], and
+    /// the burst also stops before any tick that is not quiet
+    /// (`Rsp::next_tick_quiet`). Quiet ticks touch neither RDRAM nor anything
+    /// a pure-RAM instruction reads, so the only device work left per step is
+    /// the deferred clock the plain burst already does. If an RSP instruction
+    /// faults, its step is completed and the fault returned as `step` would.
+    #[inline(never)]
+    fn run_ram_burst_rsp(
+        &mut self,
+        max_steps: u64,
+        stop_on_back_branch: bool,
+        skip_idle_pc: u64,
+    ) -> Result<(u64, u64), Fault> {
+        // Decoupled fast path: when RSP is halted (DMA countdown only) or proven
+        // quiet & non-faulting for `safe` steps from its current IMEM PC, run CPU
+        // and RSP in separate tight loops with zero per-step interleaving.
+        if let Some(cart) = self.cartridge.as_deref_mut() {
+            let dma_rem = cart.rsp.dma_remaining();
+            if dma_rem == 1 {
+                return Ok((0, self.cpu.pc));
+            }
+            let dma_cap = if dma_rem > 1 {
+                max_steps.min(u64::from(dma_rem - 1))
+            } else {
+                max_steps
+            };
+            if cart.rsp.halted() {
+                let (done, prev_pc) = self.run_ram_burst(dma_cap, stop_on_back_branch, skip_idle_pc);
+                if done > 0 {
+                    self.cartridge
+                        .as_deref_mut()
+                        .unwrap()
+                        .rsp
+                        .advance_dma_countdown(done as u32);
+                }
+                return Ok((done, prev_pc));
+            }
+            if cart.rsp.single_step()
+                || cart.rsp.is_dma_full()
+                || !rsp::Rsp::instr_quiet_no_dpc(cart.rsp.fetch_pc())
+            {
+                return Ok((0, self.cpu.pc));
+            }
+            cart.sync_rsp_dpc_regs();
+            let cache = cart.rsp.take_imem_cache();
+            let (total_done, last_prev_pc, fault) =
+                self.run_ram_burst_rsp_chunked(dma_cap, stop_on_back_branch, skip_idle_pc, &cache);
+            self.cartridge.as_deref_mut().unwrap().rsp.put_imem_cache(cache);
+            self.sync_rdp_guard_flag();
+            if let Some(f) = fault {
+                return Err(f);
+            }
+            return Ok((total_done, last_prev_pc));
+        }
+        Ok((0, self.cpu.pc))
+    }
+
+    #[inline(never)]
+    fn run_ram_burst_rsp_tlb(
+        &mut self,
+        max_steps: u64,
+        stop_on_back_branch: bool,
+        skip_idle_pc: u64,
+    ) -> Result<(u64, u64), Fault> {
+        if let Some(cart) = self.cartridge.as_deref_mut() {
+            let dma_rem = cart.rsp.dma_remaining();
+            if dma_rem == 1 {
+                return Ok((0, self.cpu.pc));
+            }
+            let dma_cap = if dma_rem > 1 {
+                max_steps.min(u64::from(dma_rem - 1))
+            } else {
+                max_steps
+            };
+            if cart.rsp.halted() {
+                let (done, prev_pc) = self.run_ram_burst_tlb(dma_cap, stop_on_back_branch, skip_idle_pc);
+                if done > 0 {
+                    self.cartridge
+                        .as_deref_mut()
+                        .unwrap()
+                        .rsp
+                        .advance_dma_countdown(done as u32);
+                }
+                return Ok((done, prev_pc));
+            }
+            if cart.rsp.single_step()
+                || cart.rsp.is_dma_full()
+                || !rsp::Rsp::instr_quiet_no_dpc(cart.rsp.fetch_pc())
+            {
+                return Ok((0, self.cpu.pc));
+            }
+            cart.sync_rsp_dpc_regs();
+            let cache = cart.rsp.take_imem_cache();
+            let mut tlb_regs = cart.tlb.burst_regs();
+            let (total_done, last_prev_pc, fault) = self.run_ram_burst_rsp_tlb_chunked(
+                dma_cap,
+                stop_on_back_branch,
+                skip_idle_pc,
+                &mut tlb_regs,
+                &cache,
+            );
+            let cart = self.cartridge.as_deref_mut().unwrap();
+            cart.rsp.put_imem_cache(cache);
+            cart.tlb.set_burst_regs(tlb_regs);
+            self.sync_rdp_guard_flag();
+            if let Some(f) = fault {
+                return Err(f);
+            }
+            return Ok((total_done, last_prev_pc));
+        }
+        Ok((0, self.cpu.pc))
+    }
+
+    #[inline(always)]
+    fn ram_burst<const RSP: bool, const TLB: bool, const RSP_CHUNKED: bool, const RDP_GUARD: bool>(
+        &mut self,
+        max_steps: u64,
+        stop_on_back_branch: bool,
+        skip_idle_pc: u64,
+        tlb_regs: &mut tlb::BurstTlbRegs,
+        rsp_cache: Option<&rsp::ImemCache>,
+    ) -> (u64, u64, Option<Fault>) {
+        let ram_len = self.ram.len();
+        let wlen = ram_len >> 2;
+        if !wlen.is_power_of_two() || ram_len != wlen * 4 || ram_len < 8 {
+            return (0, self.cpu.pc, None);
+        }
+        let wmask = wlen - 1;
+        let oob_mask = !(ram_len as u64 - 1);
+        let kseg_mask = oob_mask & !0x2000_0000;
+        let ram_ptr = self.ram.as_mut_ptr();
+        let ram4_ptr = ram_ptr as *mut [u8; 4];
+        let gpr = &mut self.cpu.gpr;
+        let mut hi = self.cpu.hi;
+        let mut lo = self.cpu.lo;
+        let dirty = &self.dirty;
+        let (
+            ic_p2s,
+            ic_s2p,
+            ic_next,
+            ic_pages,
+            ic_v2s_vpage,
+            ic_v2s_pp_slot,
+            ic_v2s_gen,
+        ) = self.icache.split_mut();
+        let mut pc = self.cpu.pc;
+        let mut next_pc = self.cpu.next_pc;
+        let mut prev_pc = pc;
+        let mut in_delay = self.system.as_ref().is_some_and(|s| s.delay);
+        let mut done = 0u32;
+        let mut rsp_instrs = 0u32;
+        let mut rsp_fault: Option<(u64, rsp::RspFault)> = None;
+        let sys_opt = self.system.as_mut();
+        let init_status = sys_opt.as_deref().map_or(0, |s| s.status);
+        let cu1_init = (init_status & cop0::CU1 != 0) || (init_status == cop0::STATUS_RESET);
+        let fpu_fr = (init_status & cop0::FR != 0) || (init_status == cop0::STATUS_RESET);
+        let cart_ref = self.cartridge.as_deref_mut();
+        let fpu_ok = cu1_init && cart_ref.is_some();
+        let mut max_steps = max_steps.min(u32::MAX as u64 - 1) as u32;
+        let rsp_halted = if RSP {
+            let Some(cart) = cart_ref.as_deref() else {
+                return (0, pc, None);
+            };
+            let dma_rem = cart.rsp.dma_remaining();
+            if dma_rem == 1 {
+                return (0, pc, None);
+            }
+            if dma_rem > 1 {
+                max_steps = max_steps.min(dma_rem - 1);
+            }
+            let halted = cart.rsp.halted();
+            if !halted && cart.rsp.single_step() {
+                return (0, pc, None);
+            }
+            halted
+        } else {
+            false
+        };
+        if (TLB || RSP_CHUNKED) && cart_ref.is_none() {
+            return (0, pc, None);
+        }
+        let mut rsp_chunk_start = 0u32;
+        let mut rsp_mode = 0u8;
+        let mut rsp_chunk_end = if RSP_CHUNKED {
+            let rsp_r = &cart_ref.as_deref().unwrap().rsp;
+            let safe = u32::from(rsp_r.safe_steps_with(rsp_cache.unwrap()));
+            let dma_rem = rsp_r.dma_remaining();
+            if safe == 0 || dma_rem == 1 {
+                return (0, pc, None);
+            }
+            let cap = if dma_rem > 1 { safe.min(dma_rem - 1) } else { safe };
+            max_steps.min(cap)
+        } else {
+            max_steps
+        };
+        let mut stop_outer = false;
+        let mut pc_vpage = tlb_regs.pc_vpage;
+        let mut pc_ppage = tlb_regs.pc_ppage;
+        let mut ld_vpage = tlb_regs.ld_vpage;
+        let mut ld_ppage = tlb_regs.ld_ppage;
+        let mut st_vpage = tlb_regs.st_vpage;
+        let mut st_ppage = tlb_regs.st_ppage;
+        let (rdp_c_lo, rdp_c_len, rdp_z_lo, rdp_z_len) = if RDP_GUARD {
+            let q = &cart_ref.as_deref().unwrap().rdp_queue;
+            (q.guard_c_lo, q.guard_c_len, q.guard_z_lo, q.guard_z_len)
+        } else {
+            (0, 0, 0, 0)
+        };
+        let (ai_lo, ai_len, ai_pg_lo, ai_pg_cnt) = cart_ref
+            .as_deref()
+            .and_then(|c| c.audio.state.dma_dram_range())
+            .map_or((0usize, 0usize, 0usize, 0usize), |(a, l)| {
+                let lo = a & !7;
+                let hi = (a + l + 7) & !7;
+                let pg_lo = lo >> 12;
+                let pg_hi = (hi - 1) >> 12;
+                (lo, hi - lo, pg_lo, pg_hi - pg_lo + 1)
+            });
+        self.cpu_jit.sync_safe_store_map(
+            dirty.safe_store_gen(),
+            rdp_c_lo,
+            rdp_c_len,
+            rdp_z_lo,
+            rdp_z_len,
+            ai_lo,
+            ai_len,
+        );
+        let safe_map_ptr = self.cpu_jit.safe_store_map.as_mut_ptr();
+        let tlb_gen = if TLB {
+            u64::from(cart_ref.as_deref().unwrap().tlb.v2s_flush_gen())
+        } else {
+            0
+        };
+        let cart_ptr: *mut cartridge::Cartridge = match cart_ref {
+            Some(c) => c as *mut cartridge::Cartridge,
+            None => core::ptr::null_mut(),
+        };
+        let (fpu_ptr, tlb_ptr, rsp_ptr) = if !cart_ptr.is_null() {
+            unsafe {
+                (
+                    &mut (*cart_ptr).fpu as *mut fpu::Fpu,
+                    &*(*cart_ptr).tlb as *const tlb::Tlb,
+                    &mut *(*cart_ptr).rsp as *mut rsp::Rsp,
+                )
+            }
+        } else {
+            (core::ptr::null_mut(), core::ptr::null(), core::ptr::null_mut())
+        };
+        let sys_ptr: *mut cop0::Cop0 = match sys_opt {
+            Some(s) => s as *mut cop0::Cop0,
+            None => core::ptr::null_mut(),
+        };
+        let video_ptr: *mut Video = match self.video.as_mut() {
+            Some(v) => v as *mut Video,
+            None => core::ptr::null_mut(),
+        };
+        let profile_ptr: *mut FrameProfile = &mut self.profile as *mut FrameProfile;
+        self.burst_slow = BurstSlowCtx {
+            dirty: dirty as *const pages::DirtyPages,
+            ic_p2s: ic_p2s as *const [u16; pages::MAX_CODE_PAGES],
+            ic_pages: ic_pages as *mut [[u64; 1024]; pages::ICACHE_SLOTS],
+            ic_v2s_vpage: ic_v2s_vpage as *mut [u64; pages::PC_V2S_SLOTS],
+            safe_map: safe_map_ptr,
+            ram_ptr,
+            ram_len,
+            wlen,
+            wmask,
+            ai_lo,
+            ai_len,
+            ai_pg_lo,
+            ai_pg_cnt,
+            rdp_c_lo,
+            rdp_c_len,
+            rdp_z_lo,
+            rdp_z_len,
+            cart_ptr,
+            video_ptr,
+            sys_ptr,
+            profile_ptr,
+            rsp_snap: &mut *self.rsp_snap as *mut rsp::RspQuietSnap,
+            base_steps: self.cpu.steps,
+            profiling: self.profiling,
+            rsp_fault_out: None,
+        };
+        let slow_ctx = &mut self.burst_slow as *mut BurstSlowCtx;
+        let mut last_store_done = 0u32;
+        let mut pc_ic_vpage = u64::MAX;
+        let mut pc_page_ptr: *const u64 = ic_pages[0].as_ptr();
+        let has_cart = !cart_ptr.is_null();
+        if TLB {
+            let cur_v2s_gen = (tlb_gen << 32) | u64::from(dirty.code_epoch());
+            if *ic_v2s_gen != cur_v2s_gen {
+                ic_v2s_vpage.fill(u64::MAX);
+                *ic_v2s_gen = cur_v2s_gen;
+            }
+        }
+
+        macro_rules! resolve_ram {
+            ($addr:expr, $align_mask:expr, $size:expr, $is_write:expr, $vp:expr, $pp:expr) => {{
+                let a: u64 = $addr;
+                let rel = a.wrapping_sub(0xFFFF_FFFF_8000_0000);
+                let masked = rel & !0x2000_0000;
+                if (masked & (oob_mask | $align_mask)) == 0 {
+                    masked as usize
+                } else if TLB {
+                    if (a & (!0xFFF | $align_mask)) == $vp {
+                        $pp | (a as usize & 0xFFF)
+                    } else {
+                        let p = resolve_tlb_ram(
+                            if tlb_ptr.is_null() { None } else { Some(unsafe { &*tlb_ptr }) },
+                            a,
+                            $align_mask,
+                            $size,
+                            $is_write,
+                            ram_len,
+                        );
+                        if p == u32::MAX {
+                            break;
+                        }
+                        let p = p as usize;
+                        $vp = a & !0xFFF;
+                        $pp = p & !0xFFF;
+                        p
+                    }
+                } else {
+                    break;
+                }
+            }};
+        }
+
+        macro_rules! resolve_ram_ld_rel {
+            ($rel:expr, $align_mask:expr, $size:expr) => {{
+                let rel: u64 = $rel;
+                let p = if (rel & (kseg_mask | $align_mask)) == 0 {
+                    (rel as usize) & !0x2000_0000
+                } else if TLB {
+                    let a = rel.wrapping_sub(0x8000_0000);
+                    let key = a & (!0xFFF | $align_mask);
+                    if key == ld_vpage {
+                        ld_ppage | (a as usize & 0xFFF)
+                    } else {
+                        let p = resolve_tlb_ram(
+                            if tlb_ptr.is_null() { None } else { Some(unsafe { &*tlb_ptr }) },
+                            a,
+                            $align_mask,
+                            $size,
+                            false,
+                            ram_len,
+                        );
+                        if p == u32::MAX {
+                            break;
+                        }
+                        let p = p as usize;
+                        ld_vpage = a & !0xFFF;
+                        ld_ppage = p & !0xFFF;
+                        p
+                    }
+                } else {
+                    break;
+                };
+                if RDP_GUARD
+                    && ((p.wrapping_sub(rdp_c_lo) < rdp_c_len)
+                        | (p.wrapping_sub(rdp_z_lo) < rdp_z_len))
+                {
+                    break;
+                }
+                p
+            }};
+        }
+
+        macro_rules! resolve_ram_ld {
+            ($addr:expr, $align_mask:expr, $size:expr) => {{
+                resolve_ram_ld_rel!(($addr).wrapping_sub(0xFFFF_FFFF_8000_0000), $align_mask, $size)
+            }};
+        }
+
+        macro_rules! resolve_ram_st_rel {
+            ($rel:expr, $align_mask:expr, $size:expr) => {{
+                let rel: u64 = $rel;
+                if (rel & (kseg_mask | $align_mask)) == 0 {
+                    (rel as usize) & !0x2000_0000
+                } else if TLB {
+                    let a = rel.wrapping_sub(0x8000_0000);
+                    let key = a & (!0xFFF | $align_mask);
+                    if key == st_vpage {
+                        st_ppage | (a as usize & 0xFFF)
+                    } else {
+                        let p = resolve_tlb_ram(
+                            if tlb_ptr.is_null() { None } else { Some(unsafe { &*tlb_ptr }) },
+                            a,
+                            $align_mask,
+                            $size,
+                            true,
+                            ram_len,
+                        );
+                        if p == u32::MAX {
+                            break;
+                        }
+                        let p = p as usize;
+                        st_vpage = a & !0xFFF;
+                        st_ppage = p & !0xFFF;
+                        p
+                    }
+                } else {
+                    break;
+                }
+            }};
+        }
+
+        macro_rules! commit_ram_st {
+            ($p:expr, $size_tag:expr, $val:expr, $write_op:expr) => {{
+                let p = $p;
+                if unsafe { *safe_map_ptr.add(p >> 12) } != 0 {
+                    $write_op;
+                } else if !ram_burst_store_slow(slow_ctx, p, $val, $size_tag) {
+                    break;
+                }
+                last_store_done = done + 1;
+            }};
+        }
+
+        if RSP_CHUNKED {
+            let rsp_r = unsafe { &*rsp_ptr };
+            let dma_rem = rsp_r.dma_remaining();
+            let dma_cap = if dma_rem > 1 { max_steps.min(dma_rem - 1) } else { max_steps };
+            if rsp_chunk_end + 24 <= dma_cap && rsp_chunk_end < 96 {
+                let ran = ram_burst_rsp_lead(slow_ctx, rsp_cache.unwrap(), dma_cap.min(768), rsp_chunk_end);
+                if ran > 0 {
+                    rsp_chunk_end = ran;
+                    rsp_mode = 2;
+                }
+            }
+        }
+
+        loop {
+        while done < rsp_chunk_end {
+            let rsp_instr = if RSP && !rsp_halted {
+                let instr = unsafe { (*rsp_ptr).fetch_pc() };
+                if !rsp::Rsp::instr_quiet_no_dpc(instr) {
+                    break;
+                }
+                instr
+            } else {
+                0
+            };
+            let raw = if (pc & (!0xFFF | 3)) == pc_ic_vpage {
+                unsafe { *pc_page_ptr.add((pc as usize >> 2) & 1023) }
+            } else {
+                let vp = pc & (!0xFFF | 3);
+                let h = pages::ICache::v2s_slot(pc);
+                if TLB && ic_v2s_vpage[h] == vp {
+                    let packed = ic_v2s_pp_slot[h];
+                    let pp = (packed >> 16) as usize;
+                    if RDP_GUARD
+                        && ((rdp_c_len != 0 && pp < rdp_c_lo + rdp_c_len && rdp_c_lo < pp + 4096)
+                            || (rdp_z_len != 0 && pp < rdp_z_lo + rdp_z_len && rdp_z_lo < pp + 4096))
+                    {
+                        break;
+                    }
+                    let slot = (packed & 0xFFFF) as usize & (pages::ICACHE_SLOTS - 1);
+                    pc_page_ptr = ic_pages[slot].as_ptr();
+                    pc_ic_vpage = vp;
+                    ic_pages[slot][(pc as usize >> 2) & 1023]
+                } else {
+                    let p_pc = resolve_ram!(pc, 3, 4, false, pc_vpage, pc_ppage);
+                    let pp = p_pc & !0xFFF;
+                    let pg = p_pc >> 12;
+                    if RDP_GUARD
+                        && ((rdp_c_len != 0 && pp < rdp_c_lo + rdp_c_len && rdp_c_lo < pp + 4096)
+                            || (rdp_z_len != 0 && pp < rdp_z_lo + rdp_z_len && rdp_z_lo < pp + 4096))
+                    {
+                        break;
+                    }
+                    if pp + 4096 <= ram_len && pg < pages::MAX_CODE_PAGES {
+                        let (slot, refilled) = pages::ICache::ensure_page(
+                            ic_p2s,
+                            ic_s2p,
+                            ic_next,
+                            ic_pages,
+                            ic_v2s_vpage,
+                            pg,
+                            unsafe { core::slice::from_raw_parts(ram4_ptr, wlen) },
+                            dirty,
+                        );
+                        if refilled {
+                            if pg < vr4300_jit::SAFE_MAP_PAGES {
+                                unsafe {
+                                    *safe_map_ptr.add(pg) = 0;
+                                }
+                            }
+                            if TLB {
+                                *ic_v2s_gen = (tlb_gen << 32) | u64::from(dirty.code_epoch());
+                            }
+                        }
+                        if TLB {
+                            ic_v2s_vpage[h] = vp;
+                            ic_v2s_pp_slot[h] = ((pp as u64) << 16) | (slot as u64);
+                        }
+                        pc_page_ptr = ic_pages[slot].as_ptr();
+                        pc_ic_vpage = vp;
+                        ic_pages[slot][(pc as usize >> 2) & 1023]
+                    } else {
+                        pages::decode_vr4300(u32::from_be_bytes(unsafe { *ram4_ptr.add(p_pc >> 2) }))
+                    }
+                }
+            };
+            let lo_w = raw as u32;
+            let tag = lo_w & 0xFF;
+            let mut delay = next_pc;
+            let mut next = delay.wrapping_add(4);
+            let mut is_branch = false;
+
+            if tag != 0 {
+                let a = ((lo_w >> 8) & 31) as usize;
+                let b = ((lo_w >> 16) & 31) as usize;
+                let c = ((lo_w >> 24) & 31) as usize;
+                let imm = (raw >> 32) as u32;
+
+                match tag {
+                1 => {
+                    // LW (a != 0 guaranteed by decode_vr4300)
+                    let p = resolve_ram_ld_rel!(gpr[b].wrapping_add(u64::from(imm)), 3, 4);
+                    gpr[a] = u32::from_be_bytes(unsafe {
+                        *(ram_ptr.add(p) as *const [u8; 4])
+                    }) as i32 as i64 as u64;
+                }
+                2 => {
+                    // SW
+                    let p = resolve_ram_st_rel!(gpr[b].wrapping_add(u64::from(imm)), 3, 4);
+                    let v = gpr[a] as u32;
+                    commit_ram_st!(p, 2, u64::from(v), {
+                        unsafe {
+                            *(ram_ptr.add(p) as *mut [u8; 4]) = v.to_be_bytes();
+                        }
+                    });
+                }
+                3 => gpr[a] = ((gpr[b] as i32).wrapping_add(imm as i32)) as i64 as u64, // ADDIU
+                4 => gpr[a] = ((gpr[b] as i32).wrapping_add(gpr[c] as i32)) as i64 as u64, // ADDU
+                5 => gpr[a] = imm as i32 as i64 as u64, // LUI
+                6 => gpr[a] = gpr[b] | u64::from(imm), // ORI
+                7 => gpr[a] = gpr[b] | gpr[c], // OR
+                8 => gpr[a] = ((gpr[b] as i32) << c) as i64 as u64, // SLL
+                9 => gpr[a] = ((gpr[b] as u32) >> c) as i32 as i64 as u64, // SRL
+                10 => gpr[a] = sext32(((gpr[b] as i64) >> c) as u64), // SRA
+                11 => gpr[a] = gpr[b] & u64::from(imm), // ANDI
+                12 => gpr[a] = gpr[b] & gpr[c], // AND
+                13 => gpr[a] = ((gpr[b] as i32).wrapping_sub(gpr[c] as i32)) as i64 as u64, // SUBU
+                14 => gpr[a] = ((gpr[b] as i64) < (gpr[c] as i64)) as u64, // SLT
+                15 => gpr[a] = (gpr[b] < gpr[c]) as u64, // SLTU
+                16 => gpr[a] = ((gpr[b] as i64) < (imm as i32 as i64)) as u64, // SLTI
+                17 => gpr[a] = (gpr[b] < (imm as i32 as i64 as u64)) as u64, // SLTIU
+                18 => {
+                    // LHU
+                    let p = resolve_ram_ld_rel!(gpr[b].wrapping_add(u64::from(imm)), 1, 2);
+                    gpr[a] = u16::from_be_bytes(unsafe {
+                        *(ram_ptr.add(p) as *const [u8; 2])
+                    }) as u64;
+                }
+                19 => {
+                    // LH
+                    let p = resolve_ram_ld_rel!(gpr[b].wrapping_add(u64::from(imm)), 1, 2);
+                    gpr[a] = u16::from_be_bytes(unsafe {
+                        *(ram_ptr.add(p) as *const [u8; 2])
+                    }) as i16 as i64 as u64;
+                }
+                20 => {
+                    // LBU
+                    let p = resolve_ram_ld_rel!(gpr[b].wrapping_add(u64::from(imm)), 0, 1);
+                    gpr[a] = unsafe { *ram_ptr.add(p) } as u64;
+                }
+                21 => {
+                    // LB
+                    let p = resolve_ram_ld_rel!(gpr[b].wrapping_add(u64::from(imm)), 0, 1);
+                    gpr[a] = unsafe { *ram_ptr.add(p) } as i8 as i64 as u64;
+                }
+                22 => {
+                    // SH
+                    let p = resolve_ram_st_rel!(gpr[b].wrapping_add(u64::from(imm)), 1, 2);
+                    let v = gpr[a] as u16;
+                    commit_ram_st!(p, 1, u64::from(v), {
+                        unsafe {
+                            *(ram_ptr.add(p) as *mut [u8; 2]) = v.to_be_bytes();
+                        }
+                    });
+                }
+                23 => {
+                    // SB
+                    let p = resolve_ram_st_rel!(gpr[b].wrapping_add(u64::from(imm)), 0, 1);
+                    let v = gpr[a] as u8;
+                    commit_ram_st!(p, 0, u64::from(v), {
+                        unsafe {
+                            *ram_ptr.add(p) = v;
+                        }
+                    });
+                }
+                24 => {
+                    // LWU
+                    let p = resolve_ram_ld_rel!(gpr[b].wrapping_add(u64::from(imm)), 3, 4);
+                    gpr[a] = u32::from_be_bytes(unsafe {
+                        *(ram_ptr.add(p) as *const [u8; 4])
+                    }) as u64;
+                }
+                25 => {
+                    // LD
+                    let p = resolve_ram_ld_rel!(gpr[b].wrapping_add(u64::from(imm)), 7, 8);
+                    gpr[a] = u64::from_be_bytes(unsafe {
+                        *(ram_ptr.add(p) as *const [u8; 8])
+                    });
+                }
+                26 => {
+                    // SD
+                    let p = resolve_ram_st_rel!(gpr[b].wrapping_add(u64::from(imm)), 7, 8);
+                    let v = gpr[a];
+                    commit_ram_st!(p, 3, v, {
+                        unsafe {
+                            *(ram_ptr.add(p) as *mut [u8; 8]) = v.to_be_bytes();
+                        }
+                    });
+                }
+                27 if fpu_ok => {
+                    // LWC1
+                    let p = resolve_ram_ld_rel!(gpr[b].wrapping_add(u64::from(imm)), 3, 4);
+                    let v = u32::from_be_bytes(unsafe { *(ram_ptr.add(p) as *const [u8; 4]) });
+                    unsafe { (*fpu_ptr).write_f32(a, v, fpu_fr) };
+                    last_store_done = done + 1;
+                }
+                28 if fpu_ok => {
+                    // SWC1
+                    let p = resolve_ram_st_rel!(gpr[b].wrapping_add(u64::from(imm)), 3, 4);
+                    let v = unsafe { (*fpu_ptr).read_f32(a, fpu_fr) };
+                    commit_ram_st!(p, 2, u64::from(v), {
+                        unsafe {
+                            *(ram_ptr.add(p) as *mut [u8; 4]) = v.to_be_bytes();
+                        }
+                    });
+                }
+                29 if fpu_ok => {
+                    // LDC1
+                    let p = resolve_ram_ld_rel!(gpr[b].wrapping_add(u64::from(imm)), 7, 8);
+                    let v = u64::from_be_bytes(unsafe { *(ram_ptr.add(p) as *const [u8; 8]) });
+                    unsafe { (*fpu_ptr).write_f64(a, v, fpu_fr) };
+                    last_store_done = done + 1;
+                }
+                30 if fpu_ok => {
+                    // SDC1
+                    let p = resolve_ram_st_rel!(gpr[b].wrapping_add(u64::from(imm)), 7, 8);
+                    let v = unsafe { (*fpu_ptr).read_f64(a, fpu_fr) };
+                    commit_ram_st!(p, 3, v, {
+                        unsafe {
+                            *(ram_ptr.add(p) as *mut [u8; 8]) = v.to_be_bytes();
+                        }
+                    });
+                }
+                31 if fpu_ok => {
+                    if !unsafe { (*fpu_ptr).exec_op_burst(imm, fpu_fr) } {
+                        break;
+                    }
+                    last_store_done = done + 1;
+                }
+                32 if fpu_ok => {
+                    let fpu = unsafe { &mut *fpu_ptr };
+                    match b {
+                        0 => if a != 0 { gpr[a] = fpu.mfc1(c, fpu_fr); }
+                        1 => if a != 0 { gpr[a] = fpu.dmfc1(c, fpu_fr); }
+                        2 => if a != 0 { gpr[a] = sext32(u64::from(fpu.cfc1(c))); }
+                        4 => fpu.mtc1(c, gpr[a], fpu_fr),
+                        5 => fpu.dmtc1(c, gpr[a], fpu_fr),
+                        _ => {
+                            let old_fcsr = fpu.fcsr;
+                            fpu.ctc1(c, gpr[a] as u32);
+                            if fpu.exception_pending() {
+                                fpu.fcsr = old_fcsr;
+                                break;
+                            }
+                        }
+                    }
+                    last_store_done = done + 1;
+                }
+                33 => gpr[a] = ((gpr[c] as i32) << (gpr[b] as u32 & 31)) as i64 as u64, // SLLV
+                34 => gpr[a] = ((gpr[c] as u32) >> (gpr[b] as u32 & 31)) as i32 as i64 as u64, // SRLV
+                35 => gpr[a] = sext32(((gpr[c] as i64) >> (gpr[b] & 31)) as u64), // SRAV
+                36 => gpr[a] = gpr[b] ^ gpr[c], // XOR
+                37 => gpr[a] = gpr[b] ^ u64::from(imm), // XORI
+                38 => gpr[a] = !(gpr[b] | gpr[c]), // NOR
+                39 => gpr[a] = lo, // MFLO
+                40 => gpr[a] = hi, // MFHI
+                41 => {
+                    lo = gpr[b];
+                    last_store_done = done + 1;
+                } // MTLO
+                42 => {
+                    hi = gpr[b];
+                    last_store_done = done + 1;
+                } // MTHI
+                43 => {
+                    let (h, l) = muldiv(imm, gpr[b], gpr[c]);
+                    hi = h;
+                    lo = l;
+                    last_store_done = done + 1;
+                } // MULT..DDIVU
+                44 => {
+                    let Some(v) = (gpr[b] as i32).checked_add(gpr[c] as i32) else {
+                        break;
+                    };
+                    if a != 0 {
+                        gpr[a] = v as i64 as u64;
+                    }
+                } // ADD
+                45 => {
+                    let Some(v) = (gpr[b] as i32).checked_sub(gpr[c] as i32) else {
+                        break;
+                    };
+                    if a != 0 {
+                        gpr[a] = v as i64 as u64;
+                    }
+                } // SUB
+                46 => {
+                    let Some(v) = (gpr[b] as i32).checked_add(imm as i32) else {
+                        break;
+                    };
+                    if a != 0 {
+                        gpr[a] = v as i64 as u64;
+                    }
+                } // ADDI
+                47 => gpr[a] = gpr[b].wrapping_add(gpr[c]), // DADDU
+                48 => gpr[a] = gpr[b].wrapping_sub(gpr[c]), // DSUBU
+                49 => gpr[a] = gpr[b].wrapping_add(imm as i32 as i64 as u64), // DADDIU
+                50 => {
+                    let Some(v) = (gpr[b] as i64).checked_add(gpr[c] as i64) else {
+                        break;
+                    };
+                    if a != 0 {
+                        gpr[a] = v as u64;
+                    }
+                } // DADD
+                51 => {
+                    let Some(v) = (gpr[b] as i64).checked_sub(gpr[c] as i64) else {
+                        break;
+                    };
+                    if a != 0 {
+                        gpr[a] = v as u64;
+                    }
+                } // DSUB
+                52 => gpr[a] = gpr[b] << c, // DSLL
+                53 => gpr[a] = gpr[b] >> c, // DSRL
+                54 => gpr[a] = ((gpr[b] as i64) >> c) as u64, // DSRA
+                55 => gpr[a] = gpr[b] << (c + 32), // DSLL32
+                56 => gpr[a] = gpr[b] >> (c + 32), // DSRL32
+                57 => gpr[a] = ((gpr[b] as i64) >> (c + 32)) as u64, // DSRA32
+                58 => gpr[a] = gpr[c] << (gpr[b] & 63), // DSLLV
+                59 => gpr[a] = gpr[c] >> (gpr[b] & 63), // DSRLV
+                60 => gpr[a] = ((gpr[c] as i64) >> (gpr[b] & 63)) as u64, // DSRAV
+                61 if has_cart => {} // CACHE
+                62 => {
+                    if gpr[b] == gpr[a] {
+                        next = delay.wrapping_add(imm as i32 as i64 as u64);
+                    }
+                    is_branch = true;
+                } // BEQ
+                63 => {
+                    if gpr[b] != gpr[a] {
+                        next = delay.wrapping_add(imm as i32 as i64 as u64);
+                    }
+                    is_branch = true;
+                } // BNE
+                64 => {
+                    next = (delay & !0x0FFF_FFFF) | u64::from(imm);
+                    is_branch = true;
+                    gpr[31] = pc.wrapping_add(8);
+                } // JAL
+                65 => {
+                    next = gpr[b];
+                    is_branch = true;
+                } // JR
+                66 => {
+                    next = (delay & !0x0FFF_FFFF) | u64::from(imm);
+                    is_branch = true;
+                } // J
+                67 => {
+                    next = gpr[b];
+                    is_branch = true;
+                    if a != 0 {
+                        gpr[a] = pc.wrapping_add(8);
+                    }
+                } // JALR
+                68 => {
+                    if (gpr[b] as i64) <= 0 {
+                        next = delay.wrapping_add(imm as i32 as i64 as u64);
+                    }
+                    is_branch = true;
+                } // BLEZ
+                69 => {
+                    if (gpr[b] as i64) > 0 {
+                        next = delay.wrapping_add(imm as i32 as i64 as u64);
+                    }
+                    is_branch = true;
+                } // BGTZ
+                70 => {
+                    if gpr[b] == gpr[a] {
+                        next = delay.wrapping_add(imm as i32 as i64 as u64);
+                        is_branch = true;
+                    } else {
+                        delay = next;
+                        next = delay.wrapping_add(4);
+                    }
+                } // BEQL
+                71 => {
+                    if gpr[b] != gpr[a] {
+                        next = delay.wrapping_add(imm as i32 as i64 as u64);
+                        is_branch = true;
+                    } else {
+                        delay = next;
+                        next = delay.wrapping_add(4);
+                    }
+                } // BNEL
+                72 => {
+                    if (gpr[b] as i64) <= 0 {
+                        next = delay.wrapping_add(imm as i32 as i64 as u64);
+                        is_branch = true;
+                    } else {
+                        delay = next;
+                        next = delay.wrapping_add(4);
+                    }
+                } // BLEZL
+                73 => {
+                    if (gpr[b] as i64) > 0 {
+                        next = delay.wrapping_add(imm as i32 as i64 as u64);
+                        is_branch = true;
+                    } else {
+                        delay = next;
+                        next = delay.wrapping_add(4);
+                    }
+                } // BGTZL
+                74 => {
+                    if (gpr[b] as i64 >= 0) == (c & 1 == 1) {
+                        next = delay.wrapping_add(imm as i32 as i64 as u64);
+                        is_branch = true;
+                    } else if c & 2 != 0 {
+                        delay = next;
+                        next = delay.wrapping_add(4);
+                    } else {
+                        is_branch = true;
+                    }
+                    if c & 16 != 0 {
+                        gpr[31] = pc.wrapping_add(8);
+                    }
+                } // REGIMM
+                75 if fpu_ok => {
+                    let taken = unsafe { (*fpu_ptr).condition() } == (a & 1 != 0);
+                    if taken {
+                        next = delay.wrapping_add(imm as i32 as i64 as u64);
+                        is_branch = true;
+                    } else if a & 2 != 0 {
+                        delay = next;
+                        next = delay.wrapping_add(4);
+                    } else {
+                        is_branch = true;
+                    }
+                    last_store_done = done + 1;
+                } // BC1*
+                76 if has_cart => {
+                    if c == 0 {
+                        let v = ram_burst_cop0_mfc0(slow_ctx, b, done);
+                        if v == u64::MAX {
+                            break;
+                        }
+                        if a != 0 {
+                            gpr[a] = sext32(v);
+                        }
+                        if b == 9 {
+                            last_store_done = done + 1;
+                        }
+                    } else {
+                        let r = ram_burst_cop0_mut(slow_ctx, gpr[a], b, c, done, in_delay, TLB);
+                        if r == 0 {
+                            break;
+                        }
+                        if r != 1 {
+                            delay = r;
+                            next = r.wrapping_add(4);
+                        }
+                        last_store_done = done + 1;
+                    }
+                }
+                77 => {
+                    // LWL
+                    let addr = gpr[b].wrapping_add(imm as i32 as i64 as u64);
+                    let p = resolve_ram_ld!(addr & !3, 3, 4);
+                    if a != 0 {
+                        let m = u32::from_be_bytes(unsafe { *(ram_ptr.add(p) as *const [u8; 4]) });
+                        gpr[a] = lwl(gpr[a], m, addr as u32 & 3);
+                    }
+                }
+                78 => {
+                    // LWR
+                    let addr = gpr[b].wrapping_add(imm as i32 as i64 as u64);
+                    let p = resolve_ram_ld!(addr & !3, 3, 4);
+                    if a != 0 {
+                        let m = u32::from_be_bytes(unsafe { *(ram_ptr.add(p) as *const [u8; 4]) });
+                        gpr[a] = lwr(gpr[a], m, addr as u32 & 3);
+                    }
+                }
+                79 => {
+                    // SWL
+                    let addr = gpr[b].wrapping_add(imm as i32 as i64 as u64);
+                    let p = resolve_ram!(addr & !3, 3, 4, true, st_vpage, st_ppage);
+                    let m = u32::from_be_bytes(unsafe { *(ram_ptr.add(p) as *const [u8; 4]) });
+                    let v = swl(gpr[a], m, addr as u32 & 3);
+                    if unsafe { *safe_map_ptr.add(p >> 12) } != 0 {
+                        unsafe { *(ram_ptr.add(p) as *mut [u8; 4]) = v.to_be_bytes() };
+                    } else if !ram_burst_store_slow(slow_ctx, p, u64::from(v), 2) {
+                        break;
+                    }
+                    last_store_done = done + 1;
+                }
+                80 => {
+                    // SWR
+                    let addr = gpr[b].wrapping_add(imm as i32 as i64 as u64);
+                    let p = resolve_ram!(addr & !3, 3, 4, true, st_vpage, st_ppage);
+                    let m = u32::from_be_bytes(unsafe { *(ram_ptr.add(p) as *const [u8; 4]) });
+                    let v = swr(gpr[a], m, addr as u32 & 3);
+                    if unsafe { *safe_map_ptr.add(p >> 12) } != 0 {
+                        unsafe { *(ram_ptr.add(p) as *mut [u8; 4]) = v.to_be_bytes() };
+                    } else if !ram_burst_store_slow(slow_ctx, p, u64::from(v), 2) {
+                        break;
+                    }
+                    last_store_done = done + 1;
+                }
+                _ => break,
+                }
+            }
+
+            let was_delay = in_delay;
+            prev_pc = pc;
+            pc = delay;
+            next_pc = next;
+            in_delay = is_branch;
+            done += 1;
+            if RSP && !rsp_halted {
+                match unsafe { (*rsp_ptr).exec_quiet_no_dpc(rsp_instr) } {
+                    Ok(()) => rsp_instrs += 1,
+                    Err(rf) => {
+                        rsp_fault = Some((prev_pc, rf));
+                        break;
+                    }
+                }
+            }
+            if was_delay && stop_on_back_branch && pc != skip_idle_pc {
+                let back = prev_pc.wrapping_sub(pc);
+                if back.wrapping_sub(4) <= idle::MAX_BACK_BYTES - 4 {
+                    let loop_len = ((back >> 2) + 1) as u32;
+                    if done < loop_len || last_store_done <= done - loop_len {
+                        stop_outer = true;
+                        break;
+                    }
+                }
+            }
+        }
+            if !RSP_CHUNKED {
+                break;
+            }
+            let cache = rsp_cache.unwrap();
+            if rsp_mode == 2 {
+                rsp_mode = 0;
+                let chunk_done = done - rsp_chunk_start;
+                if done == rsp_chunk_end {
+                    let rsp = unsafe { &mut *rsp_ptr };
+                    rsp.advance_dma_countdown(chunk_done);
+                    rsp_instrs += chunk_done;
+                    rsp_chunk_start = done;
+                    if stop_outer || done >= max_steps {
+                        break;
+                    }
+                    let safe = u32::from(rsp.safe_steps_with(cache));
+                    let dma_rem = rsp.dma_remaining();
+                    if safe > 0 && dma_rem != 1 {
+                        let rem_b = max_steps - done;
+                        let dma_cap = if dma_rem > 1 { rem_b.min(dma_rem - 1) } else { rem_b };
+                        if safe + 24 <= dma_cap && safe < 96 {
+                            let ran = ram_burst_rsp_lead(slow_ctx, cache, dma_cap.min(768), safe);
+                            if ran > 0 {
+                                rsp_chunk_end = done + ran;
+                                rsp_mode = 2;
+                                continue;
+                            }
+                        }
+                        rsp_chunk_end = done + dma_cap.min(safe);
+                        continue;
+                    }
+                    if ram_burst_can_step_nonquiet(slow_ctx, RDP_GUARD) {
+                        rsp_mode = 1;
+                        rsp_chunk_end = done + 1;
+                        continue;
+                    }
+                    break;
+                } else {
+                    ram_burst_rsp_rollback(slow_ctx, cache, chunk_done);
+                    rsp_instrs += chunk_done;
+                    break;
+                }
+            }
+            if rsp_mode == 1 {
+                rsp_mode = 0;
+                if done == rsp_chunk_start {
+                    break;
+                }
+                let rc = ram_burst_step_rsp_nonquiet(slow_ctx, prev_pc, RDP_GUARD, cache);
+                if rc == 0 {
+                    break;
+                }
+                if rc == 1 {
+                    rsp_chunk_start = done;
+                }
+                let debt = done - rsp_chunk_start;
+                if !stop_outer && done < max_steps {
+                    let rsp = unsafe { &*rsp_ptr };
+                    let safe = u32::from(rsp.safe_steps_with(cache));
+                    let dma_rem = rsp.dma_remaining();
+                    let cap = if dma_rem > 1 { safe.min(dma_rem - 1) } else if dma_rem == 1 { 0 } else { safe };
+                    if debt == 0 && safe > 0 && dma_rem != 1 {
+                        let rem_b = max_steps - done;
+                        let dma_cap = if dma_rem > 1 { rem_b.min(dma_rem - 1) } else { rem_b };
+                        if safe + 24 <= dma_cap && safe < 96 {
+                            let ran = ram_burst_rsp_lead(slow_ctx, cache, dma_cap.min(768), safe);
+                            if ran > 0 {
+                                rsp_chunk_end = done + ran;
+                                rsp_mode = 2;
+                                continue;
+                            }
+                        }
+                    }
+                    if cap > debt {
+                        rsp_chunk_end = max_steps.min(rsp_chunk_start.saturating_add(cap));
+                        continue;
+                    }
+                    if debt == 0 && ram_burst_can_step_nonquiet(slow_ctx, RDP_GUARD) {
+                        rsp_mode = 1;
+                        rsp_chunk_end = done + 1;
+                        continue;
+                    }
+                }
+                if debt > 0 {
+                    let rsp = unsafe { &mut *rsp_ptr };
+                    rsp.run_quiet_unchecked_with_cache(u64::from(debt), cache);
+                    rsp_instrs += debt;
+                }
+                break;
+            }
+            let chunk_done = done - rsp_chunk_start;
+            let may_continue = !stop_outer && done == rsp_chunk_end && done < max_steps;
+            if may_continue && chunk_done > 0 {
+                let rsp = unsafe { &mut *rsp_ptr };
+                let ran = rsp.run_quiet_jit_prefer(u64::from(chunk_done), cache) as u32;
+                rsp.advance_dma_countdown(ran);
+                rsp_instrs += ran;
+                rsp_chunk_start += ran;
+                let debt = done - rsp_chunk_start;
+                let safe = u32::from(rsp.safe_steps_with(cache));
+                let dma_rem = rsp.dma_remaining();
+                let cap = if dma_rem > 1 { safe.min(dma_rem - 1) } else if dma_rem == 1 { 0 } else { safe };
+                if debt == 0 && safe > 0 && dma_rem != 1 {
+                    let rem_b = max_steps - done;
+                    let dma_cap = if dma_rem > 1 { rem_b.min(dma_rem - 1) } else { rem_b };
+                    if safe + 24 <= dma_cap && safe < 96 {
+                        let lead = ram_burst_rsp_lead(slow_ctx, cache, dma_cap.min(768), safe);
+                        if lead > 0 {
+                            rsp_chunk_end = done + lead;
+                            rsp_mode = 2;
+                            continue;
+                        }
+                    }
+                }
+                if cap > debt {
+                    rsp_chunk_end = max_steps.min(rsp_chunk_start.saturating_add(cap));
+                    continue;
+                }
+                if debt > 0 {
+                    rsp.run_quiet_unchecked_with_cache(u64::from(debt), cache);
+                    rsp.advance_dma_countdown(debt);
+                    rsp_instrs += debt;
+                    rsp_chunk_start = done;
+                    let safe2 = u32::from(rsp.safe_steps_with(cache));
+                    let dma_rem2 = rsp.dma_remaining();
+                    if safe2 > 0 && dma_rem2 != 1 {
+                        let rem_b = max_steps - done;
+                        let dma_cap2 = if dma_rem2 > 1 { rem_b.min(dma_rem2 - 1) } else { rem_b };
+                        if safe2 + 24 <= dma_cap2 && safe2 < 96 {
+                            let lead = ram_burst_rsp_lead(slow_ctx, cache, dma_cap2.min(768), safe2);
+                            if lead > 0 {
+                                rsp_chunk_end = done + lead;
+                                rsp_mode = 2;
+                                continue;
+                            }
+                        }
+                        rsp_chunk_end = done + dma_cap2.min(safe2);
+                        continue;
+                    }
+                }
+                if ram_burst_can_step_nonquiet(slow_ctx, RDP_GUARD) {
+                    rsp_mode = 1;
+                    rsp_chunk_end = done + 1;
+                    continue;
+                }
+                break;
+            }
+            if chunk_done > 0 {
+                let rsp = unsafe { &mut *rsp_ptr };
+                rsp.run_quiet_unchecked_with_cache(u64::from(chunk_done), cache);
+                rsp.advance_dma_countdown(chunk_done);
+                rsp_instrs += chunk_done;
+                rsp_chunk_start = done;
+            }
+            if stop_outer || done < rsp_chunk_end || done >= max_steps {
+                break;
+            }
+            let rsp = unsafe { &*rsp_ptr };
+            let safe = u32::from(rsp.safe_steps_with(cache));
+            let dma_rem = rsp.dma_remaining();
+            if safe > 0 && dma_rem != 1 {
+                let rem_b = max_steps - done;
+                let dma_cap = if dma_rem > 1 { rem_b.min(dma_rem - 1) } else { rem_b };
+                if safe + 24 <= dma_cap && safe < 96 {
+                    let lead = ram_burst_rsp_lead(slow_ctx, cache, dma_cap.min(768), safe);
+                    if lead > 0 {
+                        rsp_chunk_end = done + lead;
+                        rsp_mode = 2;
+                        continue;
+                    }
+                }
+                rsp_chunk_end = done + dma_cap.min(safe);
+                continue;
+            }
+            if ram_burst_can_step_nonquiet(slow_ctx, RDP_GUARD) {
+                rsp_mode = 1;
+                rsp_chunk_end = done + 1;
+                continue;
+            }
+            break;
+        }
+
+        if TLB {
+            tlb_regs.pc_vpage = pc_vpage;
+            tlb_regs.pc_ppage = pc_ppage;
+            tlb_regs.ld_vpage = ld_vpage;
+            tlb_regs.ld_ppage = ld_ppage;
+            tlb_regs.st_vpage = st_vpage;
+            tlb_regs.st_ppage = st_ppage;
+        }
+        if RSP && done > 0 {
+            unsafe { (*rsp_ptr).advance_dma_countdown(done) };
+        }
+        if RSP_CHUNKED {
+            if let Some(f) = self.burst_slow.rsp_fault_out.take() {
+                rsp_fault = Some(f);
+            }
+        }
+        let _ = (fpu_ptr, tlb_ptr, rsp_ptr, sys_ptr, video_ptr, profile_ptr);
+        if RSP || RSP_CHUNKED {
+            self.profile.rsp_steps += u64::from(rsp_instrs);
+        }
+        // A faulting RSP tick ends its step early (see `finish_rsp_fault_step`).
+        let full = u64::from(done - u32::from(rsp_fault.is_some()));
+        if done > 0 {
+            self.cpu.hi = hi;
+            self.cpu.lo = lo;
+            self.cpu.pc = pc;
+            self.cpu.next_pc = next_pc;
+            self.commit_burst_clocks(full, in_delay);
+        }
+        let fault = rsp_fault.map(|(pc, rf)| self.finish_rsp_fault_step(pc, rf));
+        (u64::from(done), prev_pc, fault)
+    }
+
+    /// [`Cartridge::run_quiet_rsp`] for this machine (see `try_fold_idle_loop`).
+    pub(crate) fn run_quiet_rsp(&mut self, max: u64, dmem_observed: bool) -> rsp::QuietBatch {
+        match (self.cartridge.as_deref_mut(), self.video.as_mut()) {
+            (Some(cart), Some(v)) => cart.run_quiet_rsp(
+                max,
+                dmem_observed,
+                &mut self.ram,
+                &self.dirty,
+                &mut v.state,
+                &mut self.profile,
+                self.profiling,
+            ),
+            _ => rsp::QuietBatch::default(),
+        }
+    }
+
+    /// Finish a step whose CPU instruction (at `pc`) a fast path has retired
+    /// and whose RSP tick then faulted with `rf`, leaving the machine as
+    /// [`Machine::step`] leaves it: the step counts and ticks COP0, the PI
+    /// countdown has moved (it ticks before the RSP), and AI, SI and VI have
+    /// not. The fast paths keep PI from landing within their span.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn finish_rsp_fault_step(&mut self, pc: u64, rf: rsp::RspFault) -> Fault {
+        self.cpu.steps = self.cpu.steps.wrapping_add(1);
+        if let Some(sys) = &mut self.system {
+            if self.cartridge.is_some() {
+                sys.tick_one();
+            } else {
+                sys.tick(self.cpu.steps);
+            }
+        }
+        if let Some(cart) = &mut self.cartridge {
+            debug_assert_ne!(cart.state.remaining, 1, "PI would land on a fast-path step");
+            if cart.state.remaining > 0 {
+                cart.state.remaining -= 1;
+            }
+            debug_assert_ne!(
+                cart.flash.busy_steps, 1,
+                "FlashRAM would finish on a fast-path step"
+            );
+            if cart.flash.busy_steps > 0 {
+                cart.flash.busy_steps -= 1;
+            }
+        }
+        self.rsp_fault = Some(rf);
+        let f = rsp_fault_to_fault(rf, pc);
+        self.halt(f);
+        f
+    }
+
+    /// Execute one instruction. A fault leaves registers, RAM and pc untouched,
+    /// except a video scanout halt, raised after the instruction that brought
+    /// the beam to the window's end has committed.
+    ///
+    /// On a system machine, a step that finds an enabled interrupt pending
+    /// enters the exception vector instead and executes nothing; the handler's
+    /// first instruction runs on the next step.
+    pub fn step(&mut self) -> Result<(), Fault> {
+        let sync = self.step_for_parallel()?;
+        debug_assert!(!sync, "Trap::RdpSyncBarrier in synchronous Machine::step");
+        Ok(())
+    }
+
+    /// Execute one step for [`Machine::rdp_step_chunk`]. Returns `Ok(true)` if the instruction
+    /// hit `Trap::RdpSyncBarrier` without mutating state (caller must sync workers and retry).
+    fn step_for_parallel(&mut self) -> Result<bool, Fault> {
+        if self.fault.is_some() {
+            return Err(Fault::Halted);
+        }
+        if let Some(sys) = &mut self.system {
+            if sys.interrupt_pending() {
+                let vector = sys.enter(cop0::EXC_INTERRUPT, self.cpu.pc);
+                self.jump_to(vector);
+                return Ok(false);
+            }
+        }
+        let (code, refill) = match self.exec() {
+            Ok(()) => return Ok(false),
+            Err(Trap::RdpSyncBarrier) => return Ok(true),
+            Err(Trap::Fault(Fault::Overflow { .. })) if self.system.is_some() => {
+                (cop0::EXC_OVERFLOW, false)
+            }
+            Err(Trap::Exception(code)) => (code, false),
+            Err(Trap::TlbRefill(code)) => (code, true),
+            Err(Trap::Fault(f)) => {
+                self.halt(f);
+                return Err(f);
+            }
+        };
+        // A synchronous exception: nothing the instruction would have written
+        // has changed. It still occupies its slot on the clock.
+        let sys = self
+            .system
+            .as_mut()
+            .expect("exceptions need system control");
+        let pc = self.cpu.pc;
+        let vector = if refill {
+            sys.enter_tlb(code, pc, true)
+        } else {
+            sys.enter(code, pc)
+        };
+        self.cpu.steps = self.cpu.steps.wrapping_add(1);
+        if self.cartridge.is_some() {
+            sys.tick_one();
+        } else {
+            sys.tick(self.cpu.steps);
+        }
+        if let Some(v) = &mut self.video {
+            if let Err(f) = clock_devices(
+                v,
+                &mut self.cartridge,
+                &mut self.serial,
+                sys,
+                &mut self.ram,
+                &self.dirty,
+                &mut self.frame_done,
+                &mut self.profile,
+                self.profiling,
+                &mut self.rsp_fault,
+                pc,
+            ) {
+                self.halt(f);
+                return Err(f);
+            }
+        }
+        self.jump_to(vector);
+        Ok(false)
+    }
+
+    /// Stop with `f`. On a video machine, a guest load from a device register
+    /// it does not read back is explained here (stores and scanouts already were).
+    fn halt(&mut self, f: Fault) {
+        self.fault = Some(f);
+        if let (Some(v), Fault::Unmapped { addr, .. }) = (&mut self.video, f) {
+            let phys = addr as u32 & 0x1FFF_FFFF;
+            if v.unsupported.is_none() && sext32(addr) == addr && Video::decodes(phys) {
+                v.unsupported = Some(Unsupported::Read { addr: phys });
+            }
+        }
+    }
+
+    fn jump_to(&mut self, target: u64) {
+        self.cpu.pc = target;
+        self.cpu.next_pc = target.wrapping_add(4);
+    }
+
+    /// SYSCALL or BREAK: an exception on a system machine, otherwise a halt.
+    fn exception(&self, code: u32, unimpl: Fault) -> Trap {
+        match self.system {
+            Some(_) => Trap::Exception(code),
+            None => Trap::Fault(unimpl),
+        }
+    }
+
+    #[inline(always)]
+    fn ram_offset(&self, addr: u64, align_mask: u64, size: usize) -> Option<usize> {
+        let rel = addr.wrapping_sub(0xFFFF_FFFF_8000_0000);
+        if rel < 0x4000_0000 && (rel & align_mask) == 0 {
+            let p = (rel as usize) & 0x1FFF_FFFF;
+            if p + size <= self.ram.len() {
+                return Some(p);
+            }
+        }
+        None
+    }
+
+    fn load_fast(&mut self, addr: u64, size: u32) -> Result<u64, Trap> {
+        let rel = addr.wrapping_sub(0xFFFF_FFFF_8000_0000);
+        if rel < 0x4000_0000 && (rel & (size as u64 - 1)) == 0 {
+            let p = (rel as usize) & 0x1FFF_FFFF;
+            if p + size as usize <= self.ram.len() {
+                if self.rdp_guard_overlaps(p, size as usize) {
+                    return Err(Trap::RdpSyncBarrier);
+                }
+                return Ok(match size {
+                    1 => self.ram[p] as u64,
+                    2 => u16::from_be_bytes([self.ram[p], self.ram[p + 1]]) as u64,
+                    4 => u32::from_be_bytes(self.ram[p..p + 4].try_into().unwrap()) as u64,
+                    _ => u64::from_be_bytes(self.ram[p..p + 8].try_into().unwrap()),
+                });
+            }
+        }
+        self.load_data_slow(addr, size)
+    }
+
+    fn store_fast(&mut self, addr: u64, size: u32, v: u64) -> Result<(), Trap> {
+        let rel = addr.wrapping_sub(0xFFFF_FFFF_8000_0000);
+        if rel < 0x4000_0000 && (rel & (size as u64 - 1)) == 0 {
+            let p = (rel as usize) & 0x1FFF_FFFF;
+            if p + size as usize <= self.ram.len() {
+                if self.rdp_guard_overlaps(p, size as usize) {
+                    return Err(Trap::RdpSyncBarrier);
+                }
+                match size {
+                    1 => self.ram[p] = v as u8,
+                    2 => self.ram[p..p + 2].copy_from_slice(&(v as u16).to_be_bytes()),
+                    4 => self.ram[p..p + 4].copy_from_slice(&(v as u32).to_be_bytes()),
+                    _ => self.ram[p..p + 8].copy_from_slice(&v.to_be_bytes()),
+                }
+                if !self.dirty.mark_byte_if_not_code(p) {
+                    self.icache.sync_step_store(p, if size == 8 { 2 } else { 1 }, &self.ram);
+                }
+                return Ok(());
+            }
+        }
+        self.write_slow(addr, size, v)
+    }
+
+    #[inline(never)]
+    fn fetch_slow(&mut self, pc: u64) -> Result<u32, Trap> {
+        if (pc & 3) == 0 {
+            if let Some(cart) = self.cartridge.as_deref() {
+                let (pc_vpage, pc_ppage) = cart.tlb.pc_burst_page();
+                if pc_vpage == (pc & !0xFFF) {
+                    let p = pc_ppage | (pc as usize & 0xFFF);
+                    if p + 4 <= self.ram.len() {
+                        if self.rdp_guard_overlaps(p, 4) {
+                            return Err(Trap::RdpSyncBarrier);
+                        }
+                        return Ok(u32::from_be_bytes([
+                            self.ram[p],
+                            self.ram[p + 1],
+                            self.ram[p + 2],
+                            self.ram[p + 3],
+                        ]));
+                    }
+                }
+            }
+        }
+        let phys = self.translate_mapped(pc, 4, false)?;
+        if (phys as usize) + 4 <= self.ram.len() && self.rdp_guard_overlaps(phys as usize, 4) {
+            return Err(Trap::RdpSyncBarrier);
+        }
+        Ok(self.read_phys(phys, pc, 4)? as u32)
+    }
+
+    fn exec(&mut self) -> Result<(), Trap> {
+        let pc = self.cpu.pc;
+        // Instruction fetch dominates the interpreter. Load the entire word
+        // directly from current RAM, including self-modifying code. Keep
+        // non-RAM fetches on the same bus as data reads (and TLB on cartridges).
+        let word = match self.ram_offset(pc, 3, 4) {
+            Some(p) => {
+                if self.rdp_guard_overlaps(p, 4) {
+                    return Err(Trap::RdpSyncBarrier);
+                }
+                u32::from_be_bytes(self.ram[p..p + 4].try_into().unwrap())
+            }
+            None => self.fetch_slow(pc)?,
+        };
+        let (op, rs, rt) = (
+            word >> 26,
+            (word >> 21 & 31) as usize,
+            (word >> 16 & 31) as usize,
+        );
+        let (rd, sa, funct) = ((word >> 11 & 31) as usize, word >> 6 & 31, word & 63);
+        let imm = word as u16;
+        let simm = imm as i16 as i64 as u64;
+        let (s, t) = (self.cpu.gpr[rs], self.cpu.gpr[rt]);
+        let delay = self.cpu.next_pc;
+        let mut next = delay.wrapping_add(4);
+        let mut annul = false;
+        let mut wb_reg: usize = 0;
+        let mut wb_val: u64 = 0;
+        let mut sys_op: Option<SysOp> = None;
+        match op {
+            0 => match funct {
+                0 => {
+                    wb_reg = rd;
+                    wb_val = sext32(t << sa);
+                } // SLL (and NOP)
+                2 => {
+                    wb_reg = rd;
+                    wb_val = sext32((t as u32 >> sa) as u64);
+                } // SRL
+                3 => {
+                    wb_reg = rd;
+                    wb_val = sext32(((t as i64) >> sa) as u64);
+                } // SRA
+                4 => {
+                    wb_reg = rd;
+                    wb_val = sext32(t << (s & 31));
+                } // SLLV
+                6 => {
+                    wb_reg = rd;
+                    wb_val = sext32((t as u32 >> (s & 31)) as u64);
+                } // SRLV
+                7 => {
+                    wb_reg = rd;
+                    wb_val = sext32(((t as i64) >> (s & 31)) as u64);
+                } // SRAV
+                8 => next = s, // JR
+                9 => {
+                    next = s;
+                    wb_reg = rd;
+                    wb_val = pc.wrapping_add(8);
+                } // JALR
+                12 => {
+                    return Err(
+                        self.exception(cop0::EXC_SYSCALL, Fault::Unimplemented { pc, word })
+                    )
+                } // SYSCALL
+                13 => {
+                    return Err(self.exception(cop0::EXC_BREAK, Fault::Unimplemented { pc, word }))
+                } // BREAK
+                15 if word == 15 => {} // SYNC, all CPU accesses are ordered
+                16 => {
+                    wb_reg = rd;
+                    wb_val = self.cpu.hi;
+                } // MFHI
+                17 => self.cpu.hi = s, // MTHI
+                18 => {
+                    wb_reg = rd;
+                    wb_val = self.cpu.lo;
+                } // MFLO
+                19 => self.cpu.lo = s, // MTLO
+                20 => {
+                    wb_reg = rd;
+                    wb_val = t << (s & 63);
+                } // DSLLV
+                22 => {
+                    wb_reg = rd;
+                    wb_val = t >> (s & 63);
+                } // DSRLV
+                23 => {
+                    wb_reg = rd;
+                    wb_val = ((t as i64) >> (s & 63)) as u64;
+                } // DSRAV
+                24..=31 => {
+                    let (hi, lo) = muldiv(funct, s, t);
+                    self.cpu.hi = hi;
+                    self.cpu.lo = lo;
+                } // MULT..DDIVU
+                32 => {
+                    let v = (s as i32)
+                        .checked_add(t as i32)
+                        .ok_or(Fault::Overflow { pc })?;
+                    wb_reg = rd;
+                    wb_val = v as i64 as u64;
+                } // ADD
+                33 => {
+                    wb_reg = rd;
+                    wb_val = sext32(s.wrapping_add(t));
+                } // ADDU
+                34 => {
+                    let v = (s as i32)
+                        .checked_sub(t as i32)
+                        .ok_or(Fault::Overflow { pc })?;
+                    wb_reg = rd;
+                    wb_val = v as i64 as u64;
+                } // SUB
+                35 => {
+                    wb_reg = rd;
+                    wb_val = sext32(s.wrapping_sub(t));
+                } // SUBU
+                36 => {
+                    wb_reg = rd;
+                    wb_val = s & t;
+                } // AND
+                37 => {
+                    wb_reg = rd;
+                    wb_val = s | t;
+                } // OR
+                38 => {
+                    wb_reg = rd;
+                    wb_val = s ^ t;
+                } // XOR
+                39 => {
+                    wb_reg = rd;
+                    wb_val = !(s | t);
+                } // NOR
+                42 => {
+                    wb_reg = rd;
+                    wb_val = ((s as i64) < (t as i64)) as u64;
+                } // SLT
+                43 => {
+                    wb_reg = rd;
+                    wb_val = (s < t) as u64;
+                } // SLTU
+                44 => {
+                    let v = (s as i64)
+                        .checked_add(t as i64)
+                        .ok_or(Fault::Overflow { pc })?;
+                    wb_reg = rd;
+                    wb_val = v as u64;
+                } // DADD
+                45 => {
+                    wb_reg = rd;
+                    wb_val = s.wrapping_add(t);
+                } // DADDU
+                46 => {
+                    let v = (s as i64)
+                        .checked_sub(t as i64)
+                        .ok_or(Fault::Overflow { pc })?;
+                    wb_reg = rd;
+                    wb_val = v as u64;
+                } // DSUB
+                47 => {
+                    wb_reg = rd;
+                    wb_val = s.wrapping_sub(t);
+                } // DSUBU
+                56 => {
+                    wb_reg = rd;
+                    wb_val = t << sa;
+                } // DSLL
+                58 => {
+                    wb_reg = rd;
+                    wb_val = t >> sa;
+                } // DSRL
+                59 => {
+                    wb_reg = rd;
+                    wb_val = ((t as i64) >> sa) as u64;
+                } // DSRA
+                48..=52 | 54 => self.exec_trap(pc, word, funct, s, t)?,
+                60 => {
+                    wb_reg = rd;
+                    wb_val = t << (sa + 32);
+                } // DSLL32
+                62 => {
+                    wb_reg = rd;
+                    wb_val = t >> (sa + 32);
+                } // DSRL32
+                63 => {
+                    wb_reg = rd;
+                    wb_val = ((t as i64) >> (sa + 32)) as u64;
+                } // DSRA32
+                _ => return Err(Fault::Unimplemented { pc, word }.into()),
+            },
+            2 | 3 => {
+                next = (delay & !0x0FFF_FFFF) | ((word as u64 & 0x03FF_FFFF) << 2); // J, JAL
+                if op == 3 {
+                    wb_reg = 31;
+                    wb_val = pc.wrapping_add(8);
+                }
+            }
+            // BEQ, BNE, BLEZ, BGTZ and their likely forms (BEQL..BGTZL). A
+            // likely branch that falls through skips (annuls) its delay slot.
+            4..=7 | 20..=23 => {
+                let taken = match op & 3 {
+                    0 => s == t,
+                    1 => s != t,
+                    _ if rt != 0 => return Err(Fault::Unimplemented { pc, word }.into()),
+                    2 => s as i64 <= 0,
+                    _ => s as i64 > 0,
+                };
+                if taken {
+                    next = delay.wrapping_add(simm << 2);
+                } else if op >= 20 {
+                    annul = true;
+                }
+            }
+            // REGIMM: BLTZ, BGEZ, BLTZL, BGEZL and the linking AL/ALL forms.
+            // The link is written whether or not the branch is taken.
+            1 if matches!(rt, 0..=3 | 16..=19) => {
+                if (s as i64 >= 0) == (rt & 1 == 1) {
+                    next = delay.wrapping_add(simm << 2);
+                } else if rt & 2 != 0 {
+                    annul = true;
+                }
+                if rt & 16 != 0 {
+                    wb_reg = 31;
+                    wb_val = pc.wrapping_add(8);
+                }
+            }
+            // REGIMM traps: TGEI, TGEIU, TLTI, TLTIU, TEQI, TNEI
+            1 if matches!(rt, 8..=12 | 14) => self.exec_trap(pc, word, 40 + rt as u32, s, simm)?,
+            8 => {
+                let v = (s as i32)
+                    .checked_add(simm as i32)
+                    .ok_or(Fault::Overflow { pc })?;
+                wb_reg = rt;
+                wb_val = v as i64 as u64;
+            } // ADDI
+            9 => {
+                wb_reg = rt;
+                wb_val = sext32(s.wrapping_add(simm));
+            } // ADDIU
+            10 => {
+                wb_reg = rt;
+                wb_val = ((s as i64) < simm as i64) as u64;
+            } // SLTI
+            11 => {
+                wb_reg = rt;
+                wb_val = (s < simm) as u64;
+            } // SLTIU
+            12 => {
+                wb_reg = rt;
+                wb_val = s & imm as u64;
+            } // ANDI
+            13 => {
+                wb_reg = rt;
+                wb_val = s | imm as u64;
+            } // ORI
+            14 => {
+                wb_reg = rt;
+                wb_val = s ^ imm as u64;
+            } // XORI
+            15 => {
+                wb_reg = rt;
+                wb_val = sext32((imm as u64) << 16);
+            } // LUI
+            24 => {
+                let v = (s as i64)
+                    .checked_add(simm as i64)
+                    .ok_or(Fault::Overflow { pc })?;
+                wb_reg = rt;
+                wb_val = v as u64;
+            } // DADDI
+            25 => {
+                wb_reg = rt;
+                wb_val = s.wrapping_add(simm);
+            } // DADDIU
+            16 => {
+                (wb_reg, wb_val, sys_op) = self.exec_cop0(pc, word, rs, rt, rd, t, funct)?;
+            }
+            17 if self.cartridge.is_some() => {
+                if self.cu1_unusable() {
+                    return Err(Trap::Exception(cop0::EXC_CPU));
+                }
+                let unimpl = Fault::Unimplemented { pc, word };
+                let fr = self.fpu_fr();
+                let fpu = &mut self.cartridge.as_mut().unwrap().fpu;
+                match rs {
+                    0 if word & 0x7FF == 0 => {
+                        wb_reg = rt;
+                        wb_val = fpu.mfc1(rd, fr);
+                    } // MFC1
+                    1 if word & 0x7FF == 0 => {
+                        wb_reg = rt;
+                        wb_val = fpu.dmfc1(rd, fr);
+                    } // DMFC1
+                    2 if word & 0x7FF == 0 => {
+                        wb_reg = rt;
+                        wb_val = sext32(u64::from(fpu.cfc1(rd)));
+                    } // CFC1
+                    4 if word & 0x7FF == 0 => fpu.mtc1(rd, t, fr), // MTC1
+                    5 if word & 0x7FF == 0 => fpu.dmtc1(rd, t, fr), // DMTC1
+                    6 if word & 0x7FF == 0 => {
+                        fpu.ctc1(rd, t as u32);
+                        if fpu.exception_pending() {
+                            return Err(Trap::Exception(cop0::EXC_FPE));
+                        }
+                    } // CTC1
+                    8 if rt <= 3 => {
+                        let taken = fpu.condition() == (rt & 1 != 0);
+                        if taken {
+                            next = delay.wrapping_add(simm << 2);
+                        } else if rt & 2 != 0 {
+                            annul = true;
+                        }
+                    } // BC1F, BC1T, BC1FL, BC1TL
+                    16 | 17 | 20 | 21 => match fpu.exec_op(word, fr) {
+                        Ok(()) => {}
+                        Err(fpu::FpuFault::Exception { .. }) => {
+                            return Err(Trap::Exception(cop0::EXC_FPE));
+                        }
+                        Err(fpu::FpuFault::Unimplemented { .. }) => return Err(unimpl.into()),
+                    },
+                    _ => return Err(unimpl.into()),
+                }
+            }
+            17 if rs == 16 && funct == 2 => {
+                // MUL.S fd,fs,ft. Both sources precede any destination write.
+                let unimpl = Fault::Unimplemented { pc, word };
+                let regs = self.fpr.as_mut().ok_or(unimpl)?;
+                regs[sa as usize] = fp32::mul_s(regs[rd], regs[rt]).ok_or(unimpl)?;
+            }
+            49 if self.cartridge.is_some() => {
+                if self.cu1_unusable() {
+                    return Err(Trap::Exception(cop0::EXC_CPU));
+                }
+                let fr = self.fpu_fr();
+                let bits = self.load_fast(s.wrapping_add(simm), 4)? as u32; // LWC1
+                self.cartridge.as_mut().unwrap().fpu.write_f32(rt, bits, fr);
+            }
+            49 if self.fpr.is_some() => {
+                let bits = self.load_fast(s.wrapping_add(simm), 4)? as u32; // LWC1
+                self.fpr.as_mut().unwrap()[rt] = bits;
+            }
+            53 if self.cartridge.is_some() => {
+                if self.cu1_unusable() {
+                    return Err(Trap::Exception(cop0::EXC_CPU));
+                }
+                let fr = self.fpu_fr();
+                let bits = self.load_fast(s.wrapping_add(simm), 8)?; // LDC1
+                self.cartridge.as_mut().unwrap().fpu.write_f64(rt, bits, fr);
+            }
+            57 if self.cartridge.is_some() => {
+                if self.cu1_unusable() {
+                    return Err(Trap::Exception(cop0::EXC_CPU));
+                }
+                let fr = self.fpu_fr();
+                let bits = self.cartridge.as_ref().unwrap().fpu.read_f32(rt, fr);
+                self.store_fast(s.wrapping_add(simm), 4, u64::from(bits))?; // SWC1
+            }
+            57 if self.fpr.is_some() => {
+                let bits = self.fpr.as_ref().unwrap()[rt];
+                self.store_fast(s.wrapping_add(simm), 4, bits as u64)?; // SWC1
+            }
+            61 if self.cartridge.is_some() => {
+                if self.cu1_unusable() {
+                    return Err(Trap::Exception(cop0::EXC_CPU));
+                }
+                let fr = self.fpu_fr();
+                let bits = self.cartridge.as_ref().unwrap().fpu.read_f64(rt, fr);
+                self.store_fast(s.wrapping_add(simm), 8, bits)?; // SDC1
+            }
+            32 => {
+                wb_reg = rt;
+                wb_val = self.load_fast(s.wrapping_add(simm), 1)? as i8 as i64 as u64;
+            } // LB
+            33 => {
+                wb_reg = rt;
+                wb_val = self.load_fast(s.wrapping_add(simm), 2)? as i16 as i64 as u64;
+            } // LH
+            35 => {
+                wb_reg = rt;
+                wb_val = sext32(self.load_fast(s.wrapping_add(simm), 4)?);
+            } // LW
+            36 => {
+                wb_reg = rt;
+                wb_val = self.load_fast(s.wrapping_add(simm), 1)?;
+            } // LBU
+            37 => {
+                wb_reg = rt;
+                wb_val = self.load_fast(s.wrapping_add(simm), 2)?;
+            } // LHU
+            39 => {
+                wb_reg = rt;
+                wb_val = self.load_fast(s.wrapping_add(simm), 4)?;
+            } // LWU
+            55 => {
+                wb_reg = rt;
+                wb_val = self.load_fast(s.wrapping_add(simm), 8)?;
+            } // LD
+            40 => self.store_fast(s.wrapping_add(simm), 1, t)?, // SB
+            41 => self.store_fast(s.wrapping_add(simm), 2, t)?, // SH
+            43 => self.store_fast(s.wrapping_add(simm), 4, t)?, // SW
+            63 => self.store_fast(s.wrapping_add(simm), 8, t)?, // SD
+            47 if self.cartridge.is_some() => {} // CACHE: coherent uncached RDRAM no-op
+            48 | 52 | 56 | 60 if self.cartridge.is_some() => {
+                (wb_reg, wb_val) = self.exec_ll_sc(op, rt, s.wrapping_add(simm), t)?;
+            }
+            // Unaligned 64-bit doubleword halves: big-endian, RAM only.
+            26 | 27 | 44 | 45 => {
+                (wb_reg, wb_val) = self.exec_unaligned_dword(op, rt, s.wrapping_add(simm), t)?;
+            }
+            // Unaligned word halves: big-endian, RAM only (see `unaligned_word`).
+            34 | 38 => {
+                let (p, k) = self.unaligned_word(s.wrapping_add(simm))?;
+                if self.rdp_guard_overlaps(p, 4) {
+                    return Err(Trap::RdpSyncBarrier);
+                }
+                let m = u32::from_be_bytes(self.ram[p..p + 4].try_into().unwrap());
+                wb_reg = rt;
+                wb_val = if op == 34 { lwl(t, m, k) } else { lwr(t, m, k) };
+            }
+            42 | 46 => {
+                let addr = s.wrapping_add(simm);
+                let (p, k) = self.unaligned_word(addr).map_err(|fault| {
+                    let phys = addr as u32 & 0x1fff_ffff;
+                    if sext32(addr) == addr && Video::decodes(phys) {
+                        if let Some(v) = &mut self.video {
+                            v.unsupported = Some(Unsupported::Write { addr: phys });
+                        }
+                    }
+                    fault
+                })?;
+                if self.rdp_guard_overlaps(p, 4) {
+                    return Err(Trap::RdpSyncBarrier);
+                }
+                let m = u32::from_be_bytes(self.ram[p..p + 4].try_into().unwrap());
+                let v = if op == 42 { swl(t, m, k) } else { swr(t, m, k) };
+                // Checked above: nothing has changed if the address faults.
+                self.ram[p..p + 4].copy_from_slice(&v.to_be_bytes());
+                if !self.dirty.mark_byte_if_not_code(p) {
+                    self.icache.sync_step_store(p, 1, &self.ram);
+                }
+            }
+            _ => return Err(Fault::Unimplemented { pc, word }.into()),
+        }
+        if wb_reg != 0 {
+            self.cpu.gpr[wb_reg] = wb_val;
+        }
+        if annul {
+            // Untaken likely branch: the slot never executes.
+            self.cpu.pc = next;
+            self.cpu.next_pc = next.wrapping_add(4);
+        } else {
+            self.cpu.pc = delay;
+            self.cpu.next_pc = next;
+        }
+        // Portable checkpoints can resume at any value of the counter.
+        self.cpu.steps = self.cpu.steps.wrapping_add(1);
+        if let Some(sys) = &mut self.system {
+            sys.delay = !annul
+                && (matches!(op, 1..=7 | 20..=23)
+                    || op == 0 && matches!(funct, 8 | 9)
+                    || op == 17 && rs == 8);
+            // The clock ticks first, so an MTC0 to Count or Compare in this
+            // instruction has the last word.
+            if self.cartridge.is_some() {
+                sys.tick_one();
+            } else {
+                sys.tick(self.cpu.steps);
+            }
+            if self.rdp_guard_active
+                && self
+                    .cartridge
+                    .as_deref()
+                    .is_some_and(|c| c.rdp_queue.needs_yield())
+            {
+                debug_assert!(sys_op.is_none());
+                self.par_frame.pending_clock_devices = Some(pc);
+                return Ok(());
+            }
+            if let Some(v) = &mut self.video {
+                clock_devices(
+                    v,
+                    &mut self.cartridge,
+                    &mut self.serial,
+                    sys,
+                    &mut self.ram,
+                    &self.dirty,
+                    &mut self.frame_done,
+                    &mut self.profile,
+                    self.profiling,
+                    &mut self.rsp_fault,
+                    pc,
+                )?;
+            }
+            if let Some(op) = sys_op {
+                match op {
+                    SysOp::Write(reg, v) => sys.write(reg, v),
+                    SysOp::Eret => {
+                        let target = sys.eret();
+                        if let Some(cart) = &mut self.cartridge {
+                            cart.tlb.ll_bit = false;
+                        }
+                        self.jump_to(target);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn exec_trap(&self, pc: u64, word: u32, funct: u32, a: u64, b: u64) -> Result<(), Trap> {
+        let trap = match funct {
+            48 => (a as i64) >= (b as i64),
+            49 => a >= b,
+            50 => (a as i64) < (b as i64),
+            51 => a < b,
+            52 => a == b,
+            _ => a != b,
+        };
+        if trap {
+            return Err(self.exception(cop0::EXC_TRAP, Fault::Unimplemented { pc, word }));
+        }
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn exec_cop0(
+        &mut self,
+        pc: u64,
+        word: u32,
+        rs: usize,
+        rt: usize,
+        rd: usize,
+        t: u64,
+        funct: u32,
+    ) -> Result<(usize, u64, Option<SysOp>), Trap> {
+        let unimpl = Fault::Unimplemented { pc, word };
+        let Some(sys) = &self.system else {
+            return Err(unimpl.into());
+        };
+        let reg = rd as u32;
+        let steps = self.cpu.steps;
+        let mut wb_reg = 0;
+        let mut wb_val = 0;
+        let mut sys_op = None;
+        match (rs, funct) {
+            (0, _) if word & 0x7FF == 0 => {
+                let v = sys
+                    .read(reg)
+                    .or_else(|| self.cartridge.as_ref()?.tlb.read_reg(reg, steps))
+                    .ok_or(unimpl)?;
+                wb_reg = rt;
+                wb_val = sext32(v);
+            }
+            (1, _) if word & 0x7FF == 0 && self.cartridge.is_some() => {
+                let v = sys
+                    .read(reg)
+                    .or_else(|| self.cartridge.as_ref()?.tlb.read_reg(reg, steps))
+                    .ok_or(unimpl)?;
+                wb_reg = rt;
+                wb_val = v;
+            }
+            (4, _) | (5, _) if word & 0x7FF == 0 && (rs == 4 || self.cartridge.is_some()) => {
+                if Cop0::writable(reg, t) {
+                    sys_op = Some(SysOp::Write(reg, t));
+                } else if let Some(cart) = &mut self.cartridge {
+                    let val = if rs == 4 { sext32(t) } else { t };
+                    if !cart.tlb.write_reg(reg, val) {
+                        return Err(unimpl.into());
+                    }
+                } else {
+                    return Err(unimpl.into());
+                }
+            }
+            (16, 1) if word & 0x01FF_FFC0 == 0 && self.cartridge.is_some() => {
+                self.cartridge.as_mut().unwrap().tlb.tlbr();
+            }
+            (16, 2) if word & 0x01FF_FFC0 == 0 && self.cartridge.is_some() => {
+                if let Some(ev) = self.cartridge.as_mut().unwrap().tlb.tlbwi_selective() {
+                    self.icache.evict_v2s(ev);
+                }
+            }
+            (16, 6) if word & 0x01FF_FFC0 == 0 && self.cartridge.is_some() => {
+                if let Some(ev) = self.cartridge.as_mut().unwrap().tlb.tlbwr_selective(steps) {
+                    self.icache.evict_v2s(ev);
+                }
+            }
+            (16, 8) if word & 0x01FF_FFC0 == 0 && self.cartridge.is_some() => {
+                self.cartridge.as_mut().unwrap().tlb.tlbp();
+            }
+            (16, 24) if word & 0x01FF_FFC0 == 0 && !sys.delay => sys_op = Some(SysOp::Eret),
+            _ => return Err(unimpl.into()),
+        }
+        Ok((wb_reg, wb_val, sys_op))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn exec_ll_sc(&mut self, op: u32, rt: usize, addr: u64, t: u64) -> Result<(usize, u64), Trap> {
+        let size = if op == 48 || op == 56 { 4 } else { 8 };
+        let is_store = op >= 56;
+        let phys = self.translate_mapped(addr, size, is_store)?;
+        if !is_store {
+            let v = self.load_phys_guest(phys, addr, size)?;
+            let tlb = &mut self.cartridge.as_mut().unwrap().tlb;
+            tlb.ll_addr = phys >> 4;
+            tlb.ll_bit = true;
+            Ok((rt, if size == 4 { sext32(v) } else { v }))
+        } else {
+            let ok = self.cartridge.as_ref().unwrap().tlb.ll_bit;
+            if ok {
+                self.write_phys(phys, addr, size, t)?;
+            }
+            Ok((rt, u64::from(ok)))
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn exec_unaligned_dword(
+        &mut self,
+        op: u32,
+        rt: usize,
+        addr: u64,
+        t: u64,
+    ) -> Result<(usize, u64), Trap> {
+        let (p, k) = self.unaligned_dword(addr)?;
+        if self.rdp_guard_overlaps(p, 8) {
+            return Err(Trap::RdpSyncBarrier);
+        }
+        let m = u64::from_be_bytes(self.ram[p..p + 8].try_into().unwrap());
+        match op {
+            26 => Ok((rt, ldl(t, m, k))),
+            27 => Ok((rt, ldr(t, m, k))),
+            44 | 45 => {
+                let v = if op == 44 { sdl(t, m, k) } else { sdr(t, m, k) };
+                self.ram[p..p + 8].copy_from_slice(&v.to_be_bytes());
+                if !self.dirty.mark_byte_if_not_code(p) {
+                    self.icache.sync_step_store(p, 2, &self.ram);
+                }
+                Ok((0, 0))
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    /// Read-only virtual-to-physical translation for `idle.rs`: supports KSEG0/KSEG1
+    /// and (on cartridge machines) TLB-mapped KUSEG/KSSEG/KSEG3 without mutating TLB
+    /// miss registers. Returns `None` on misalignment, non-canonical address, or miss.
+    pub(crate) fn translate_readonly(&self, addr: u64, size: u32) -> Option<u32> {
+        if addr % size as u64 != 0 || sext32(addr) != addr {
+            return None;
+        }
+        if (0x8000_0000..=0xBFFF_FFFF).contains(&(addr as u32)) {
+            return Some(addr as u32 & 0x1FFF_FFFF);
+        }
+        self.cartridge.as_ref()?.tlb.translate(addr, false).ok()
+    }
+
+    fn translate(&self, addr: u64, size: u32) -> Result<u32, Fault> {
+        let pc = self.cpu.pc;
+        if addr % size as u64 != 0 {
+            return Err(Fault::Unaligned { pc, addr });
+        }
+        match addr as u32 {
+            a @ 0x8000_0000..=0xBFFF_FFFF if sext32(addr) == addr => Ok(a & 0x1FFF_FFFF),
+            _ => Err(Fault::Unmapped { pc, addr }), // KUSEG/KSSEG/KSEG3 need the TLB
+        }
+    }
+
+    /// Translate `addr` for a guest access, consulting the VR4300 TLB on cartridge
+    /// machines for KUSEG/KSSEG/KSEG3 and raising architectural TLB exceptions on miss.
+    #[inline(always)]
+    fn translate_mapped(&mut self, addr: u64, size: u32, is_write: bool) -> Result<u32, Trap> {
+        let pc = self.cpu.pc;
+        if addr % size as u64 != 0 {
+            return Err(Fault::Unaligned { pc, addr }.into());
+        }
+        if sext32(addr) == addr && (0x8000_0000..=0xBFFF_FFFF).contains(&(addr as u32)) {
+            return Ok(addr as u32 & 0x1FFF_FFFF);
+        }
+        self.translate_tlb(addr, is_write)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn translate_tlb(&mut self, addr: u64, is_write: bool) -> Result<u32, Trap> {
+        let pc = self.cpu.pc;
+        if let Some(cart) = &mut self.cartridge {
+            if sext32(addr) == addr {
+                return match cart.tlb.translate(addr, is_write) {
+                    Ok(phys) => Ok(phys),
+                    Err(err) => {
+                        cart.tlb.populate_miss_regs(addr);
+                        let exl = self
+                            .system
+                            .as_ref()
+                            .is_some_and(|s| s.status & cop0::EXL != 0);
+                        let code = err.exc_code();
+                        Err(if err.uses_refill_vector(exl) {
+                            Trap::TlbRefill(code)
+                        } else {
+                            Trap::Exception(code)
+                        })
+                    }
+                };
+            }
+        }
+        Err(Fault::Unmapped { pc, addr }.into())
+    }
+
+    /// RAM offset of the aligned word holding `addr`, and `addr`'s byte in it,
+    /// for LWL/LWR/SWL/SWR. Device registers are refused (fail closed): a
+    /// partial word store would need a read-modify-write no device here models.
+    /// A fault names the instruction's own (unaligned) address.
+    fn unaligned_word(&self, addr: u64) -> Result<(usize, u32), Fault> {
+        let fault = Fault::Unmapped {
+            pc: self.cpu.pc,
+            addr,
+        };
+        let p = self.translate(addr & !3, 4).map_err(|_| fault)? as usize;
+        if p + 4 > self.ram.len() {
+            return Err(fault);
+        }
+        Ok((p, addr as u32 & 3))
+    }
+
+    fn unaligned_dword(&self, addr: u64) -> Result<(usize, u32), Fault> {
+        let fault = Fault::Unmapped {
+            pc: self.cpu.pc,
+            addr,
+        };
+        let p = self.translate(addr & !7, 8).map_err(|_| fault)? as usize;
+        if p + 8 > self.ram.len() {
+            return Err(fault);
+        }
+        Ok((p, addr as u32 & 7))
+    }
+
+    // Host peeks and instruction decoding must not drain the SI or take SP_SEMAPHORE.
+    #[cold]
+    #[inline(never)]
+    fn load_data_slow(&mut self, addr: u64, size: u32) -> Result<u64, Trap> {
+        let p = self.translate_mapped(addr, size, false)?;
+        self.load_phys_guest(p, addr, size)
+    }
+
+    fn load_phys_guest(&mut self, p: u32, addr: u64, size: u32) -> Result<u64, Trap> {
+        if (p as usize) + (size as usize) <= self.ram.len()
+            && self.rdp_guard_overlaps(p as usize, size as usize)
+        {
+            return Err(Trap::RdpSyncBarrier);
+        }
+        if self.cartridge.is_some() {
+            // Unmapped RDRAM space above installed RAM up to 0x03EF_FFFF reads as 0 on hardware
+            // (N64brew RDRAM_Interface / Memory_map; ares n64/rdram/rdram.hpp, ISC). Used by
+            // libultra `osGetMemSize` on 4 MiB consoles. Instruction fetch stays strict.
+            if (p as usize) >= self.ram.len()
+                && p < 0x03F0_0000
+                && p.saturating_add(size) <= 0x03F0_0000
+            {
+                return Ok(0);
+            }
+            if (si::PIF_START..si::PIF_END).contains(&p) && (p & 0x7FF) >= 0x7C0 {
+                let si_overlap = self
+                    .serial
+                    .as_ref()
+                    .and_then(|s| s.dma_dram_range())
+                    .is_some_and(|(a, l)| self.rdp_guard_overlaps(a, l));
+                if si_overlap {
+                    return Err(Trap::RdpSyncBarrier);
+                }
+                let serial = self.serial.as_mut().unwrap();
+                if serial.remaining() != 0 {
+                    let v = self.video.as_mut().unwrap();
+                    serial.finish(&mut self.ram, &self.dirty, &mut v.state);
+                    drive_ip2(v, self.system.as_mut().unwrap());
+                }
+            } else if p == rsp::SP_SEMAPHORE && size == 4 {
+                let v = self.video.as_ref().unwrap();
+                return self
+                    .cartridge
+                    .as_mut()
+                    .unwrap()
+                    .read_guest(p, size, &v.state)
+                    .ok_or_else(|| {
+                        Trap::Fault(Fault::Unmapped {
+                            pc: self.cpu.pc,
+                            addr,
+                        })
+                    });
+            }
+        }
+        self.read_phys(p, addr, size).map_err(Trap::Fault)
+    }
+
+    /// Zero-extended big-endian load of 1, 2, 4 or 8 bytes.
+    fn read(&self, addr: u64, size: u32) -> Result<u64, Fault> {
+        let p = self.translate(addr, size)?;
+        self.read_phys(p, addr, size)
+    }
+
+    pub(crate) fn read_phys(&self, p: u32, addr: u64, size: u32) -> Result<u64, Fault> {
+        if (p as usize) + size as usize <= self.ram.len() {
+            let b = &self.ram[p as usize..p as usize + size as usize];
+            return Ok(b.iter().fold(0, |v, &x| v << 8 | x as u64));
+        }
+        match (p, size) {
+            (PAD_ADDR, 4) if self.serial.is_none() => Ok(self.pad as u64),
+            (si::STATUS | si::DRAM_ADDR, 4) if self.serial.is_some() => {
+                self.device_peek(p).map(u64::from).ok_or(Fault::Unmapped {
+                    pc: self.cpu.pc,
+                    addr,
+                })
+            }
+            _ if self.cartridge.is_some() && (!Video::decodes(p) || p == vi::MI_MODE) => self
+                .serial
+                .as_ref()
+                .and_then(|si| si.pif_read(p, size))
+                .or_else(|| {
+                    self.cartridge
+                        .as_ref()?
+                        .read(p, size, &self.video.as_ref()?.state)
+                })
+                .ok_or(Fault::Unmapped {
+                    pc: self.cpu.pc,
+                    addr,
+                }),
+            _ if self.video.is_some() && Video::decodes(p) => {
+                let v = self.video.as_ref().unwrap();
+                v.read(p, size, false)
+                    .map(u64::from)
+                    .map_err(|_| Fault::Unmapped {
+                        pc: self.cpu.pc,
+                        addr,
+                    })
+            }
+            _ => Err(Fault::Unmapped {
+                pc: self.cpu.pc,
+                addr,
+            }),
+        }
+    }
+
+    /// Big-endian store of the low 1, 2, 4 or 8 bytes of `v` (device/fault path).
+    #[cold]
+    #[inline(never)]
+    fn write_slow(&mut self, addr: u64, size: u32, v: u64) -> Result<(), Trap> {
+        let p = self.translate_mapped(addr, size, true)?;
+        self.write_phys(p, addr, size, v)
+    }
+
+    fn write_phys(&mut self, phys: u32, addr: u64, size: u32, v: u64) -> Result<(), Trap> {
+        let p = phys as usize;
+        if p + size as usize <= self.ram.len() {
+            if self.rdp_guard_overlaps(p, size as usize) {
+                return Err(Trap::RdpSyncBarrier);
+            }
+            let bytes = v.to_be_bytes();
+            self.ram[p..p + size as usize].copy_from_slice(&bytes[8 - size as usize..]);
+            if !self.dirty.mark_byte_if_not_code(p) {
+                self.icache.sync_step_store(p, if size == 8 { 2 } else { 1 }, &self.ram);
+            }
+            return Ok(());
+        }
+        // Unmapped RDRAM space above installed RAM up to 0x03EF_FFFF drops writes silently on
+        // hardware (N64brew RDRAM_Interface; ares n64/rdram/rdram.hpp, ISC).
+        if self.cartridge.is_some()
+            && p >= self.ram.len()
+            && phys < 0x03F0_0000
+            && phys.saturating_add(size) <= 0x03F0_0000
+        {
+            return Ok(());
+        }
+        let fault = Fault::Unmapped {
+            pc: self.cpu.pc,
+            addr,
+        };
+        if let Some(video) = &mut self.video {
+            let mut v = v;
+            if let Some(device) = &mut self.cartridge {
+                let phys = p as u32;
+                if let Some(serial) = self.serial.as_mut() {
+                    if (si::PIF_RAM..si::PIF_RAM + 64).contains(&phys) {
+                        if serial
+                            .dma_dram_range()
+                            .is_some_and(|(a, l)| device.rdp_queue.overlaps(a, l))
+                        {
+                            return Err(Trap::RdpSyncBarrier);
+                        }
+                        // A CPU access on the PIF bus serializes with a pending transfer.
+                        if serial.remaining() != 0 {
+                            serial.finish(&mut self.ram, &self.dirty, &mut video.state);
+                            drive_ip2(video, self.system.as_mut().unwrap());
+                        }
+                        let result = serial.pif_write(phys, size, v).unwrap();
+                        return result.map_err(|_| Trap::Fault(fault));
+                    }
+                }
+                if let Some(result) = device.write_mem(phys, size, v) {
+                    result.map_err(|_| Trap::Fault(fault))?;
+                    return Ok(());
+                }
+                if size == 4 {
+                    if let Some(result) = device.write_register(
+                        phys,
+                        v as u32,
+                        &mut self.ram,
+                        &self.dirty,
+                        &mut video.state,
+                        &mut self.profile,
+                        self.profiling,
+                        self.cpu.pc,
+                    ) {
+                        result.map_err(|_| Trap::Fault(fault))?;
+                        let q = &device.rdp_queue;
+                        self.rdp_guard_active = q.active;
+                        if q.active {
+                            let c_hi = q.guard_c_lo + q.guard_c_len;
+                            if q.guard_z_len != 0 {
+                                self.rdp_guard_lo = q.guard_c_lo.min(q.guard_z_lo);
+                                self.rdp_guard_hi = c_hi.max(q.guard_z_lo + q.guard_z_len);
+                            } else {
+                                self.rdp_guard_lo = q.guard_c_lo;
+                                self.rdp_guard_hi = c_hi;
+                            }
+                        }
+                        drive_ip2(video, self.system.as_mut().unwrap());
+                        return Ok(());
+                    }
+                    match phys {
+                        si::DRAM_ADDR => v &= 0xffffff,
+                        si::PIF_RD64B | si::PIF_WR64B => v &= 0x1fff_ffff,
+                        _ => {}
+                    }
+                }
+            }
+            if let Some(serial) = &mut self.serial {
+                if size == 4 && (si::SI_BASE..=si::STATUS).contains(&(p as u32)) {
+                    if (p as u32) == si::PIF_WR64B
+                        && self
+                            .cartridge
+                            .as_deref()
+                            .is_some_and(|d| d.rdp_queue.overlaps(serial.dram_addr() as usize, 64))
+                    {
+                        return Err(Trap::RdpSyncBarrier);
+                    }
+                    match self.cartridge.as_mut() {
+                        Some(device) => serial.write_cart(
+                            p as u32,
+                            v as u32,
+                            &self.ram,
+                            self.pad,
+                            &mut video.state,
+                            &mut device.state.eeprom,
+                        ),
+                        None => serial.write(
+                            p as u32,
+                            v as u32,
+                            &self.ram,
+                            self.pad,
+                            &mut video.state,
+                            false,
+                        ),
+                    }
+                    .map_err(|_| Trap::Fault(fault))?;
+                    drive_ip2(video, self.system.as_mut().unwrap());
+                    return Ok(());
+                }
+            }
+            // No synthetic frame-done register here: the VI ends frames.
+            if !Video::decodes(p as u32) {
+                return Err(Trap::Fault(fault));
+            }
+            if let Err(why) = video.check_write(p as u32, size, v as u32) {
+                video.unsupported = Some(why);
+                return Err(Trap::Fault(fault));
+            }
+            video.write(p as u32, v as u32);
+            // MI_MASK and V_CURRENT stores move the MI line: drive IP2 now,
+            // as the clock no longer does on steps that stay on a line.
+            if let Some(sys) = &mut self.system {
+                drive_ip2(video, sys);
+            }
+            return Ok(());
+        }
+        match (p as u32, size) {
+            (FRAME_DONE_ADDR, 4) => Ok(self.frame_done = true),
+            _ => Err(Trap::Fault(Fault::Unmapped {
+                pc: self.cpu.pc,
+                addr,
+            })),
+        }
+    }
+
+    /// Read a RAM word for checks (host access, no side effects).
+    pub fn peek(&self, addr: u32) -> Option<u32> {
+        self.read(sext32(addr as u64), 4).ok().map(|v| v as u32)
+    }
+
+    /// Read an aligned RAM doubleword for checks (host access, no side effects).
+    pub fn peek64(&self, addr: u32) -> Option<u64> {
+        self.read(sext32(addr as u64), 8).ok()
+    }
+
+    /// FNV-1a over everything a snapshot holds.
+    pub fn digest(&self) -> u64 {
+        let h = self.digest_header();
+        if self.ram.len() == RAM_SIZE {
+            fnv(h, &self.ram)
+        } else {
+            memory_digest::hash(h, &self.ram)
+        }
+    }
+
+    /// Fast deterministic 64-bit sync checksum for live multiplayer frame verification.
+    /// Uses dirty-page-cached 4-lane word hashing (`~0.05-0.15 ms` vs `20-35 ms` byte-wise
+    /// FNV-1a on mobile ARM) while remaining 100% bit-exact with from-scratch computation.
+    pub fn sync_digest(&self) -> u64 {
+        let h = self.digest_header_with(true);
+        self.dirty.sync_hash(h, &self.ram)
+    }
+
+    fn digest_header(&self) -> u64 {
+        self.digest_header_with(false)
+    }
+
+    fn digest_header_with(&self, fast_rdp: bool) -> u64 {
+        let c = &self.cpu;
+        let mut h = fnv(FNV_SEED, &self.program.to_le_bytes());
+        for v in c
+            .gpr
+            .iter()
+            .chain([c.hi, c.lo, c.pc, c.next_pc, c.steps, self.pad as u64].iter())
+        {
+            h = fnv(h, &v.to_le_bytes());
+        }
+        if let Some(sys) = &self.system {
+            h = fnv(h, &sys.bytes());
+        }
+        if let Some(v) = &self.video {
+            h = fnv(h, &v.state.bytes());
+        }
+        if let Some(serial) = &self.serial {
+            h = fnv(h, &serial.bytes());
+        }
+        if let Some(cart) = &self.cartridge {
+            if fast_rdp {
+                h = cart.state.sync_hash_into(h);
+                h = cart.rsp.sync_hash_into(h);
+                h = cart.fpu.hash_into(h);
+                h = cart.audio.state.hash_into(h);
+                h = cart.tlb.hash_into(h);
+                h = cart.rdp.sync_hash_into(h);
+                h = cart.flash.sync_hash_into(h);
+            } else {
+                h = cart.state.hash_into(h);
+                h = cart.rsp.hash_into(h);
+                h = cart.fpu.hash_into(h);
+                h = cart.audio.state.hash_into(h);
+                h = cart.tlb.hash_into(h);
+                h = cart.rdp.hash_into(h);
+                h = cart.flash.hash_into(h);
+            }
+        } else if let Some(regs) = &self.fpr {
+            for bits in regs.iter() {
+                h = fnv(h, &bits.to_be_bytes());
+            }
+        }
+        h
+    }
+}
+
+impl<R> Snapshot<R> {
+    pub(crate) fn digest_header(&self) -> u64 {
+        let c = &self.cpu;
+        let mut h = fnv(FNV_SEED, &self.program.to_le_bytes());
+        for v in c
+            .gpr
+            .iter()
+            .chain([c.hi, c.lo, c.pc, c.next_pc, c.steps, self.pad as u64].iter())
+        {
+            h = fnv(h, &v.to_le_bytes());
+        }
+        if let Some(sys) = &self.system {
+            h = fnv(h, &sys.bytes());
+        }
+        if let Some(v) = &self.video {
+            h = fnv(h, &v.bytes());
+        }
+        if let Some(serial) = &self.serial {
+            h = fnv(h, &serial.bytes());
+        }
+        if let (
+            Some(cart_state),
+            Some(rsp),
+            Some(fpu),
+            Some(audio),
+            Some(tlb),
+            Some(rdp),
+            Some(flash),
+        ) = (
+            &self.cart_state,
+            &self.rsp,
+            &self.fpu,
+            &self.audio,
+            &self.tlb,
+            &self.rdp,
+            &self.flash,
+        ) {
+            h = cart_state.hash_into(h);
+            h = rsp.hash_into(h);
+            h = fpu.hash_into(h);
+            h = audio.hash_into(h);
+            h = tlb.hash_into(h);
+            h = rdp.hash_into(h);
+            h = flash.hash_into(h);
+        } else if let Some(regs) = &self.fpr {
+            for bits in regs.iter() {
+                h = fnv(h, &bits.to_be_bytes());
+            }
+        }
+        h
+    }
+}
+
+impl Machine {
+
+    pub fn snapshot(&self) -> Snapshot {
+        self.snapshot_with(self.ram.clone())
+    }
+
+    fn snapshot_with<R>(&self, ram: R) -> Snapshot<R> {
+        Snapshot {
+            format: self.format(),
+            program: self.program,
+            cpu: self.cpu.clone(),
+            ram,
+            pad: self.pad,
+            system: self.system.clone(),
+            video: self.video.as_ref().map(|v| v.state.clone()),
+            cart_state: self.cartridge.as_ref().map(|c| c.state.clone()),
+            rsp: self.cartridge.as_ref().map(|c| c.rsp.clone()),
+            fpu: self.cartridge.as_ref().map(|c| Box::new(c.fpu.clone())),
+            audio: self.cartridge.as_ref().map(|c| c.audio.state.clone()),
+            tlb: self.cartridge.as_ref().map(|c| c.tlb.clone()),
+            rdp: self.cartridge.as_ref().map(|c| c.rdp.clone()),
+            flash: self.cartridge.as_ref().map(|c| c.flash.clone()),
+            serial: self.serial.clone(),
+            fpr: self.fpr.clone(),
+        }
+    }
+
+    /// Restore a snapshot from the same snapshot format and program image. Clears any fault.
+    pub fn restore(&mut self, s: &Snapshot) -> Result<(), RestoreError> {
+        self.apply_snapshot(s)
+    }
+
+    // Portable checkpoints borrow the payload so restoring also takes just
+    // one RAM copy, even with the expansion installed.
+    fn apply_snapshot(&mut self, s: &Snapshot<impl pages::RamImage>) -> Result<(), RestoreError> {
+        self.apply_snapshot_inner(s, None)
+    }
+
+    fn apply_snapshot_inner(
+        &mut self,
+        s: &Snapshot<impl pages::RamImage>,
+        delta_restore: Option<(u64, &[u64; pages::MAX_DIRTY_WORDS])>,
+    ) -> Result<(), RestoreError> {
+        if s.ram.bytes() != self.ram.len() {
+            return Err(RestoreError::Size(s.ram.bytes()));
+        }
+        if s.format != self.format()
+            || s.cart_state.is_some() != self.cartridge.is_some()
+            || s.rsp.is_some() != self.cartridge.is_some()
+            || s.fpu.is_some() != self.cartridge.is_some()
+            || s.audio.is_some() != self.cartridge.is_some()
+            || s.tlb.is_some() != self.cartridge.is_some()
+            || s.rdp.is_some() != self.cartridge.is_some()
+            || s.flash.is_some() != self.cartridge.is_some()
+            || s.system.is_some() != self.system.is_some()
+            || s.video.is_some() != self.video.is_some()
+            || s.serial.is_some() != self.serial.is_some()
+            || s.fpr.is_some() != self.fpr.is_some()
+        {
+            return Err(RestoreError::Format(s.format));
+        }
+        if s.program != self.program {
+            return Err(RestoreError::Program(s.program));
+        }
+        if s.system.as_ref().is_some_and(|c| !c.valid()) {
+            return Err(RestoreError::Cop0);
+        }
+        if let (Some(v), Some(c)) = (&s.video, &s.system) {
+            // IP2 must equal the MI line, and no other external line has a source.
+            let ip2 = if v.line() { vi::IP2 } else { 0 };
+            if !v.valid(s.serial.is_some(), s.cart_state.is_some())
+                || c.cause & 0x7C00 != ip2
+                || s
+                    .serial
+                    .as_ref()
+                    .is_some_and(|si| !si.valid_irq(v, s.cart_state.is_some()))
+            {
+                return Err(RestoreError::Cop0);
+            }
+        }
+        if let (
+            Some(cart),
+            Some(pi),
+            Some(rsp_state),
+            Some(fpu_state),
+            Some(audio_state),
+            Some(tlb_state),
+            Some(rdp_state),
+            Some(flash_state),
+        ) = (
+            &mut self.cartridge,
+            &s.cart_state,
+            &s.rsp,
+            &s.fpu,
+            &s.audio,
+            &s.tlb,
+            &s.rdp,
+            &s.flash,
+        ) {
+            if !cart.accepts_state(pi, flash_state, self.ram.len())
+                || fpu_state.fcsr & !fpu::FCSR_WRITABLE != 0
+                || !audio_state.valid(self.ram.len())
+            {
+                return Err(RestoreError::Cop0);
+            }
+            cart.state = pi.clone();
+            let prev_imem_cache = cart.rsp.take_imem_cache_slot();
+            cart.rsp = rsp_state.clone();
+            cart.rsp.restore_imem_cache_slot(prev_imem_cache);
+            cart.fpu = (**fpu_state).clone();
+            cart.audio.state = audio_state.clone();
+            cart.audio.clear_output();
+            cart.tlb = tlb_state.clone();
+            cart.rdp = rdp_state.clone();
+            cart.rdp_queue.invalidate();
+            cart.flash = flash_state.clone();
+        }
+        self.par_frame.in_frame = false;
+        self.par_frame.pending_clock_devices = None;
+        self.rdp_guard_active = false;
+        self.trivial_spin_pc = u64::MAX;
+        self.icache.invalidate_v2s();
+        self.fpr.clone_from(&s.fpr);
+        self.serial = s.serial.clone();
+        self.cpu = s.cpu.clone();
+        self.system = s.system.clone();
+        if let (Some(v), Some(state)) = (&mut self.video, &s.video) {
+            v.state = state.clone();
+            v.clear_output();
+        }
+        if let Some((target_epoch, changed_mask)) = delta_restore {
+            s.ram.restore_masked(&mut self.ram, changed_mask, self.dirty.word_count());
+            self.dirty.sync_delta_restore(target_epoch, changed_mask);
+            let restored_fr = self.system.as_ref().is_none_or(|c| {
+                (c.status & cop0::FR != 0) || (c.status == cop0::STATUS_RESET)
+            });
+            // Only invalidate VR4300 JIT when one of its own active/pending code pages changed
+            // or COP0 FR flipped — unrelated `.text+.data` pages already cleared `code_clean`.
+            if self.cpu_jit.overlaps_mask(changed_mask)
+                || (self.cpu_jit_active && self.cpu_jit.active_fpu_fr != restored_fr)
+            {
+                self.invalidate_cpu_jit();
+            } else {
+                self.cpu_jit.on_delta_restore();
+            }
+        } else {
+            s.ram.restore_into(&mut self.ram);
+            self.dirty.invalidate();
+            self.invalidate_cpu_jit();
+        }
+        self.pad = s.pad;
+        self.frame_done = false;
+        self.fault = None;
+        self.rsp_fault = None;
+        Ok(())
+    }
+}
+
+/// Devices advance on retired instructions, including synchronous
+/// exceptions. If transfers and scanout coincide, DMA reaches RAM first.
+/// Recompute the shared IP2 line only on events or register writes.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn clock_devices(
+    v: &mut Video,
+    cartridge: &mut Option<Box<cartridge::Cartridge>>,
+    serial: &mut Option<si::Serial>,
+    sys: &mut Cop0,
+    ram: &mut [u8],
+    dirty: &pages::DirtyPages,
+    frame_done: &mut bool,
+    profile: &mut FrameProfile,
+    profiling: bool,
+    rsp_fault: &mut Option<rsp::RspFault>,
+    pc: u64,
+) -> Result<(), Fault> {
+    if let Some(cart) = cartridge {
+        match cart.tick(ram, dirty, &mut v.state, profile, profiling, pc) {
+            Ok(true) => drive_ip2(v, sys),
+            Ok(false) => {}
+            Err(rf) => {
+                *rsp_fault = Some(rf);
+                return Err(rsp_fault_to_fault(rf, pc));
+            }
+        }
+    }
+    if let Some(si) = serial {
+        if si.tick(ram, dirty, &mut v.state) {
+            drive_ip2(v, sys);
+        }
+    }
+    match v.tick(ram, profile, profiling) {
+        Ok(Tick::Idle) => return Ok(()),
+        Ok(Tick::Frame) => *frame_done = true,
+        Ok(Tick::Line) => {}
+        Err(why) => {
+            v.unsupported = Some(why);
+            let Unsupported::Scanout { addr } = why else {
+                unreachable!("ticks fail only on scanout")
+            };
+            return Err(Fault::Unmapped {
+                pc,
+                addr: addr as u64,
+            });
+        }
+    }
+    drive_ip2(v, sys);
+    Ok(())
+}
+
+/// The CPU-side fault for an RSP fault during the step of the instruction at `pc`.
+fn rsp_fault_to_fault(rf: rsp::RspFault, pc: u64) -> Fault {
+    Fault::Rsp { pc, fault: rf }
+}
+
+/// Cause.IP2 from the MI interrupt line.
+#[inline(always)]
+pub(crate) fn drive_ip2(v: &Video, sys: &mut Cop0) {
+    sys.cause = sys.cause & !vi::IP2 | if v.state.line() { vi::IP2 } else { 0 };
+}
+
+#[cfg(test)]
+mod cpu_jit_misc_tests {
+    use super::*;
+
+    #[test]
+    fn cpu_jit_misc_tag76_reads_context_and_bails_on_non_status_cop0_ops() {
+        let mut rom = vec![0u8; 0x101000];
+        rom[0..4].copy_from_slice(&[0x80, 0x37, 0x12, 0x40]);
+        rom[8..12].copy_from_slice(&0x8000_0400u32.to_be_bytes());
+        let mut m = cartridge::load(&rom, 4).unwrap();
+        m.cartridge.as_deref_mut().unwrap().tlb.context = 0x1234_5670;
+        let orig_status = m.system.as_ref().unwrap().status;
+        m.system.as_mut().unwrap().epc = 0x8000_BEEF;
+
+        // MFC0 r5, CONTEXT (tag=76, a=5, b=4, c=0) must return CONTEXT, not EPC.
+        let mfc0_ctx = 76u32 | (5u32 << 8) | (4u32 << 16);
+        assert_eq!(m.cpu_jit_misc(mfc0_ctx, 0, 0), 0);
+        assert_eq!(m.cpu.gpr[5], sext32(0x1234_5670));
+
+        // MTC0 r6, EPC (tag=76, a=6, b=14, c=1) must bail (return 1) without mutating STATUS.
+        m.cpu.gpr[6] = 0x0000_0400;
+        let mtc0_epc = 76u32 | (6u32 << 8) | (14u32 << 16) | (1u32 << 24);
+        assert_eq!(m.cpu_jit_misc(mtc0_epc, 0, 0), 1);
+        assert_eq!(m.system.as_ref().unwrap().status, orig_status);
+
+        // TLBWR (c=2) and ERET (c=3) must bail without mutating STATUS.
+        let tlbwr = 76u32 | (2u32 << 24);
+        let eret = 76u32 | (3u32 << 24);
+        assert_eq!(m.cpu_jit_misc(tlbwr, 0, 0), 1);
+        assert_eq!(m.cpu_jit_misc(eret, 0, 0), 1);
+        assert_eq!(m.system.as_ref().unwrap().status, orig_status);
+    }
+}

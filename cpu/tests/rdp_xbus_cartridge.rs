@@ -1,0 +1,332 @@
+//! Cartridge-level integration tests for persistent 1-cycle RDP state,
+//! CPU/RSP DPC register bridging, XBUS DMEM command lists, Z-buffering,
+//! dirty-page tracking, and V11 checkpoint persistence.
+use longcouch_64::{asm::*, cartridge, rdp, vi, Machine, RestoreError};
+
+fn rom_with_code(words: &[u32]) -> Vec<u8> {
+    let mut rom = vec![0u8; 0x10_1000];
+    rom[..4].copy_from_slice(&[0x80, 0x37, 0x12, 0x40]);
+    rom[8..12].copy_from_slice(&0x8000_0400u32.to_be_bytes());
+    for (i, w) in words.iter().enumerate() {
+        let at = 0x1000 + i * 4;
+        rom[at..at + 4].copy_from_slice(&w.to_be_bytes());
+    }
+    rom
+}
+
+fn put_u64(rom: &mut [u8], ram_off: usize, words: &[u64]) {
+    let base = 0x1000 + (ram_off - 0x400);
+    for (i, w) in words.iter().enumerate() {
+        rom[base + i * 8..base + (i + 1) * 8].copy_from_slice(&w.to_be_bytes());
+    }
+}
+
+fn run_steps(m: &mut Machine, n: usize) {
+    for _ in 0..n {
+        m.step().unwrap();
+    }
+}
+
+fn mtc0_rsp(rt: u32, rd: u32) -> u32 {
+    0x10 << 26 | 4 << 21 | rt << 16 | rd << 11
+}
+
+#[test]
+fn rsp_xbus_dmem_executes_zbuffered_rdp_marks_dirty_pages_and_raises_mi_dp() {
+    // 1-cycle Z-buffered RDP list in RSP DMEM:
+    // - Clear Z-buffer at 0x0020_0000 (320x240 16bpp) to 0xFFFF
+    // - Clear color buffer at 0x0010_0000 (320x240 16bpp) to 0x0001
+    // - Switch to 1-cycle mode with Z compare + Z update + prim Z
+    // - Draw Red [0,16)x[0,8) at Z=50, then White [4,12)x[0,8) at Z=100 (occluded!)
+    // - Draw White [20,28)x[0,8) at Z=50 over Red [16,32)x[0,8) at Z=100 (occludes!)
+    // - Sync_Full -> raises MI_DP.
+    let set_scissor = (0x2du64 << 56) | ((320u64 << 2) << 12) | (240u64 << 2);
+    let mode_fill = (0x2fu64 << 56) | (3u64 << 52);
+    // SAMPLE_TYPE | BI_LERP_0 | ALPHA_DITHER_NO | B_M1A_0_2 (blend color) | IMAGE_READ | Z_SOURCE_SEL | Z_COMPARE | Z_UPDATE
+    let mode_1c_z = (0x2fu64 << 56)
+        | (1u64 << 45)
+        | (1u64 << 43)
+        | (3u64 << 36)
+        | (2u64 << 30)
+        | (1u64 << 6)
+        | (1u64 << 5)
+        | (1u64 << 4)
+        | (1u64 << 2);
+    let set_combine = (0x3cu64 << 56) | 0x0000_0010_010f_ffffu64; // unused in blend-color force path
+    let set_z_img = (0x3eu64 << 56) | 0x0020_0000;
+    let set_c_img = |addr: u64| (0x3fu64 << 56) | (2u64 << 51) | (319u64 << 32) | addr;
+    let set_fill = |c: u32| (0x37u64 << 56) | u64::from(c);
+    let set_blend = |c: u32| (0x39u64 << 56) | u64::from(c);
+    let set_prim_z = |z: u16| (0x2eu64 << 56) | (u64::from(z) << 16);
+    let fill_rect = |xh: u64, yh: u64, xl: u64, yl: u64| {
+        (0x36u64 << 56) | ((xl << 2) << 44) | ((yl << 2) << 32) | ((xh << 2) << 12) | (yh << 2)
+    };
+    let sync_pipe = 0x27u64 << 56;
+    let sync_full = 0x29u64 << 56;
+
+    let rdp_list = [
+        set_scissor,
+        mode_fill,
+        set_z_img,
+        set_c_img(0x0020_0000),
+        set_fill(0xffff_ffff),
+        fill_rect(0, 0, 31, 7),
+        sync_pipe,
+        set_c_img(0x0010_0000),
+        set_fill(0x0001_0001),
+        fill_rect(0, 0, 31, 7),
+        mode_1c_z,
+        set_combine,
+        set_blend(0xff00_00ff),
+        set_prim_z(50),
+        fill_rect(0, 0, 16, 8),
+        sync_pipe,
+        set_blend(0xffff_ffff),
+        set_prim_z(100),
+        fill_rect(4, 0, 12, 8),
+        sync_pipe,
+        set_blend(0xff00_00ff),
+        set_prim_z(100),
+        fill_rect(16, 0, 32, 8),
+        sync_pipe,
+        set_blend(0xffff_ffff),
+        set_prim_z(50),
+        fill_rect(20, 0, 28, 8),
+        sync_full,
+    ];
+    let list_bytes = (rdp_list.len() * 8) as u16;
+
+    // Tiny RSP IMEM program: MTC0 $0 -> c8 (DPC_START = 0), ORI t0, $0, list_bytes, MTC0 t0 -> c9 (DPC_END), BREAK.
+    let rsp_code = [
+        mtc0_rsp(0, 8),
+        ori(T0, ZERO, list_bytes),
+        mtc0_rsp(T0, 9),
+        0x0d, // BREAK
+    ];
+
+    // CPU program:
+    // 1. Set DPC_STATUS = SET_XBUS (bit 1 = 2)
+    // 2. Copy RSP code to IMEM (0xA400_1000) and RDP list to DMEM (0xA400_0000)
+    // 3. Clear SP_PC = 0 and start RSP (SP_STATUS = CLR_HALT | CLR_BROKE | CLR_INTR | CLR_SSTEP | CLR_INTBREAK = 0xAD)
+    // 4. Read DPC_CURRENT and spin until RSP halts.
+    let mut cpu = vec![
+        lui(T0, 0xa410),
+        ori(T1, ZERO, 2), // SET_XBUS
+        sw(T1, 12, T0),   // DPC_STATUS
+        lui(A0, 0xa400),
+    ];
+    for (i, &w) in rsp_code.iter().enumerate() {
+        cpu.push(lui(T1, (w >> 16) as u16));
+        cpu.push(ori(T1, T1, w as u16));
+        cpu.push(sw(T1, (0x1000 + i * 4) as i16, A0));
+    }
+    // Copy RDP list from RDRAM 0x8000_2000 into DMEM 0xA400_0000 via loop.
+    cpu.push(lui(A1, 0x8000));
+    cpu.push(ori(A1, A1, 0x2000));
+    cpu.push(ori(T2, ZERO, list_bytes));
+    let loop_idx = cpu.len();
+    cpu.push(lw(T3, 0, A1));
+    cpu.push(sw(T3, 0, A0));
+    cpu.push(addiu(A1, A1, 4));
+    cpu.push(addiu(A0, A0, 4));
+    cpu.push(addiu(T2, T2, -4));
+    let back = (loop_idx as i32 - (cpu.len() as i32 + 1)) as i16;
+    cpu.push(bne(T2, ZERO, back));
+    cpu.push(0); // delay slot
+    // Start RSP
+    cpu.push(lui(A2, 0xa408));
+    cpu.push(sw(ZERO, 0, A2)); // SP_PC = 0
+    cpu.push(lui(A2, 0xa404));
+    cpu.push(ori(T1, ZERO, 0xad));
+    cpu.push(sw(T1, 16, A2)); // SP_STATUS
+    // Spin waiting for MI_DP (bit 5) and DPC_CURRENT
+    cpu.push(lui(S0, 0xa410));
+    let wait_idx = cpu.len();
+    cpu.push(lw(V0, 8, S0)); // DPC_CURRENT
+    cpu.push(ori(T4, ZERO, list_bytes));
+    let wait_back = (wait_idx as i32 - (cpu.len() as i32 + 1)) as i16;
+    cpu.push(bne(V0, T4, wait_back));
+    cpu.push(0);
+    cpu.push(0);
+
+    let mut rom = rom_with_code(&cpu);
+    put_u64(&mut rom, 0x2000, &rdp_list);
+
+    let mut m = cartridge::load(&rom, 4).unwrap();
+    // Save dirty-page baseline BEFORE XBUS draw runs.
+    let baseline = m.save_pages(None);
+
+    run_steps(&mut m, 600);
+    assert_eq!(m.cpu().gpr[V0 as usize], u64::from(list_bytes));
+    assert_eq!(m.device_peek(rdp::STATUS), Some(1));
+    assert_eq!(m.device_peek(rdp::CURRENT), Some(u32::from(list_bytes)));
+    assert_eq!(
+        m.device_peek(vi::MI_INTERRUPT).unwrap() & rdp::MI_DP,
+        rdp::MI_DP
+    );
+
+    // Check 16bpp Z-buffer occlusion at row 2:
+    // x=6 (left overlap): Red Z=50 wins over White Z=100 -> 0xF801
+    // x=24 (right overlap): White Z=50 wins over Red Z=100 -> 0xFFFF
+    let row2 = 0x8010_0000 + 2 * 320 * 2;
+    let px = |m: &Machine, x: u32| -> u16 {
+        let word = m.peek(row2 + (x & !1) * 2).unwrap();
+        if x & 1 == 0 {
+            (word >> 16) as u16
+        } else {
+            word as u16
+        }
+    };
+    assert_eq!(px(&m, 6), 0xf801);
+    assert_eq!(px(&m, 24), 0xffff);
+    assert_eq!(px(&m, 18), 0xf801);
+
+    // Dirty-page restore must cleanly undo both color and Z-buffer writes from XBUS!
+    let after_xbus = m.save_pages(Some(&baseline));
+    m.restore_pages(&baseline).unwrap();
+    assert_eq!(px(&m, 6), 0);
+    assert_eq!(px(&m, 24), 0);
+    m.restore_pages(&after_xbus).unwrap();
+    assert_eq!(px(&m, 6), 0xf801);
+    assert_eq!(px(&m, 24), 0xffff);
+}
+
+#[test]
+fn persistent_multi_list_rdp_state_survives_v11_checkpoint_and_rejects_tamper() {
+    // List 1 sets scissor, color image, and switches to 1-cycle mode (ends in Sync_Pipe, NO Sync_Full).
+    // List 2 inherits that state without re-sending Set_Scissor / Set_Color_Image / Set_Other_Modes,
+    // sets Blend_Color and draws a 1-cycle rectangle, ending in Sync_Full.
+    let list1 = [
+        (0x2du64 << 56) | ((320u64 << 2) << 12) | (240u64 << 2),
+        (0x3fu64 << 56) | (3u64 << 51) | (319u64 << 32) | 0x0010_0000, // RGBA32
+        (0x2fu64 << 56) | (3u64 << 38) | (3u64 << 36) | (2u64 << 30), // 1-cycle, no dither, B_M1A_0_2 (blend color)
+        0x27u64 << 56,                                  // Sync_Pipe (no MI_DP!)
+    ];
+    let list2 = [
+        (0x39u64 << 56) | 0x1234_56ff,
+        (0x36u64 << 56) | ((20u64 << 2) << 44) | ((10u64 << 2) << 32) | ((4u64 << 2) << 12) | (2u64 << 2),
+        0x29u64 << 56, // Sync_Full
+    ];
+
+    let cpu = [
+        lui(T0, 0xa410),
+        // Submit List 1 (0x2000..0x2020)
+        ori(T1, ZERO, 0x2000),
+        sw(T1, 0, T0),
+        ori(T1, ZERO, 0x2020),
+        sw(T1, 4, T0),
+        // Submit List 2 (0x2100..0x2118)
+        ori(T1, ZERO, 0x2100),
+        sw(T1, 0, T0),
+        ori(T1, ZERO, 0x2118),
+        sw(T1, 4, T0),
+        0,
+    ];
+    let mut rom = rom_with_code(&cpu);
+    put_u64(&mut rom, 0x2000, &list1);
+    put_u64(&mut rom, 0x2100, &list2);
+
+    let mut m = cartridge::load(&rom, 4).unwrap();
+    run_steps(&mut m, 5);
+    // Sync_Pipe must NOT raise MI_DP, and DPC_CURRENT must equal 0x2020.
+    assert_eq!(m.device_peek(vi::MI_INTERRUPT).unwrap() & rdp::MI_DP, 0);
+    assert_eq!(m.device_peek(rdp::CURRENT), Some(0x2020));
+
+    // Save V11 checkpoint between List 1 and List 2.
+    let mut cp = vec![0u8; m.checkpoint_size()];
+    m.write_checkpoint(&mut cp).unwrap();
+
+    // Tamper with the RDP version byte inside the checkpoint -> must be rejected cleanly.
+    let mut bad = cp.clone();
+    let sum = bad.len() - 8;
+    let rdp_at = sum - m.ram_bytes() - longcouch_64::flashram::STATE_BYTES - rdp::STATE_BYTES;
+    bad[rdp_at] = 99;
+    let h = bad[..sum]
+        .iter()
+        .fold(0xcbf2_9ce4_8422_2325u64, |acc, &b| {
+            (acc ^ b as u64).wrapping_mul(0x100_0000_01b3)
+        });
+    bad[sum..].copy_from_slice(&h.to_be_bytes());
+    let mut checker = cartridge::load(&rom, 4).unwrap();
+    assert_eq!(checker.restore_checkpoint(&bad), Err(RestoreError::Cop0));
+
+    // Resume valid checkpoint and execute List 2 on both machines.
+    checker.restore_checkpoint(&cp).unwrap();
+    run_steps(&mut m, 4);
+    run_steps(&mut checker, 4);
+
+    assert_eq!(m.digest(), checker.digest());
+    assert_eq!(
+        m.device_peek(vi::MI_INTERRUPT).unwrap() & rdp::MI_DP,
+        rdp::MI_DP
+    );
+    assert_eq!(m.device_peek(rdp::CURRENT), Some(0x2118));
+    // Pixel (10, 5) must be blend color RGB 0x123456 with hardware 1-cycle coverage alpha 0xE0.
+    assert_eq!(m.peek(0x8010_0000 + (5 * 320 + 10) * 4), Some(0x1234_56e0));
+    assert_eq!(m.peek(0x8010_0000 + (5 * 320 + 3) * 4), Some(0));
+}
+
+#[test]
+fn split_texture_rectangle_across_dpc_end_writes_survives_v14_checkpoint() {
+    // Fast3D/F3DEX emits 16-byte Texture_Rectangle (0x24) across two 8-byte DPC_END bumps
+    // (and even across XBUS ring-buffer wraps). Verify streaming + mid-command V14 checkpoint.
+    let setup = [
+        (0x2du64 << 56) | ((320u64 << 2) << 12) | (240u64 << 2),
+        (0x3fu64 << 56) | (2u64 << 51) | (319u64 << 32) | 0x0010_0000, // RGBA16 (size=2)
+        (0x3du64 << 56) | (2u64 << 51) | (3u64 << 32) | 0x0000_3000,   // Set_Texture_Image RGBA16 w=4
+        (0x35u64 << 56) | (2u64 << 51) | (1u64 << 41),                 // Set_Tile tile 0 RGBA16 line=1
+        (0x34u64 << 56) | (12u64 << 12) | 12u64,                       // Load_Tile 4x4
+        (0x2fu64 << 56) | (2u64 << 52),                                // CYCLE_TYPE_COPY
+    ];
+    // Texture_Rectangle (0x24): 2 x 64-bit words split across two separate DPC_END writes.
+    let texrect_w0: u64 = (0x24u64 << 56) | ((11u64 << 2) << 44) | ((7u64 << 2) << 32) | ((8u64 << 2) << 12) | (4u64 << 2);
+    let texrect_w1: u64 = (4u64 << 26) | (1u64 << 10); // s=0, t=0, dsdx=4.0 (copy), dtdy=1.0
+    let sync_full: u64 = 0x29u64 << 56;
+
+    let cpu = [
+        lui(T0, 0xa410),
+        // Submit setup (6 words = 48 bytes at 0x2000..0x2030) + word 0 of texrect (0x2030..0x2038)
+        ori(T1, ZERO, 0x2000),
+        sw(T1, 0, T0),
+        ori(T1, ZERO, 0x2038),
+        sw(T1, 4, T0),
+        // Submit word 1 of texrect + Sync_Full from a different address (simulating ring wrap!)
+        ori(T1, ZERO, 0x2200),
+        sw(T1, 0, T0),
+        ori(T1, ZERO, 0x2210),
+        sw(T1, 4, T0),
+        0,
+    ];
+    let mut rom = rom_with_code(&cpu);
+    put_u64(&mut rom, 0x2000, &setup);
+    put_u64(&mut rom, 0x2030, &[texrect_w0]);
+    put_u64(&mut rom, 0x2200, &[texrect_w1, sync_full]);
+    // 4x4 RGBA16 texture at 0x3000 filled with 0xF801 (red)
+    for i in 0..16 {
+        let off = 0x1000 + (0x3000 - 0x400) + i * 2;
+        rom[off..off + 2].copy_from_slice(&0xf801u16.to_be_bytes());
+    }
+
+    let mut m = cartridge::load(&rom, 4).unwrap();
+    m.set_profiling(true);
+    run_steps(&mut m, 5);
+    assert_eq!(m.device_peek(rdp::CURRENT), Some(0x2038));
+    assert_eq!(m.device_peek(vi::MI_INTERRUPT).unwrap() & rdp::MI_DP, 0);
+    // Pixel (8, 4) not drawn yet because texrect word 1 hasn't arrived.
+    let px_word = 0x8010_0000 + (4 * 320 + 8) * 2;
+    assert_eq!(m.peek(px_word).unwrap() >> 16, 0);
+
+    // Checkpoint mid-partial-command and restore into a fresh machine.
+    let mut cp = vec![0u8; m.checkpoint_size()];
+    m.write_checkpoint(&mut cp).unwrap();
+    let mut resumed = cartridge::load(&rom, 4).unwrap();
+    resumed.restore_checkpoint(&cp).unwrap();
+
+    run_steps(&mut m, 4);
+    run_steps(&mut resumed, 4);
+    assert_eq!(m.digest(), resumed.digest());
+    assert_eq!(m.device_peek(vi::MI_INTERRUPT).unwrap() & rdp::MI_DP, rdp::MI_DP);
+    assert_eq!(m.peek(px_word).unwrap() >> 16, 0xf801);
+    assert_eq!(m.frame_profile().rdp_lists, 2);
+    assert_eq!(m.frame_profile().rdp_cmds, 8);
+}

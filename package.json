@@ -1,0 +1,60 @@
+{
+  "name": "@longcouch/n64",
+  "version": "0.1.0-alpha.0",
+  "private": true,
+  "type": "module",
+  "description": "Long Couch 64 is a standalone Rust N64 emulator for browsers and Node.js.",
+  "license": "SEE LICENSE IN LICENSE",
+  "files": [
+    "dist",
+    "sdk",
+    "!sdk/**/*.test.*",
+    "scripts/build.mjs",
+    "tsconfig.json",
+    "docs",
+    "CONTRIBUTING.md",
+    "SECURITY.md",
+    "AGENTS.md",
+    "cpu/llp",
+    "cpu/src",
+    "cpu/NOTICES.md",
+    "cpu/.cargo/config.toml",
+    "cpu/Cargo.toml",
+    "cpu/Cargo.lock",
+    "cpu/LICENSE",
+    "cpu/README.md",
+    "cpu/*-check.mjs",
+    "cpu/harness.mjs",
+    "cpu/examples",
+    "NETPLAY.md"
+  ],
+  "exports": {
+    ".": "./dist/n64.mjs",
+    "./core.wasm": "./dist/longcouch_64.wasm",
+    "./rdp-worker": "./dist/play/rust-rdp-worker.js"
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "prepack": "npm run build",
+    "pretest": "npm run build && npm run guest",
+    "test": "node --test 'sdk/**/*.test.mts'",
+    "verify": "npm run check:llp && npm test && npm run demo && cargo test --manifest-path cpu/Cargo.toml --release --offline --locked && node cpu/wasm-check.mjs && npm run site && node scripts/consumers.mjs",
+    "guest": "sh sunset/compile.sh out",
+    "demo": "node examples/late-input.mjs",
+    "site": "node scripts/site.mjs",
+    "test:browser": "node scripts/browser.mjs",
+    "player": "npm run build && npm run guest && npm run site",
+    "bench": "node benchmark/build.mjs && node benchmark/run.mjs",
+    "bench:web": "npm run build && npm run guest && node benchmark/web-build.mjs",
+    "bench:browser": "npm run bench:web && node benchmark/web-run.mjs",
+    "test:bench": "node --test benchmark/metrics.test.mjs",
+    "bench:repeat": "node benchmark/run.mjs",
+    "check:llp": "node scripts/check-llp.mjs"
+  },
+  "devDependencies": {
+    "@types/node": "22.20.5",
+    "esbuild": "0.28.2",
+    "playwright": "1.65.1",
+    "typescript": "7.0.2"
+  }
+}

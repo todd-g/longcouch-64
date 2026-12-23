@@ -1,0 +1,25 @@
+# LLP 0006 · Rewind and portable state
+
+### D1
+
+[Page snapshots](../src/pages.rs) reuse unchanged pages. Every writer, including DMA and generated code, must report dirty pages. Compare a restore with a full copy across a page boundary.
+
+### D2
+
+Reuse a candidate page only when its bytes agree. A checksum match alone permits collisions. A missed dirty page bypasses even this comparison.
+
+### D3
+
+[The checkpoint codec](../src/checkpoint.rs) defines the layout. Cartridge format 14 includes processor, device, TLB and graphics state, the held display list end and 4 or 8 MiB of RAM. Other machine kinds have their own layouts. Change the version when changing saved state, document compatibility, and test rejection as well as a round trip.
+
+### D4
+
+A checkpoint checksum detects accidental corruption. The host must decide whose checkpoints to accept and verify content and settings. After recovery compare with a control that received the same inputs on time.
+
+### D5
+
+Write host patches at frame boundaries through `oc_patch_ram`. A changed byte must reach page saves, sync hashes and instruction decoding, including both pages of an unaligned halfword. Invalidate generated CPU code when a cached code page changes. Repeating an identical write must leave the caches warm. Verify with the host patch tests in pages_dirty.rs and rust-n64-adapter.test.mts. A restored guest with cold caches must agree with the running host after executing patched instructions.
+
+### D6
+
+Sequential rewind restores through `restore_pages` may restore only the union of pages dirtied since the target snapshot epoch (`DirtyHistory`), preserving decoded instruction pages, page digest hashes, RSP IMEM LRU entries, and unaffected CPU JIT state across unmodified pages. Any modified page in the delta mask must clear its `code_clean` bit, mark `digest_dirty`, and invalidate CPU JIT whenever an active or pending JIT code page or `COP0.FR` changes; non-contiguous restores fall back to a full RAM copy and full cache invalidation. An unrelated restore must preserve pending code invalidations until the JIT checks the active pages.

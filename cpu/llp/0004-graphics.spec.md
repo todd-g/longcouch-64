@@ -1,0 +1,37 @@
+# LLP 0004 · Graphics and guest state
+
+### D1
+
+The [software RDP](../src/rdp.rs) is the reference for drawing into emulated memory. The browser also offers workers and WebGL2. Exercise the chosen backend explicitly and record its settings.
+
+### D2
+
+Mark every modified memory page. A missed write can vanish on rewind even when the live picture looks right.
+
+### D3
+
+Use a small command stream with expected pixels from a documented reference. Resolve differences against hardware evidence where possible.
+
+### D4
+
+Coverage and depth depend on hidden RDRAM bits. Preserve them alongside the visible data during save and restore.
+
+### D5
+
+Derive noise from deterministic state, including the primitive count. Restoring midway through a list must reproduce the next draw.
+
+### D6
+
+Report unsupported drawing modes explicitly. Keep the RDP state needed by the next command, including texture memory, through checkpoint recovery.
+
+### D7
+
+Test the combiner's level-of-detail fraction in single-cycle mode separately from two-cycle drawing.
+
+### D8
+
+A frozen display processor holds the end of the submitted list. Clearing FREEZE runs the pending work. Preserve the held end across a checkpoint and check that the list runs once. See [the regression](../tests/rdp_freeze.rs).
+
+### D9
+
+The WebGL2 RDP backend coalesces adjacent batches on the same color target into one ring slot and defers aliased Z-buffer `Fill_Rectangle` clears until a depth target is bound, while caching immutable `(color, depth)` FBO handles per color target (sharing existing color textures and depth renderbuffers without mutating `DEPTH_ATTACHMENT` on split-screen Z-buffer switches) and keeping the active FBO bound across non-depth passes (`DEPTH_TEST` disabled and `depthMask(false)`). Untextured primitives (`!COPY` and neither `TEXEL0` nor `TEXEL1` sampled, or Live Portrait overrides) skip TMEM and tile-set staging/upload. Flush queued draws before color-target changes, depth-target switches or clears after depth-using draws, color clears, framebuffer-to-TMEM reads, surface invalidation, quality-tier changes, and presentation; discard queued draws on `invalidateAll` so rollback and checkpoint restores never leak stale geometry. Flush the remaining draws before presenting the corrected frame.

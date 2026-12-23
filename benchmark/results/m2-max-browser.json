@@ -1,0 +1,74 @@
+[
+  {
+    "browser": "chromium",
+    "version": "159.0.8154.113",
+    "cpu": "Apple M2 Max",
+    "wasmSha256": "40f9768b90c1f8949eefcc842beeef4d4d5c6cf50d17d597a7701563f0cb3d90",
+    "control": {
+      "ticks": 240,
+      "warmup": 36,
+      "confirmedTicks": 240,
+      "corrections": 0,
+      "peerRollbacks": 0,
+      "replayed": 0,
+      "matchingBytes": 4194304,
+      "steadyP95Ms": 3.2,
+      "correctionP95Ms": null,
+      "fourPeerP95Ms": 5.2,
+      "batchesOverBudget": 0,
+      "elapsedMs": 3994.7,
+      "ramSha256": "41c5e64b325956c43eaedaec3148b2901f8c1eeb11486d0cdd7473067edbefe3"
+    },
+    "delayed": {
+      "ticks": 240,
+      "warmup": 36,
+      "confirmedTicks": 200,
+      "corrections": 10,
+      "peerRollbacks": 30,
+      "replayed": 120,
+      "matchingBytes": 4194304,
+      "steadyP95Ms": 2.6,
+      "correctionP95Ms": 10.4,
+      "fourPeerP95Ms": 4.6,
+      "batchesOverBudget": 0,
+      "elapsedMs": 3994.3,
+      "ramSha256": "41c5e64b325956c43eaedaec3148b2901f8c1eeb11486d0cdd7473067edbefe3"
+    }
+  },
+  {
+    "browser": "webkit",
+    "version": "27.2",
+    "cpu": "Apple M2 Max",
+    "wasmSha256": "40f9768b90c1f8949eefcc842beeef4d4d5c6cf50d17d597a7701563f0cb3d90",
+    "control": {
+      "ticks": 240,
+      "warmup": 36,
+      "confirmedTicks": 240,
+      "corrections": 0,
+      "peerRollbacks": 0,
+      "replayed": 0,
+      "matchingBytes": 4194304,
+      "steadyP95Ms": 3,
+      "correctionP95Ms": null,
+      "fourPeerP95Ms": 5,
+      "batchesOverBudget": 0,
+      "elapsedMs": 3989,
+      "ramSha256": "41c5e64b325956c43eaedaec3148b2901f8c1eeb11486d0cdd7473067edbefe3"
+    },
+    "delayed": {
+      "ticks": 240,
+      "warmup": 36,
+      "confirmedTicks": 200,
+      "corrections": 10,
+      "peerRollbacks": 30,
+      "replayed": 120,
+      "matchingBytes": 4194304,
+      "steadyP95Ms": 3,
+      "correctionP95Ms": 9,
+      "fourPeerP95Ms": 5,
+      "batchesOverBudget": 0,
+      "elapsedMs": 3992,
+      "ramSha256": "41c5e64b325956c43eaedaec3148b2901f8c1eeb11486d0cdd7473067edbefe3"
+    }
+  }
+]

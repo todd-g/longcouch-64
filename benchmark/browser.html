@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Four-player benchmark · Long Couch 64</title>
+<style>
+body{margin:3rem auto;padding:0 1rem;max-width:38rem;background:#100e27;color:#faf9ff;font:16px/1.5 system-ui}
+small,button{font-weight:700;letter-spacing:.05em}small{color:#75e7cc}
+h1{font-size:clamp(1.7rem,6vw,2.4rem);line-height:1.1;margin:.5rem 0}
+canvas,progress{display:block;width:100%;image-rendering:pixelated;accent-color:#75e7cc}
+canvas{background:#19163a;border-radius:10px}progress{height:6px;margin:1rem 0}
+button{background:#fed055;color:#100e27;padding:1rem;border:0;border-radius:8px;cursor:pointer}
+button:disabled{opacity:.6}footer{color:#c4bfdf;margin-top:1rem;font-size:.9rem}
+</style>
+<small>LONG COUCH 64</small><h1>Four players, one race</h1>
+<p>Four copies of the game run in this browser. First they get every input on time. Then we delay ten turns and check whether all four recover.</p>
+<canvas width="160" height="120" id="race" aria-label="Player one's view of the split-screen race"></canvas>
+<progress id="progress" max="240" value="0"></progress>
+<strong id="phase">Two runs · about eight seconds</strong>
+<p id="status" role="status">Keep this tab in the foreground.</p><p id="result"></p>
+<button id="go">Run benchmark</button>
+<footer>Scripted controls · No network or camera · The display shows one copy. The p95 response time is the time within which all four workers replied in 95% of measured ticks.</footer>
+<script>/*BENCH*/</script></html>

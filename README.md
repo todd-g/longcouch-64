@@ -1,0 +1,86 @@
+# Long Couch 64
+
+**A Rust N64 emulator for browser multiplayer.** Each device runs the game locally and exchanges controller inputs. Use LC64 on its own or pair it with the [Long Couch SDK](https://github.com/todd-g/longcouch-sdk).
+
+## Why rebuild the emulator?
+
+- **Browser access.** Join a game from a link without installing an emulator.
+- **Older devices.** Keep gameplay responsive on phones and laptops by matching rendering work to each device.
+- **Performance headroom.** At 60 Hz, each tick gets **16.7 ms**. Leave time for audio, video chat, clip recording and late inputs.
+- **Precise timing.** Our patched [Mupen64Plus-Next](https://github.com/libretro/mupen64plus-libretro-nx) player relied on callbacks to detect progress. LC64 lets the host advance exactly one tick with `step`.
+- **Recovery.** Replay a late turn or bring a disconnected player back into the match from a [checkpoint](NETPLAY.md#4-check-agreement-and-let-a-guest-rejoin).
+
+[Six design decisions behind distributed play](NETPLAY.md)
+
+## How LC64 adapts to each device
+
+- **Memory.** Rewind saves share unchanged [4 KiB pages](cpu/src/pages.rs). Sync checks reuse their checksums.
+- **CPU.** LC64 [compiles frequently executed N64 loops](cpu/src/vr4300_jit.rs) to WebAssembly.
+- **Worker threads.** The [software renderer](sdk/room/rust-rdp-pool.mts) splits the picture into horizontal bands across up to three Web Workers by default.
+- **GPU.** The [WebGL 2 renderer](sdk/room/rust-rdp-webgl2.mts) can drop from 2× to native resolution. The [adapter](sdk/room/rust-n64-adapter.mts) checks GPU load before simplifying textures and restores detail as load falls.
+- **Video chat.** The SDK’s [camera controller](https://github.com/todd-g/longcouch-sdk/blob/main/sdk/play/camera.mjs) adjusts bitrate, resolution and frame rate per connection. Local game timing and dropped clip frames also inform camera quality.
+
+## Benchmark results
+
+**Four players in Chrome, December 21, 2026.** These results cover the [recorded builds](benchmark/GAMEPLAY.md), which predate the latest changes. Against Long Couch’s optimized Mupen64Plus-Next browser build, LC64 took **6–44% less time on the median tick**. Mupen had the lower 95th percentile in all four games. Both ran at about 60 ticks/s.
+
+| Game | LC64 median / p95 | Optimized Mupen median / p95 |
+| --- | ---: | ---: |
+| Mario Kart 64 | 2.95 / 10.62 ms | 4.65 / 6.28 ms |
+| Diddy Kong Racing | 2.60 / 11.33 ms | 3.97 / 7.84 ms |
+| GoldenEye 007 | 3.25 / 11.43 ms | 5.77 / 7.20 ms |
+| Super Smash Bros. | 4.49 / 6.89 ms | 4.77 / 5.77 ms |
+
+Lower is better. The p95 is the time within which 95% of ticks finished. Three runs per scene on one M2 Max with four bots. [Browser results and test conditions](benchmark/GAMEPLAY.md)
+
+- **Late inputs in Smash.** Median [four-tick correction](benchmark/GAMEPLAY.md#late-inputs-in-smash) took **21.64 ms** on LC64, **26.20 ms** on optimized Mupen and **32.58 ms** on the Kaillera Next core. LC64 still missed the 16.67 ms budget on 17 of 18 corrections.
+- **Native CPU comparison.** In a separate [CPU-drawn race](benchmark/README.md#recorded-native-results), median step time was **0.357 ms** for LC64, **0.402 ms** for Mupen64Plus Core and **0.648 ms** for Gopher64. All three produced identical pixels and driver records.
+- **[Run the four-player test](benchmark/README.md#run-in-a-browser).** In Chrome and WebKit, all four LC64 instances matched the on-time control after 10 late inputs triggered 30 peer rollbacks and 120 replayed ticks per race.
+
+## Play before you build
+
+- **Download.** Sign in to GitHub, open [the build runs](https://github.com/todd-g/longcouch-64/actions/workflows/test.yml), and choose a successful push to `main`. Under **Artifacts**, download and unzip **local-player**. If the download has expired, [build the player](#build-from-source).
+- **Start.** Open the downloaded player’s `index.html` in a browser with WebAssembly SIMD support. It works offline.
+- **Try [Three Frames Late](sunset/game.h).** Press Space to start, steer with ← and →, and hold Space to boost. The demo is silent.
+- **Open ROM.** Choose a local, uncompressed `.z64`, `.v64` or `.n64` file. It stays in the tab. No commercial games or firmware are included.
+- **Cartridge limits.** The player uses 8 MiB of emulated RAM and software rendering. Some titles run slowly or halt. Saves disappear on restart.
+
+## Install and build
+
+**Alpha.** [Install from source or a local archive](docs/install.md). Registry publishing is disabled.
+
+- **Rust** — `longcouch-64`. Run the CPU and devices with `cd cpu && cargo run --release --offline --locked -- 600`.
+- **JavaScript** — `@longcouch/n64` for browsers and Node.js. [Parallel software rendering](docs/install.md) requires a cross-origin isolated page. Single-threaded rendering works without shared memory.
+
+### Build from source
+
+- Tested with Rust 1.88.0, Node 22.23.4, npm 10 and Zig 0.14.1.
+- Set `ZIG` to the executable if it’s outside `PATH`.
+- Use a POSIX shell. Skip the first two commands if you are already in the repository.
+
+```sh
+git clone https://github.com/todd-g/longcouch-64.git
+cd longcouch-64
+rustup target add wasm32-unknown-unknown
+npm ci --ignore-scripts
+npm run player
+```
+
+- Open `site/index.html` directly. The file includes the player, Wasm and sample game.
+- Run `npm run demo` to compare on-time and delayed inputs in two instances. See the [testing guide](docs/testing.md) for the full suite.
+
+## Where the console fits
+
+- **Standalone.** Play offline or embed LC64 without an account, room server or SDK.
+- **Multiplayer.** Follow the [SDK host guide](https://github.com/todd-g/longcouch-sdk/blob/main/docs/host.md) to connect seats, calls and game events.
+- **Bots and plugins.** Run the [two-machine race](https://github.com/todd-g/longcouch-sdk/blob/main/docs/gameplay.md#exercise-the-actual-game) to see a bot drive and a plugin announce a confirmed pass.
+
+## Contributing with coding agents
+
+Agent-written and co-authored contributions are welcome.
+
+- Start with [AGENTS.md](AGENTS.md) and the relevant [Linked Literate Programming decision](cpu/llp/0000-core.explainer.md). Source comments such as `@ref LLP 0001#d1` point to those decisions.
+- Reproduce the issue, review the diff and run the [relevant checks](docs/testing.md).
+- In your [pull request](CONTRIBUTING.md), include commands, results and any untested cases. Be ready to explain the change.
+
+[GPL v3 license](LICENSE) · [Security](SECURITY.md) · [Upstream credits](cpu/NOTICES.md) · [Static hosting](docs/hosting.md)

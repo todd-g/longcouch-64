@@ -1,0 +1,35 @@
+name: Test source and packages
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.23.4
+      - run: |
+          rustup toolchain install 1.88.0 --profile minimal --target wasm32-unknown-unknown
+          rustup override set 1.88.0
+          python3 -m pip install --target "$RUNNER_TEMP/zig" ziglang==0.14.1
+          echo "ZIG=$RUNNER_TEMP/zig/ziglang/zig" >> "$GITHUB_ENV"
+      - run: npm ci --ignore-scripts
+      - run: npm run test:bench
+      - run: npm run verify
+      - run: git diff --exit-code
+      - run: npx playwright install --with-deps chromium webkit
+      - run: npm run test:browser
+      - run: node benchmark/web-build.mjs && node benchmark/web-run.mjs
+      - run: test -s site/source.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: local-player
+          path: |
+            site/index.html
+            site/benchmark.html
+            site/source.zip
