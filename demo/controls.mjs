@@ -11,7 +11,10 @@ export function controllerLayout(pad, override = '') {
 // The resting value is outside this interval, and some browsers omit the axis.
 const hat = [0x10, 0x90, 0x80, 0xa0, 0x20, 0x60, 0x40, 0x50];
 function dpad(value) {
-  return Math.abs(value) <= 1.01 ? hat[Math.round((value + 1) * 3.5)] : 0;
+  const position = (value + 1) * 3.5;
+  const index = Math.round(position);
+  // Zero-filled axes fall halfway between directions and must remain neutral.
+  return Math.abs(position - index) < 0.1 ? hat[index] ?? 0 : 0;
 }
 
 // Button indices for the two browser layouts. The raw D-pad is read separately.

@@ -131,9 +131,14 @@ window.onblur = clear;
 document.onvisibilitychange = () => { if (machine && document.hidden) pause(true); };
 const controller = $('controller');
 const layout = $('layout');
+// Return pointer users to gameplay without taking focus from keyboard navigation.
+let pointerSelection = false;
+layout.onpointerdown = () => { pointerSelection = true; };
+layout.onkeydown = () => { pointerSelection = false; };
+layout.onchange = () => { if (pointerSelection) layout.blur(); };
 let connected = false;
 function updateHint() {
-  if (machine) $('hint').textContent = connected ? 'Local cartridge · Press Start or Menu to begin.' : 'Local cartridge · Press Enter to start.';
+  if (machine) $('hint').textContent = connected ? 'Local cartridge · Press Start or Menu to begin.' : 'Local cartridge · Press Enter or tap Start.';
 }
 
 // Poll while paused too. Browsers may hide a paired controller until its first input.
@@ -143,7 +148,9 @@ function readController() {
   try {
     if (navigator.getGamepads) {
       const pads = Array.from(navigator.getGamepads()).filter(p => p?.connected);
-      gamepad = pads.find(p => controllerLayout(p, layout.value));
+      gamepad = layout.value
+        ? pads.find(p => controllerLayout(p) === layout.value) ?? pads[0]
+        : pads.find(p => controllerLayout(p));
       if (gamepad) {
         label = controllerLayout(gamepad, layout.value) === '8bitdo64'
           ? '8BitDo 64 · Player 1' : 'Controller connected · Player 1';
@@ -167,7 +174,9 @@ function input(gamepad) {
   const pad = playerPad(gamepad, down, layout.value);
   for (const button of padButtons) {
     const key = button.dataset.code;
-    button.classList.toggle('held', key === 'Space' ? Boolean(pad.buttons & 1) : key === 'ArrowLeft' ? pad.lx < -32 : pad.lx > 32);
+    const held = key === 'Space' ? pad.buttons & 1 : key === 'Enter' ? pad.buttons & 8
+      : key === 'ArrowLeft' ? pad.lx < -32 : pad.lx > 32;
+    button.classList.toggle('held', Boolean(held));
   }
   taps.clear();
   return pad;

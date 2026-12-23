@@ -37,6 +37,8 @@ const rawWord = (buttons = [], axes = {}) => padInputToN64Word(playerPad({
   axes: { ...raw.axes, ...axes },
 }, () => false));
 assert.equal(rawWord(), 0);
+assert.equal(rawWord([], { 9: 0 }), 0);
+assert.equal(rawWord([], { 9: undefined }), 0);
 assert.equal(rawWord([10, 12]), 0);
 for (const [button, mask] of [[0, 0x8000], [1, 0x4000], [6, 0x20], [7, 0x10], [11, 0x1000]]) {
   assert.equal(rawWord([button]), mask * 65536);
@@ -266,6 +268,19 @@ for (const engine of [chromium, webkit]) {
     const picture = () => page.locator('canvas').evaluate(c => c.toDataURL());
     const start = await picture();
     assert.ok(start.length > 500);
+    await controller.click();
+    const layout = page.locator('#layout');
+    await layout.focus();
+    await layout.dispatchEvent('pointerdown');
+    await layout.selectOption('8bitdo64');
+    assert.equal(await layout.evaluate(el => document.activeElement === el), false);
+    await page.evaluate(() => {
+      window.testPads[0] = { ...window.testPads[1], id: 'Unknown' };
+      window.testPads[1].buttons[11] = { pressed: true };
+    });
+    await page.locator('[data-code="Enter"].held').waitFor();
+    await layout.selectOption('');
+    await controller.click();
     await page.evaluate(() => { window.testPads[1].buttons = [{ pressed: true }]; });
     await page.locator('[data-code="Space"].held').waitFor();
     await page.evaluate(() => { window.testPads = []; });
