@@ -17,14 +17,17 @@ button:active,button.held{transform:translateY(1px);background:#d4e8d8}
 button:disabled{opacity:.55}
 #load,#pad button:last-child{background:#17483f;color:white;border-color:#17483f}
 #load:hover,#pad button.held:last-child{background:#226e58}
-canvas{display:block;width:100%;height:100%;object-fit:contain;image-rendering:pixelated}
-section{aspect-ratio:4/3;position:relative;overflow:hidden;background:#18132e;border:6px solid #162b26;border-radius:12px;margin:14px 0}
+/* @ref LLP 0004#d10 — the N64 scanout can have non-square samples. */
+canvas{display:block;position:absolute;inset:0;width:100%;height:100%;object-fit:fill;image-rendering:pixelated}
+section{box-sizing:content-box;aspect-ratio:4/3;position:relative;overflow:hidden;background:#18132e;border:6px solid #162b26;border-radius:12px;margin:14px 0}
 nav{gap:6px}nav button{flex:1;white-space:nowrap;padding:8px}
 #pad{margin:12px 0;flex-wrap:nowrap}
 #pad button{font-size:18px;flex:1;touch-action:none;user-select:none;-webkit-user-select:none}
 #pad button:last-child{flex:1.9}
 p,summary,footer{font-size:14px}
 p{margin:10px 0}#error{color:#a73422;font-weight:600}
+summary{padding:5px 0}
+#controller{font-weight:600}
 summary,a{cursor:pointer;color:#205848;text-underline-offset:3px}
 footer{margin-top:18px;border-top:1px solid #c6cbbf;padding-top:12px;font-size:12px}
 #status{font:12px ui-monospace,monospace;letter-spacing:.03em}
@@ -36,8 +39,11 @@ footer{margin-top:18px;border-top:1px solid #c6cbbf;padding-top:12px;font-size:1
 <p role="alert" id="error" hidden></p>
 <div id="pad"><button data-code="ArrowLeft" aria-label="Left">←</button><button data-code="ArrowRight" aria-label="Right">→</button><button data-code="Space">A · Boost</button></div>
 <p id="hint">Press Space to race. Steer with ← and →. Hold Space to boost.</p>
-<details><summary>Controls and local files</summary>
-<p>Arrows move the stick. Space or X presses A, Z presses B, Shift presses Z and Enter presses Start. Q/E are L/R, WASD is the D-pad and IJKL are the C buttons. P pauses. Standard gamepads also work.</p>
+<details><summary><span id="controller" role="status">Connect a controller</span></summary>
+<p>Plug in a USB controller or pair one in your device’s Bluetooth settings. Return to this tab and press any button. The first standard gamepad controls Player 1. If it’s unsupported, try a different browser or use the keyboard.</p>
+<p>Use the left stick to steer and the right stick for C buttons. The bottom and right face buttons are A and B. Start or Menu starts the game. The left trigger is Z and the bumpers are L and R.</p></details>
+<details><summary>Keyboard and local files</summary>
+<p>Arrows move the stick. Space or X presses A, Z presses B, Shift presses Z and Enter presses Start. Q/E are L/R, WASD is the D-pad and IJKL are the C buttons. P pauses.</p>
 <p>Choose your own .z64, .n64 or .v64 file up to 64 MiB. It stays in this tab. Compatibility varies. Restart or reload clears progress. The included race is silent.</p></details>
 <footer><span id="status">Starting…</span><a href="source.zip">Source &amp; license</a></footer>
 <script>/*PLAYER*/</script>

@@ -35,3 +35,7 @@ A frozen display processor holds the end of the submitted list. Clearing FREEZE 
 ### D9
 
 The WebGL2 RDP backend coalesces adjacent batches on the same color target into one ring slot and defers aliased Z-buffer `Fill_Rectangle` clears until a depth target is bound, while caching immutable `(color, depth)` FBO handles per color target (sharing existing color textures and depth renderbuffers without mutating `DEPTH_ATTACHMENT` on split-screen Z-buffer switches) and keeping the active FBO bound across non-depth passes (`DEPTH_TEST` disabled and `depthMask(false)`). Untextured primitives (`!COPY` and neither `TEXEL0` nor `TEXEL1` sampled, or Live Portrait overrides) skip TMEM and tile-set staging/upload. Flush queued draws before color-target changes, depth-target switches or clears after depth-using draws, color clears, framebuffer-to-TMEM reads, surface invalidation, quality-tier changes, and presentation; discard queued draws on `invalidateAll` so rollback and checkpoint restores never leak stale geometry. Flush the remaining draws before presenting the corrected frame.
+
+### D10
+
+The [standalone player](../../demo/index.html) presents the full video output in a 4:3 display. A 640 × 237 field and a 320 × 240 frame can fill the same TV screen. Preserve the raw canvas resolution for emulation and scale only its presentation. The [browser checks](../../scripts/browser.mjs) exercise both sizes.

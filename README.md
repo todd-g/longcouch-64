@@ -44,6 +44,7 @@ Lower is better. The p95 is the time within which 95% of ticks finished. Three r
 - **Play now.** [Open the standalone player](https://lc64.longcouch.com/). The demo starts without an account or install.
 - **Play offline.** [Download the ZIP](https://lc64.longcouch.com/longcouch-64.zip), unzip it and open `index.html` in a browser with WebAssembly SIMD support. It includes the [matching source and licenses](https://lc64.longcouch.com/source.zip).
 - **Try [Three Frames Late](sunset/game.h).** Press Space to start, steer with ← and →, and hold Space to boost. The demo is silent.
+- **Controller.** Connect a USB or Bluetooth gamepad and press a button in the player tab. Look for **Controller connected · Player 1**. Expand the controller guide for mappings.
 - **Open ROM.** Choose a local, uncompressed `.z64`, `.v64` or `.n64` file. It stays in the tab. No commercial games or firmware are included.
 - **Cartridge limits.** The player uses 8 MiB of emulated RAM and software rendering. Some titles run slowly or halt. Saves disappear on restart.
 

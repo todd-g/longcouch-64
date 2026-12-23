@@ -3,6 +3,14 @@ import { readFileSync } from 'node:fs';
 import { build } from 'esbuild';
 import { chromium, webkit } from 'playwright';
 import { cartridgeImage } from '../sunset/cartridge.mjs';
+import { playerPad } from '../demo/controls.mjs';
+import { padInputToN64Word } from '@longcouch/n64';
+
+for (const [axis, key, expected] of [[-1, 'KeyJ', 2], [1, 'KeyL', 1]]) {
+  const pad = { axes: [0, 0, axis, 0], buttons: [] };
+  assert.equal(padInputToN64Word(playerPad(pad, () => false)) >>> 16, expected);
+  assert.equal(padInputToN64Word(playerPad(undefined, k => k === key)) >>> 16, expected);
+}
 
 const { outputFiles: glBundleFiles } = await build({
   entryPoints: ['dist/n64.mjs'],
@@ -198,7 +206,50 @@ for (const engine of [chromium, webkit]) {
     await page.waitForFunction(before => document.querySelector('canvas').toDataURL() !== before, start);
     await page.getByText('Pause', { exact: true }).click();
     await status.filter({ hasText: 'Paused' }).waitFor();
+    // VI samples are not necessarily square. Respect the display shape even when a
+    // game produces a wide, single-field picture. Restore the demo buffer afterwards.
+    const display = await page.locator('canvas').evaluate(canvas => {
+      const [w, h] = [canvas.width, canvas.height];
+      const sizes = [[w, h], [640, 237], [320, 240], [640, 480]].map(([width, height]) => {
+        canvas.width = width;
+        canvas.height = height;
+        const rect = canvas.getBoundingClientRect();
+        return { ratio: rect.width / rect.height, fit: getComputedStyle(canvas).objectFit };
+      });
+      canvas.width = w;
+      canvas.height = h;
+      return sizes;
+    });
+    for (const { ratio, fit } of display) {
+      assert.equal(fit, 'fill');
+      assert.ok(Math.abs(ratio - 4 / 3) < 0.001);
+    }
+
+    // Simulate gamepads becoming visible while paused, including sparse browser slots.
+    await page.evaluate(() => {
+      window.testPads = [];
+      Object.defineProperty(navigator, 'getGamepads', { configurable: true, value: () => window.testPads });
+    });
+    const controller = page.locator('#controller');
+    await controller.filter({ hasText: 'Connect a controller' }).waitFor();
+    await page.evaluate(() => {
+      window.testPads = [null, { connected: true, mapping: '', buttons: [], axes: [] }];
+    });
+    await controller.filter({ hasText: 'Unsupported' }).waitFor();
+    await page.evaluate(() => window.testPads.push({
+      connected: true, mapping: 'standard', buttons: [{ pressed: true }], axes: [0, 0, 0, 0],
+    }));
+    await controller.filter({ hasText: 'Controller connected' }).waitFor();
     await page.getByText('Resume', { exact: true }).click();
+    await page.locator('[data-code="Space"].held').waitFor();
+    await page.evaluate(() => { window.testPads = []; });
+    await controller.filter({ hasText: 'Connect a controller' }).waitFor();
+    await page.locator('[data-code="Space"].held').waitFor({ state: 'detached' });
+    await page.evaluate(() => {
+      Object.defineProperty(navigator, 'getGamepads', { configurable: true, value() { throw new Error('blocked'); } });
+    });
+    await controller.filter({ hasText: 'Controller access unavailable' }).waitFor();
+    await page.evaluate(() => { delete navigator.getGamepads; });
     const select = buffer => page.locator('#file').setInputFiles({ name: 'test.z64', mimeType: 'application/octet-stream', buffer });
     await select(Buffer.alloc(16));
     await page.locator('#error').waitFor();
@@ -214,6 +265,6 @@ for (const engine of [chromium, webkit]) {
     assert.deepEqual(errors, []);
     assert.deepEqual(requests, []);
     await runRealWebGl2Tests(browser);
-    console.log(engine.name(), 'offline play, pause, invalid file, cartridge, reload, WebGL2 RDP passed');
+    console.log(engine.name(), '4:3 display, simulated gamepads, offline play, pause, cartridge, reload, WebGL2 RDP passed');
   } finally { await browser.close(); }
 }

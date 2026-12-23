@@ -1,4 +1,5 @@
 import { openRustN64Machine } from '@longcouch/n64';
+import { playerPad } from './controls.mjs';
 
 const $ = id => document.getElementById(id);
 const bytes = text => Uint8Array.from(atob(text), c => c.charCodeAt(0));
@@ -7,7 +8,11 @@ const demo = { data: bytes(RACE_BYTES), name: 'Three Frames Late', format: 'elf'
 const canvas = document.querySelector('canvas');
 let machine, current, paused = false, busy = false, audio, nextSound = 0, last = 0, debt = 0;
 const keys = new Set(), touches = new Map(), taps = new Set();
-function clear() { keys.clear(); touches.clear(); taps.clear(); }
+const padButtons = document.querySelectorAll('[data-code]');
+function clear() {
+  keys.clear(); touches.clear(); taps.clear();
+  for (const button of padButtons) button.classList.remove('held');
+}
 function pause(value) {
   paused = value;
   last = debt = 0;
@@ -65,7 +70,7 @@ async function load(image) {
     current = image;
     soundOff();
     pause(false);
-    $('hint').textContent = image === demo ? 'Press Space to race. Steer with ← and →. Hold Space to boost.' : 'Local cartridge · Enter starts. Open Controls for all bindings.';
+    updateHint();
     document.querySelector('#pad button:last-child').textContent = image === demo ? 'A · Boost' : 'A';
   } catch (e) { error(e); }
   finally { busy = false; }
@@ -91,10 +96,10 @@ $('file').onchange = async event => {
 $('pause').onclick = () => pause(!paused);
 $('reset').onclick = () => load(current ?? demo);
 $('demo').onclick = () => load(demo);
-for (const button of document.querySelectorAll('button')) button.addEventListener('click', e => {
+for (const button of document.querySelectorAll('button,summary')) button.addEventListener('click', e => {
   if (e.detail) button.blur();
 });
-for (const button of document.querySelectorAll('[data-code]')) {
+for (const button of padButtons) {
   button.onpointerdown = e => {
     e.preventDefault();
     button.setPointerCapture(e.pointerId);
@@ -116,29 +121,54 @@ window.onkeydown = e => {
 window.onkeyup = e => keys.delete(e.code);
 window.onblur = clear;
 document.onvisibilitychange = () => { if (document.hidden) pause(true); };
-function input() {
+const controller = $('controller');
+let connected = false;
+function updateHint() {
+  if (current === demo) {
+    $('hint').textContent = connected
+      ? 'Press A to race. Steer with the left stick. Hold A to boost.'
+      : 'Press Space to race. Steer with ← and →. Hold Space to boost.';
+  } else {
+    $('hint').textContent = connected ? 'Local cartridge · Press Start or Menu to begin.' : 'Local cartridge · Press Enter to start.';
+  }
+}
+
+// Poll while paused too. Browsers may hide a paired controller until its first input.
+function readController() {
   let gamepad;
-  try { gamepad = Array.from(navigator.getGamepads?.() ?? []).find(p => p?.mapping === 'standard'); } catch {}
+  let label = 'Controller access unavailable';
+  try {
+    if (navigator.getGamepads) {
+      const pads = Array.from(navigator.getGamepads()).filter(p => p?.connected);
+      gamepad = pads.find(p => p.mapping === 'standard');
+      label = gamepad ? 'Controller connected · Player 1' : pads.length ? 'Unsupported controller' : 'Connect a controller';
+    }
+  } catch { /* A browser policy may disallow gamepad access. */ }
+  if (controller.textContent !== label) controller.textContent = label;
+  if (connected !== Boolean(gamepad)) {
+    connected = Boolean(gamepad);
+    updateHint();
+  }
+  return gamepad;
+}
+function input(gamepad) {
   const down = k => keys.has(k) || taps.has(k) || [...touches.values()].includes(k);
-  const axis = i => Math.round((gamepad?.axes[i] || 0) * 80);
-  const bit = (n, key, index) => down(key) || gamepad?.buttons[index]?.pressed ? 1 << n : 0;
-  const buttons = bit(0,'Space',0) | bit(0,'KeyX',0) | bit(1,'KeyZ',1) | bit(3,'Enter',9) |
-    bit(12,'ShiftLeft',6) | bit(12,'ShiftRight',6) | bit(10,'KeyQ',4) | bit(11,'KeyE',5) |
-    bit(4,'KeyW',12) | bit(5,'KeyS',13) | bit(6,'KeyA',14) | bit(7,'KeyD',15);
-  const stick = (a,b,i) => (Number(down(a))-Number(down(b))) * 80 || axis(i);
-  const pad = { buttons, lx: stick('ArrowRight','ArrowLeft',0), ly: stick('ArrowDown','ArrowUp',1),
-    cx: stick('KeyL','KeyJ',2), cy: stick('KeyK','KeyI',3) };
-  for (const button of document.querySelectorAll('[data-code]')) button.classList.toggle('held', down(button.dataset.code));
+  const pad = playerPad(gamepad, down);
+  for (const button of padButtons) {
+    const key = button.dataset.code;
+    button.classList.toggle('held', key === 'Space' ? Boolean(pad.buttons & 1) : key === 'ArrowLeft' ? pad.lx < -32 : pad.lx > 32);
+  }
   taps.clear();
   return pad;
 }
 function tick(now) {
+  const gamepad = readController();
   if (machine && !paused && !busy) {
     debt = Math.min(3, debt + (last ? (now - last) * 0.06 : 1));
     last = now;
     try {
       while (debt >= 1) {
-        play(machine.step({ pads: { 0: input() } }).audio);
+        play(machine.step({ pads: { 0: input(gamepad) } }).audio);
         debt--;
       }
     } catch (e) { pause(true); error(e); }
