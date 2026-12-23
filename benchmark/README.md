@@ -4,6 +4,8 @@ For LC64 versus Long Couch’s previous browser engine and Kaillera Next, see [f
 
 The two reproducible tests below use the included [Three Frames Late race](../sunset/four.c). The browser test asks whether four independent copies recover from late steering. The native test asks how long three CPU interpreters take to run the same game logic and draw the same pixels.
 
+The [native results](results/m2-max-native.json) record LC64 `09f6481`, which predates this public history. The [browser results](results/m2-max-browser.json) include the tested binary’s `wasmSha256`. Run the tests below to measure your checkout.
+
 ## Run in a browser
 
 Open the built `site/benchmark.html` directly, keep the tab visible and select **Run benchmark**. It includes the game and emulator. It works offline without a ROM download, server, account or install. On a phone, serve the file over HTTPS if the file viewer blocks scripts. A secure context is needed for the final Web Crypto digest.

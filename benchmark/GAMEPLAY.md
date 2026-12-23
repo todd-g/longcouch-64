@@ -2,6 +2,8 @@
 
 The browser comparison uses the engine Long Couch previously shipped as its baseline. These are measurements of four controller ports on one Mac. The [standalone benchmark](README.md) separately measures four browser instances and three native CPU interpreters.
 
+The [recorded run](results/m2-max-gameplay.json) used LC64 `09f6481`, which predates this public history. The `engineSha256.lc64Wasm` field identifies the tested binary. Running the current checkout measures a newer build.
+
 ## What we compared
 
 - **LC64** used the packaged Rust core, WebAssembly and WebGL 2.
