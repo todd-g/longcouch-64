@@ -37,7 +37,7 @@ A host must track missing inputs beyond the adapter's recent confirmation window
 | Player or input changes | `npm run player`, then `npx playwright install chromium webkit` and `npm run test:browser` |
 | Before submitting | `npm run verify` and the applicable browser checks |
 
-Use `CHROME_CHANNEL=chrome npm run test:browser` to use installed Chrome alongside Playwright WebKit. The browser check verifies actual canvas changes, pause and resume, bad input, the four-seat test cartridge, loading the demo again and no network requests. It does not exercise a microphone, a physical controller, real cartridge compatibility or a live network.
+Use `CHROME_CHANNEL=chrome npm run test:browser` to use installed Chrome alongside Playwright WebKit. The browser check verifies the ROM picker, bad input, canvas changes, pause and resume, restart, simulated standard and 8BitDo 64 controls, and no network requests. It loads the four-seat test cartridge from the harness. The standalone player ships without a game. It does not exercise a microphone, a physical controller, real cartridge compatibility or a live network.
 
 `npm run verify` also packs and installs the npm archive and builds a separate Rust consumer from the extracted crate. An optional native timing benchmark is ignored by default. Some Rust tests only exercise private cartridges if explicitly supplied. Keep those files outside Git.
 

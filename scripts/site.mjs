@@ -5,7 +5,7 @@ import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node
 const embed = path => JSON.stringify(readFileSync(path).toString('base64'));
 const { outputFiles } = await build({
   entryPoints: ['demo/player.mjs'], bundle: true, write: false, minify: true, format: 'iife',
-  target: 'es2022', define: { CORE_BYTES: embed('dist/longcouch_64.wasm'), RACE_BYTES: embed('sunset/out/sunset.elf'),
+  target: 'es2022', define: { CORE_BYTES: embed('dist/longcouch_64.wasm'),
     'import.meta.url': 'location.href' },
 });
 mkdirSync('site', { recursive: true });

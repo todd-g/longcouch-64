@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import { build } from 'esbuild';
 import { chromium, webkit } from 'playwright';
 import { cartridgeImage } from '../sunset/cartridge.mjs';
-import { playerPad } from '../demo/controls.mjs';
+import { controllerLayout, playerPad } from '../demo/controls.mjs';
 import { padInputToN64Word } from '@longcouch/n64';
 
 // Verify the final N64 word, including Y inversion and the right stick's C buttons.
@@ -22,6 +22,31 @@ for (const [axis, direction, key, expected] of [
   pad.axes[axis] = direction;
   assert.equal(padInputToN64Word(playerPad(pad, () => false)), expected, key);
   assert.equal(padInputToN64Word(playerPad(undefined, k => k === key)), expected, key);
+}
+
+const raw = {
+  id: '8BitDo 64 BT (Vendor: 2dc8 Product: 3019)', mapping: '', connected: true,
+  axes: [0, 0, 0, 0, 0, 0, 0, 0, 0, 3.29], buttons: [],
+};
+assert.equal(controllerLayout(raw), '8bitdo64');
+assert.equal(controllerLayout({ ...raw, id: '2DC8-3019-Controller' }), '8bitdo64');
+assert.equal(controllerLayout({ ...raw, mapping: 'standard' }), 'standard');
+assert.equal(controllerLayout({ ...raw, id: '2dc8-3018-other' }), '');
+const rawWord = (buttons = [], axes = {}) => padInputToN64Word(playerPad({
+  ...raw, buttons: Array.from({ length: 13 }, (_, i) => ({ pressed: buttons.includes(i) })),
+  axes: { ...raw.axes, ...axes },
+}, () => false));
+assert.equal(rawWord(), 0);
+assert.equal(rawWord([10, 12]), 0);
+for (const [button, mask] of [[0, 0x8000], [1, 0x4000], [6, 0x20], [7, 0x10], [11, 0x1000]]) {
+  assert.equal(rawWord([button]), mask * 65536);
+}
+for (const z of [8, 9]) assert.equal(rawWord([z]), 0x20000000);
+assert.equal(rawWord([], { 2: -1, 5: 1 }), 0x60000);
+assert.equal(rawWord([], { 2: 1, 5: -1 }), 0x90000);
+assert.equal(rawWord([], { 0: -1, 1: -1, 3: 1 }), 0xb050);
+for (const [i, mask] of [8, 9, 1, 5, 4, 6, 2, 10].entries()) {
+  assert.equal(rawWord([], { 9: -1 + 2 * i / 7 }), mask * 0x1000000, 'hat ' + i);
 }
 
 const { outputFiles: glBundleFiles } = await build({
@@ -209,17 +234,48 @@ for (const engine of [chromium, webkit]) {
     page.on('request', r => { if (r.url() !== file) requests.push(r.url()); });
     await page.goto(file);
     const status = page.locator('#status');
-    await page.waitForFunction(() => /Frame [1-9]/.test(document.querySelector('#status').textContent));
+    const load = page.getByRole('button', { name: 'LOAD ROM', exact: true });
+    await load.waitFor();
+    assert.equal(await status.textContent(), 'Local player');
+    assert.equal(await page.locator('nav').isVisible(), false);
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
+    const controller = page.locator('#controller');
+    await page.evaluate(pad => {
+      window.testPads = [null, { ...pad, id: 'Unknown' }];
+      Object.defineProperty(navigator, 'getGamepads', { configurable: true, value: () => window.testPads });
+    }, raw);
+    await controller.filter({ hasText: 'Choose a controller layout' }).waitFor();
+    await controller.click();
+    await page.selectOption('#layout', '8bitdo64');
+    await controller.filter({ hasText: '8BitDo 64' }).waitFor();
+    await page.selectOption('#layout', '');
+    await controller.filter({ hasText: 'Choose a controller layout' }).waitFor();
+    await page.evaluate(pad => { window.testPads = [null, pad]; }, raw);
+    await controller.filter({ hasText: '8BitDo 64' }).waitFor();
+    await controller.click();
+    const choose = async (button, buffer) => {
+      const [picker] = await Promise.all([page.waitForEvent('filechooser'), button.click()]);
+      await picker.setFiles({ name: 'test.z64', mimeType: 'application/octet-stream', buffer });
+    };
+    await choose(load, Buffer.alloc(16));
+    await page.locator('#error').waitFor();
+    await choose(load, cartridge);
+    await status.filter({ hasText: /Local ROM .*Frame [1-9]/ }).waitFor();
+    assert.equal(await load.isVisible(), false);
+    assert.match(await page.locator('#hint').textContent(), /Start or Menu/);
     const picture = () => page.locator('canvas').evaluate(c => c.toDataURL());
     const start = await picture();
     assert.ok(start.length > 500);
+    await page.evaluate(() => { window.testPads[1].buttons = [{ pressed: true }]; });
+    await page.locator('[data-code="Space"].held').waitFor();
+    await page.evaluate(() => { window.testPads = []; });
+    await controller.filter({ hasText: 'Connect a controller' }).waitFor();
     await page.keyboard.press('Space');
     await page.waitForFunction(before => document.querySelector('canvas').toDataURL() !== before, start);
     await page.getByText('Pause', { exact: true }).click();
     await status.filter({ hasText: 'Paused' }).waitFor();
     // VI samples are not necessarily square. Respect the display shape even when a
-    // game produces a wide, single-field picture. Restore the demo buffer afterwards.
+    // game produces a wide, single-field picture. Restore the cartridge buffer afterwards.
     const display = await page.locator('canvas').evaluate(canvas => {
       const [w, h] = [canvas.width, canvas.height];
       const sizes = [[w, h], [640, 237], [320, 240], [640, 480]].map(([width, height]) => {
@@ -238,50 +294,45 @@ for (const engine of [chromium, webkit]) {
     }
 
     // Simulate gamepads becoming visible while paused, including sparse browser slots.
-    await page.evaluate(() => {
-      window.testPads = [];
-      Object.defineProperty(navigator, 'getGamepads', { configurable: true, value: () => window.testPads });
-    });
-    const controller = page.locator('#controller');
-    await controller.filter({ hasText: 'Connect a controller' }).waitFor();
-    await page.evaluate(() => {
-      window.testPads = [null, { connected: true, mapping: '', buttons: [], axes: [] }];
-    });
-    await controller.filter({ hasText: 'Unsupported' }).waitFor();
-    await page.evaluate(() => window.testPads.push({
+    await page.evaluate(() => window.testPads.push(null, {
       connected: true, mapping: 'standard', buttons: [{ pressed: true }], axes: [0, 0, 0, 0],
     }));
     await controller.filter({ hasText: 'Controller connected' }).waitFor();
     const announcement = page.locator('body > [role="status"]');
     assert.match(await announcement.textContent(), /Controller connected/);
-    assert.match(await page.locator('#hint').textContent(), /left stick/);
+    assert.match(await page.locator('#hint').textContent(), /Start or Menu/);
     await page.getByText('Resume', { exact: true }).click();
     await page.locator('[data-code="Space"].held').waitFor();
     await page.evaluate(() => { window.testPads = []; });
     await controller.filter({ hasText: 'Connect a controller' }).waitFor();
     assert.equal(await announcement.textContent(), 'Controller disconnected');
-    assert.match(await page.locator('#hint').textContent(), /Press Space/);
+    assert.match(await page.locator('#hint').textContent(), /Press Enter/);
     await page.locator('[data-code="Space"].held').waitFor({ state: 'detached' });
     await page.evaluate(() => {
       Object.defineProperty(navigator, 'getGamepads', { configurable: true, value() { throw new Error('blocked'); } });
     });
     await controller.filter({ hasText: 'Controller access unavailable' }).waitFor();
     await page.evaluate(() => { delete navigator.getGamepads; });
-    const select = buffer => page.locator('#file').setInputFiles({ name: 'test.z64', mimeType: 'application/octet-stream', buffer });
-    await select(Buffer.alloc(16));
+    const change = page.locator('#change');
+    await choose(change, Buffer.alloc(16));
     await page.locator('#error').waitFor();
-    await select(cartridge);
-    await page.waitForFunction(() => /Local ROM .*Frame [1-9]/.test(document.querySelector('#status').textContent));
+    await status.filter({ hasText: /Local ROM .*Frame [1-9]/ }).waitFor();
+    await page.getByText('Pause', { exact: true }).click();
+    await page.locator('#reset').click();
+    await status.filter({ hasText: /Local ROM .*Frame [1-9]/ }).waitFor();
+    await page.getByText('Pause', { exact: true }).click();
+    await choose(change, cartridge);
+    await status.filter({ hasText: /Local ROM .*Frame [1-9]/ }).waitFor();
     const cartStart = await picture();
-    assert.notEqual(cartStart, start);
     await page.keyboard.press('Space');
     await page.waitForFunction(before => document.querySelector('canvas').toDataURL() !== before, cartStart);
-    await page.getByText('Load demo', { exact: true }).click();
-    await page.waitForFunction(() => /Three Frames Late .*Frame [1-9]/.test(document.querySelector('#status').textContent));
     assert.equal(await page.locator('#error').isVisible(), false);
+    await page.reload();
+    await load.waitFor();
+    assert.equal(await status.textContent(), 'Local player');
     assert.deepEqual(errors, []);
     assert.deepEqual(requests, []);
     await runRealWebGl2Tests(browser);
-    console.log(engine.name(), '4:3 display, simulated gamepads, offline play, pause, cartridge, reload, WebGL2 RDP passed');
+    console.log(engine.name(), 'ROM picker, 4:3 display, simulated standard and 8BitDo 64 gamepads, offline play, pause, cartridge, reload, WebGL2 RDP passed');
   } finally { await browser.close(); }
 }

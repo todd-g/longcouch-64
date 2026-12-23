@@ -6,6 +6,7 @@
 <title>Long Couch 64 · Local player</title>
 <style>
 *{box-sizing:border-box}
+[hidden]{display:none!important}
 body{margin:auto;width:min(640px,94vw,calc(122vh - 280px));min-width:min(94vw,350px);padding:clamp(10px,3vh,32px) 0;color:#182c28;background:#f4f2e9;font:15px/1.45 system-ui,sans-serif}
 header,nav,footer,#pad{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 header,footer{justify-content:space-between}
@@ -15,11 +16,18 @@ button{font:inherit;font-weight:600;font-size:14px;border:1px solid #bbbeb2;back
 button:hover{border-color:#20483e}
 button:active,button.held{transform:translateY(1px);background:#d4e8d8}
 button:disabled{opacity:.55}
-#load,#pad button:last-child{background:#17483f;color:white;border-color:#17483f}
-#load:hover,#pad button.held:last-child{background:#226e58}
+#change,#pad button:last-child{background:#17483f;color:white;border-color:#17483f}
+#change:hover,#pad button.held:last-child{background:#226e58}
 /* @ref LLP 0004#d10 — the N64 scanout can have non-square samples. */
 canvas{display:block;position:absolute;inset:0;width:100%;height:100%;object-fit:fill;image-rendering:pixelated}
 section{box-sizing:content-box;aspect-ratio:4/3;position:relative;overflow:hidden;background:#18132e;border:6px solid #162b26;border-radius:12px;margin:14px 0}
+#welcome{position:absolute;inset:0;display:grid;place-items:center;background:radial-gradient(ellipse at center,#205348,#102e29)}
+#load{display:flex;align-items:center;gap:14px;padding:.8em 1.25em;font-size:clamp(22px,4vw,30px);letter-spacing:.045em;font-weight:800;color:#153932;background:#fffaf0;border:0;border-radius:12px;box-shadow:0 5px 0 #abbba8}
+#load:hover{background:#fff}
+#load:active{box-shadow:0 2px 0 #abbba8;transform:translateY(3px)}
+#load:focus-visible{outline:3px solid #ffc775;outline-offset:8px}
+#formats{position:absolute;top:calc(50% + clamp(55px,8vw,72px));color:#d2e7d9;font:14px ui-monospace,monospace;letter-spacing:.05em}
+#layout{margin-left:6px;font:inherit;padding:5px;border-radius:6px;background:#fffdf6;color:inherit}
 nav{gap:6px}nav button{flex:1;white-space:nowrap;padding:8px}
 #pad{margin:12px 0;flex-wrap:nowrap}
 #pad button{font-size:18px;flex:1;touch-action:none;user-select:none;-webkit-user-select:none}
@@ -34,19 +42,28 @@ footer{margin-top:18px;border-top:1px solid #c6cbbf;padding-top:12px;font-size:1
 #status{font:12px ui-monospace,monospace;letter-spacing:.03em}
 @media(max-width:410px){nav button{font-size:12px;padding:9px 4px}#pad button{font-size:15px}}
 </style>
-<header><h1>Long Couch <b>64</b></h1><input type="file" id="file" accept=".z64,.n64,.v64" hidden><button id="load">Open ROM…</button></header>
-<section><canvas width="160" height="120" aria-label="Emulator video"></canvas></section>
-<nav><button id="pause">Pause</button><button id="reset">Restart</button><button id="audio">Sound off</button><button id="demo">Load demo</button></nav>
+<header><h1>Long Couch <b>64</b></h1><input type="file" id="file" accept=".z64,.n64,.v64" hidden><button id="change" hidden>Change ROM…</button></header>
+<section><canvas width="160" height="120" aria-label="Emulator video"></canvas>
+<div id="welcome">
+<button id="load" aria-describedby="formats">
+<svg aria-hidden="true" width="1.2em" height="1.2em" viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linejoin="round">
+<path d="M3 27V11l4-5h18l4 5v16H3Z"/><path d="M10 6v10h12V6M9 27v-5h14v5"/></svg>
+LOAD ROM</button>
+<span id="formats">.z64 &nbsp; .n64 &nbsp; .v64</span>
+</div></section>
+<nav hidden><button id="pause">Pause</button><button id="reset">Restart</button><button id="audio">Sound off</button></nav>
 <p role="alert" id="error" hidden></p>
-<div id="pad"><button data-code="ArrowLeft" aria-label="Left">←</button><button data-code="ArrowRight" aria-label="Right">→</button><button data-code="Space">A · Boost</button></div>
-<p id="hint">Press Space to race. Steer with ← and →. Hold Space to boost.</p>
+<div id="pad" hidden><button data-code="ArrowLeft" aria-label="Left">←</button><button data-code="ArrowRight" aria-label="Right">→</button><button data-code="Space">A</button></div>
+<p id="hint">Choose a ROM from your device. It stays in this tab.</p>
 <span id="announcement" role="status"></span>
 <details><summary id="controller">Connect a controller</summary>
-<p>Plug in a USB controller or pair one in your device’s Bluetooth settings. Return to this tab and press any button. The first standard gamepad controls Player 1. If it’s unsupported, try a different browser or use the keyboard.</p>
-<p>Use the left stick to steer and the right stick for C buttons. The bottom and right face buttons are A and B. Start or Menu starts the game. The left trigger is Z and the bumpers are L and R.</p></details>
+<p>Plug in a USB controller or pair one in your device’s Bluetooth settings. Return to this tab and press any button. The first supported controller plays as Player 1.</p>
+<label>Layout<select id="layout"><option value="">Automatic</option><option value="8bitdo64">8BitDo 64</option><option value="standard">Standard</option></select></label>
+<p>If the controls don’t match, choose a layout above. On the 8BitDo 64, use the labeled buttons and either Z trigger.</p>
+<p>On standard controllers, use the left stick to steer and the right stick for C buttons. The bottom and right face buttons are A and B. Start or Menu starts the game. The left trigger is Z and the bumpers are L and R.</p></details>
 <details><summary>Keyboard and local files</summary>
 <p>Arrows move the stick. Space or X presses A, Z presses B, Shift presses Z and Enter presses Start. Q/E are L/R, WASD is the D-pad and IJKL are the C buttons. P pauses.</p>
-<p>Choose your own .z64, .n64 or .v64 file up to 64 MiB. It stays in this tab. Compatibility varies. Restart or reload clears progress. The included race is silent.</p></details>
-<footer><span id="status">Starting…</span><a href="source.zip">Source &amp; license</a></footer>
+<p>Choose your own .z64, .n64 or .v64 file up to 64 MiB. It stays in this tab. Compatibility varies. Restart or reload clears progress.</p></details>
+<footer><span id="status">Local player</span><a href="source.zip">Source &amp; license</a></footer>
 <script>/*PLAYER*/</script>
 </html>

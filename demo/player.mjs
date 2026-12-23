@@ -1,10 +1,9 @@
 import { openRustN64Machine } from '@longcouch/n64';
-import { playerPad } from './controls.mjs';
+import { controllerLayout, playerPad } from './controls.mjs';
 
 const $ = id => document.getElementById(id);
 const bytes = text => Uint8Array.from(atob(text), c => c.charCodeAt(0));
-const wasm = WebAssembly.compile(bytes(CORE_BYTES));
-const demo = { data: bytes(RACE_BYTES), name: 'Three Frames Late', format: 'elf' };
+let wasm;
 const canvas = document.querySelector('canvas');
 let machine, current, paused = false, busy = false, audio, nextSound = 0, last = 0, debt = 0;
 const keys = new Set(), touches = new Map(), taps = new Set();
@@ -55,13 +54,17 @@ function play(chunk) {
   source.start(start);
   nextSound = start + buffer.duration;
 }
-async function load(image) {
+async function load(file) {
   if (busy) return;
   busy = true;
   $('error').hidden = true;
+  $('load').disabled = $('change').disabled = true;
+  $('status').textContent = 'Loading…';
   try {
+    const image = file ? await cartridge(file) : current;
+    wasm ??= await WebAssembly.compile(bytes(CORE_BYTES));
     const next = await openRustN64Machine({
-      wasm: await wasm, rom: image.data, format: image.format, ramMiB: image === demo ? 0 : 8,
+      wasm, rom: image.data, format: 'cartridge', ramMiB: 8,
       activeSlots: [0], delay: 0, rdpWorkers: 0, stepBudget: 32000000, hashInterval: 60,
       gameId: 'local', contentId: image.name, canvas,
     });
@@ -69,33 +72,38 @@ async function load(image) {
     machine = next;
     current = image;
     soundOff();
-    pause(false);
+    $('welcome').hidden = true;
+    $('change').hidden = $('pad').hidden = document.querySelector('nav').hidden = false;
+    pause(document.hidden);
     updateHint();
-    document.querySelector('#pad button:last-child').textContent = image === demo ? 'A · Boost' : 'A';
-  } catch (e) { error(e); }
-  finally { busy = false; }
+  } catch (e) {
+    error(e);
+    if (!machine) $('status').textContent = 'Local player';
+  } finally {
+    busy = false;
+    $('load').disabled = $('change').disabled = false;
+  }
 }
-$('load').onclick = () => $('file').click();
-$('file').onchange = async event => {
+$('load').onclick = $('change').onclick = () => $('file').click();
+$('file').onchange = event => {
   const file = event.target.files[0];
   event.target.value = '';
-  if (!file || busy) return;
-  try {
-    if (file.size < 0x101000 || file.size > 64 * 1024 * 1024 || file.size % 4) throw Error('Invalid cartridge size. Choose a complete, uncompressed ROM.');
-    const data = new Uint8Array(await file.arrayBuffer());
-    const magic = new DataView(data.buffer).getUint32(0);
-    const mask = { 0x80371240: 0, 0x37804012: 1, 0x40123780: 3 }[magic];
-    if (mask === undefined) throw Error('Unrecognized cartridge header.');
-    if (mask) for (let i = 0; i < data.length; i++) {
-      const j = i ^ mask;
-      if (j > i) [data[i], data[j]] = [data[j], data[i]];
-    }
-    await load({ name: file.name, format: 'cartridge', data });
-  } catch (e) { error(e); }
+  if (file) load(file);
 };
+async function cartridge(file) {
+  if (file.size < 0x101000 || file.size > 64 * 1024 * 1024 || file.size % 4) throw Error('Invalid cartridge size. Choose a complete, uncompressed ROM.');
+  const data = new Uint8Array(await file.arrayBuffer());
+  const magic = new DataView(data.buffer).getUint32(0);
+  const mask = { 0x80371240: 0, 0x37804012: 1, 0x40123780: 3 }[magic];
+  if (mask === undefined) throw Error('Unrecognized cartridge header.');
+  if (mask) for (let i = 0; i < data.length; i++) {
+    const j = i ^ mask;
+    if (j > i) [data[i], data[j]] = [data[j], data[i]];
+  }
+  return { name: file.name, data };
+}
 $('pause').onclick = () => pause(!paused);
-$('reset').onclick = () => load(current ?? demo);
-$('demo').onclick = () => load(demo);
+$('reset').onclick = () => load();
 for (const button of document.querySelectorAll('button,summary')) button.addEventListener('click', e => {
   if (e.detail) button.blur();
 });
@@ -111,7 +119,7 @@ for (const button of padButtons) {
 }
 const bindings = ['Space','KeyX','KeyZ','ShiftLeft','ShiftRight','Enter','KeyW','KeyS','KeyA','KeyD','KeyQ','KeyE','KeyI','KeyK','KeyJ','KeyL','ArrowLeft','ArrowRight','ArrowUp','ArrowDown'];
 window.onkeydown = e => {
-  if (e.ctrlKey || e.metaKey || e.altKey || (['Enter','Space'].includes(e.code) && e.target.matches('button,summary,a'))) return;
+  if (!machine || e.target.matches('select') || e.ctrlKey || e.metaKey || e.altKey || (['Enter','Space'].includes(e.code) && e.target.matches('button,summary,a'))) return;
   if (e.code === 'KeyP' && !e.repeat) pause(!paused);
   if (!bindings.includes(e.code)) return;
   e.preventDefault();
@@ -120,17 +128,12 @@ window.onkeydown = e => {
 };
 window.onkeyup = e => keys.delete(e.code);
 window.onblur = clear;
-document.onvisibilitychange = () => { if (document.hidden) pause(true); };
+document.onvisibilitychange = () => { if (machine && document.hidden) pause(true); };
 const controller = $('controller');
+const layout = $('layout');
 let connected = false;
 function updateHint() {
-  if (!current || current === demo) {
-    $('hint').textContent = connected
-      ? 'Press A to race. Steer with the left stick. Hold A to boost.'
-      : 'Press Space to race. Steer with ← and →. Hold Space to boost.';
-  } else {
-    $('hint').textContent = connected ? 'Local cartridge · Press Start or Menu to begin.' : 'Local cartridge · Press Enter to start.';
-  }
+  if (machine) $('hint').textContent = connected ? 'Local cartridge · Press Start or Menu to begin.' : 'Local cartridge · Press Enter to start.';
 }
 
 // Poll while paused too. Browsers may hide a paired controller until its first input.
@@ -140,8 +143,13 @@ function readController() {
   try {
     if (navigator.getGamepads) {
       const pads = Array.from(navigator.getGamepads()).filter(p => p?.connected);
-      gamepad = pads.find(p => p.mapping === 'standard');
-      label = gamepad ? 'Controller connected · Player 1' : pads.length ? 'Unsupported controller' : 'Connect a controller';
+      gamepad = pads.find(p => controllerLayout(p, layout.value));
+      if (gamepad) {
+        label = controllerLayout(gamepad, layout.value) === '8bitdo64'
+          ? '8BitDo 64 · Player 1' : 'Controller connected · Player 1';
+      } else {
+        label = pads.length ? 'Choose a controller layout' : 'Connect a controller';
+      }
     }
   } catch { /* A browser policy may disallow gamepad access. */ }
   if (controller.textContent !== label) {
@@ -156,7 +164,7 @@ function readController() {
 }
 function input(gamepad) {
   const down = k => keys.has(k) || taps.has(k) || [...touches.values()].includes(k);
-  const pad = playerPad(gamepad, down);
+  const pad = playerPad(gamepad, down, layout.value);
   for (const button of padButtons) {
     const key = button.dataset.code;
     button.classList.toggle('held', key === 'Space' ? Boolean(pad.buttons & 1) : key === 'ArrowLeft' ? pad.lx < -32 : pad.lx > 32);
@@ -176,8 +184,7 @@ function tick(now) {
       }
     } catch (e) { pause(true); error(e); }
   }
-  if (machine) $('status').textContent = (current === demo ? demo.name : 'Local ROM') + ' · ' + (paused ? 'Paused' : 'Frame ' + machine.frame);
+  if (machine && !busy) $('status').textContent = 'Local ROM · ' + (paused ? 'Paused' : 'Frame ' + machine.frame);
   requestAnimationFrame(tick);
 }
-load(demo);
 requestAnimationFrame(tick);
