@@ -22,7 +22,7 @@ Derive noise from deterministic state, including the primitive count. Restoring 
 
 ### D6
 
-Report unsupported drawing modes explicitly. Keep the RDP state needed by the next command, including texture memory, through checkpoint recovery.
+Report unsupported drawing modes explicitly. Keep the RDP state needed by the next command, including copy-on-write texture memory (`Arc<[u16; 2048]>`) and trailing partial hidden-bit pages, through rollback and checkpoint recovery. Any cached pre-decoded RGBA16 TLUT (`Ctx::tlut_rgba16` / `tlut_pal_uniform`) is transient scratch and must be invalidated whenever upper TMEM (`0x400..0x800`) is modified by `LoadTLUT`/`LoadTile`/`LoadBlock`, parallel TMEM patches/init packets, or snapshot restores, falling back to exact per-slot TMEM reads for non-uniform banks.
 
 ### D7
 

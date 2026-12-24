@@ -1912,6 +1912,7 @@ impl ImemCache {
         }
     }
 
+    #[cfg(any(test, all(target_arch = "wasm32", target_feature = "simd128")))]
     #[inline(always)]
     pub(crate) fn is_exact_safe(&self, pc: u16, next_pc: u16) -> bool {
         if next_pc != (pc.wrapping_add(4) & 0xFFC) {
@@ -2326,6 +2327,130 @@ static SRV_SWIZ_TABLE: Align16<16> = {
     Align16(t)
 };
 
+/// 16x16 swizzle table for inline Wasm SIMD LPV/LUV (any `e`):
+/// row `idx` places bytes `(idx + i) & 15` into low bytes of 16-bit lanes `i = 0..8`.
+static LPV_SWIZ_TABLE: Align16<16> = {
+    let mut t = [[0x80u8; 16]; 16];
+    let mut idx = 0;
+    while idx < 16 {
+        let mut i = 0;
+        while i < 8 {
+            t[idx][i * 2] = ((idx + i) & 15) as u8;
+            i += 1;
+        }
+        idx += 1;
+    }
+    Align16(t)
+};
+
+/// 16x16 swizzle table for inline Wasm SIMD LHV (any `e`):
+/// row `idx` places bytes `(idx + 2*i) & 15` into low bytes of 16-bit lanes `i = 0..8`.
+static LHV_SWIZ_TABLE: Align16<16> = {
+    let mut t = [[0x80u8; 16]; 16];
+    let mut idx = 0;
+    while idx < 16 {
+        let mut i = 0;
+        while i < 8 {
+            t[idx][i * 2] = ((idx + i * 2) & 15) as u8;
+            i += 1;
+        }
+        idx += 1;
+    }
+    Align16(t)
+};
+
+/// 16x16 swizzle table for inline Wasm SIMD LFV (any `e`):
+/// row `idx` places bytes `(idx + 4*i) & 15` into low bytes of lanes `0..4`
+/// and `(idx + 4*i + 8) & 15` into low bytes of lanes `4..8`.
+static LFV_SWIZ_TABLE: Align16<16> = {
+    let mut t = [[0x80u8; 16]; 16];
+    let mut idx = 0;
+    while idx < 16 {
+        let mut i = 0;
+        while i < 4 {
+            t[idx][i * 2] = ((idx + i * 4) & 15) as u8;
+            t[idx][8 + i * 2] = ((idx + i * 4 + 8) & 15) as u8;
+            i += 1;
+        }
+        idx += 1;
+    }
+    Align16(t)
+};
+
+/// 8x16 swizzle table for inline Wasm SIMD SHV (any `e` and any `da & 7`):
+/// row `idx` scatters the 8 high bytes (`2*i + 1`) into offsets `(idx + 2*i) & 15`.
+static SHV_SWIZ_TABLE: Align16<8> = {
+    let mut t = [[0x80u8; 16]; 8];
+    let mut idx = 0;
+    while idx < 8 {
+        let mut j = 0;
+        while j < 16 {
+            if (j & 1) == (idx & 1) {
+                let i = ((j + 16 - idx) & 15) >> 1;
+                t[idx][j] = (i * 2 + 1) as u8;
+            }
+            j += 1;
+        }
+        idx += 1;
+    }
+    Align16(t)
+};
+
+/// 8x16 right-rotation swizzle table for inline Wasm SIMD SWV and unaligned STV:
+/// row `r` (`0..8`) maps output lane `j` to source byte `(j - r) & 15`.
+static ROT_RIGHT_TABLE: Align16<8> = {
+    let mut t = [[0u8; 16]; 8];
+    let mut r = 0;
+    while r < 8 {
+        let mut j = 0;
+        while j < 16 {
+            t[r][j] = ((j + 16 - r) & 15) as u8;
+            j += 1;
+        }
+        r += 1;
+    }
+    Align16(t)
+};
+
+/// Static 256x16 byte table mapping an 8-bit flag byte (`VCO`/`VCC`/`VCE`)
+/// directly to a 128-bit `i16x8` lane mask (`0xFFFF` for set bit, `0x0000` for clear).
+/// Constant linear-memory address across all Wasm instances sharing compiled RSP JIT modules.
+#[allow(dead_code)]
+static MASK8_TABLE: Align16<256> = {
+    let mut t = [[0u8; 16]; 256];
+    let mut m = 0usize;
+    while m < 256 {
+        let mut lane = 0usize;
+        while lane < 8 {
+            if ((m >> lane) & 1) != 0 {
+                t[m][lane * 2] = 0xFF;
+                t[m][lane * 2 + 1] = 0xFF;
+            }
+            lane += 1;
+        }
+        m += 1;
+    }
+    Align16(t)
+};
+
+#[allow(dead_code)]
+#[inline(always)]
+pub(crate) fn mask8_table_ptr() -> u32 {
+    MASK8_TABLE.0.as_ptr() as usize as u32
+}
+
+#[allow(dead_code)]
+#[inline(always)]
+pub(crate) fn shv_swiz_table_ptr() -> u32 {
+    SHV_SWIZ_TABLE.0.as_ptr() as usize as u32
+}
+
+#[allow(dead_code)]
+#[inline(always)]
+pub(crate) fn rot_right_table_ptr() -> u32 {
+    ROT_RIGHT_TABLE.0.as_ptr() as usize as u32
+}
+
 #[allow(dead_code)]
 #[inline(always)]
 pub(crate) fn lqv_mask_table_ptr() -> u32 {
@@ -2342,6 +2467,24 @@ pub(crate) fn lrv_swiz_table_ptr() -> u32 {
 #[inline(always)]
 pub(crate) fn srv_swiz_table_ptr() -> u32 {
     SRV_SWIZ_TABLE.0.as_ptr() as usize as u32
+}
+
+#[allow(dead_code)]
+#[inline(always)]
+pub(crate) fn lpv_swiz_table_ptr() -> u32 {
+    LPV_SWIZ_TABLE.0.as_ptr() as usize as u32
+}
+
+#[allow(dead_code)]
+#[inline(always)]
+pub(crate) fn lhv_swiz_table_ptr() -> u32 {
+    LHV_SWIZ_TABLE.0.as_ptr() as usize as u32
+}
+
+#[allow(dead_code)]
+#[inline(always)]
+pub(crate) fn lfv_swiz_table_ptr() -> u32 {
+    LFV_SWIZ_TABLE.0.as_ptr() as usize as u32
 }
 
 #[inline(always)]
@@ -3198,20 +3341,6 @@ impl Rsp {
     #[inline]
     pub(crate) fn put_imem_cache(&mut self, cache: std::sync::Arc<ImemCache>) {
         self.imem_cache.active = Some(cache);
-    }
-
-    /// Take the derived IMEM cache slot (preserving LRU / compiled JIT entries across snapshot restores).
-    #[inline]
-    pub(crate) fn take_imem_cache_slot(&mut self) -> ImemCacheSlot {
-        std::mem::take(&mut self.imem_cache)
-    }
-
-    /// Restore a previously taken derived IMEM cache slot and clear its active pointer so the
-    /// next RSP step re-validates against the restored `imem` bytes.
-    #[inline]
-    pub(crate) fn restore_imem_cache_slot(&mut self, mut slot: ImemCacheSlot) {
-        slot.invalidate();
-        self.imem_cache = slot;
     }
 
     /// Lower bound on consecutive non-faulting quiet ticks from current `(pc, next_pc)`
@@ -5554,10 +5683,48 @@ impl Rsp {
         }
     }
 
-    // ---- Checkpoints ----
+    // ---- Checkpoints & zero-allocation snapshot restore ----
 
-    pub fn to_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(STATE_BYTES);
+    /// Restore all architectural RSP state from `src` in-place, reusing `dmem`/`imem`
+    /// heap buffers and preserving `self.imem_cache` across rollback restores.
+    pub(crate) fn restore_from(&mut self, src: &Rsp) {
+        self.dmem.copy_from_slice(&src.dmem[..]);
+        if !ImemCache::eq_imem(&self.imem, &src.imem) {
+            self.imem.copy_from_slice(&src.imem[..]);
+            self.imem_cache.invalidate();
+        }
+        self.dpc_regs = src.dpc_regs.clone();
+        self.gpr = src.gpr;
+        self.pc = src.pc;
+        self.next_pc = src.next_pc;
+        self.status = src.status;
+        self.semaphore = src.semaphore;
+        self.vpr = src.vpr;
+        self.acc_hi_md = src.acc_hi_md;
+        self.acc_lo = src.acc_lo;
+        self.vco = src.vco;
+        self.vcc = src.vcc;
+        self.vce = src.vce;
+        self.mem_addr = src.mem_addr;
+        self.dram_addr = src.dram_addr;
+        self.dma_len = src.dma_len;
+        self.dma_dir = src.dma_dir;
+        self.dma_remaining = src.dma_remaining;
+        self.latch_mem_addr = src.latch_mem_addr;
+        self.latch_dram_addr = src.latch_dram_addr;
+        self.pending_mem_addr = src.pending_mem_addr;
+        self.pending_dram_addr = src.pending_dram_addr;
+        self.pending_len = src.pending_len;
+        self.pending_dir = src.pending_dir;
+        self.div_in = src.div_in;
+        self.div_out = src.div_out;
+        self.div_dp = src.div_dp;
+    }
+
+    /// Write [`STATE_BYTES`] directly into `out` without temporary heap allocations.
+    pub fn write_bytes(&self, out: &mut [u8]) {
+        assert_eq!(out.len(), STATE_BYTES);
+        let mut pos = 0usize;
         for w in [
             self.pc as u32,
             self.next_pc as u32,
@@ -5575,19 +5742,23 @@ impl Rsp {
         .into_iter()
         .chain(self.gpr)
         {
-            out.extend_from_slice(&w.to_be_bytes());
+            out[pos..pos + 4].copy_from_slice(&w.to_be_bytes());
+            pos += 4;
         }
         let acc_hi = self.acc_hi();
         let acc_md = self.acc_md();
         for lane in self.vpr.iter().flatten().chain(&acc_hi).chain(&acc_md).chain(&self.acc_lo) {
-            out.extend_from_slice(&lane.to_be_bytes());
+            out[pos..pos + 2].copy_from_slice(&lane.to_be_bytes());
+            pos += 2;
         }
-        out.extend_from_slice(&self.dmem[..]);
-        out.extend_from_slice(&self.imem[..]);
-        out.extend_from_slice(&(self.div_in as u32).to_be_bytes());
-        out.extend_from_slice(&(self.div_out as u32).to_be_bytes());
-        out.extend_from_slice(&(self.div_dp as u32).to_be_bytes());
+        out[pos..pos + 4096].copy_from_slice(&self.dmem[..]);
+        pos += 4096;
+        out[pos..pos + 4096].copy_from_slice(&self.imem[..]);
+        pos += 4096;
         for w in [
+            self.div_in as u32,
+            self.div_out as u32,
+            self.div_dp as u32,
             self.latch_mem_addr,
             self.latch_dram_addr,
             self.pending_mem_addr,
@@ -5595,9 +5766,15 @@ impl Rsp {
             self.pending_len,
             self.pending_dir as u32,
         ] {
-            out.extend_from_slice(&w.to_be_bytes());
+            out[pos..pos + 4].copy_from_slice(&w.to_be_bytes());
+            pos += 4;
         }
-        debug_assert_eq!(out.len(), STATE_BYTES);
+        debug_assert_eq!(pos, STATE_BYTES);
+    }
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = vec![0u8; STATE_BYTES];
+        self.write_bytes(&mut out);
         out
     }
 
@@ -5737,32 +5914,112 @@ impl Rsp {
     pub fn sync_hash_into(&self, mut h: u64) -> u64 {
         const P1: u64 = 0x9E37_79B1_85EB_CA87;
         const P2: u64 = 0xC2B2_AE3D_27D4_EB4F;
+        const ZERO_HASH4K: u64 = {
+            let mut h0 = 0x243F_6A88_85A3_08D3u64;
+            let mut h1 = 0x1319_8A2E_0370_7344u64;
+            let mut h2 = 0xA409_3822_299F_31D0u64;
+            let mut h3 = 0x082E_FA98_EC4E_6C89u64;
+            let mut i = 0;
+            while i < 128 {
+                h0 = h0.rotate_left(31).wrapping_mul(P1);
+                h1 = h1.rotate_left(31).wrapping_mul(P1);
+                h2 = h2.rotate_left(31).wrapping_mul(P1);
+                h3 = h3.rotate_left(31).wrapping_mul(P1);
+                i += 1;
+            }
+            h0.rotate_left(1)
+                .wrapping_add(h1.rotate_left(7))
+                .wrapping_add(h2.rotate_left(12))
+                .wrapping_add(h3.rotate_left(18))
+        };
         #[inline(always)]
         fn mix(mut h: u64, v: u64) -> u64 {
             h ^= v.wrapping_mul(P2).rotate_left(31).wrapping_mul(P1);
             h.rotate_left(27).wrapping_mul(P1).wrapping_add(0x85EB_CA77_C2B2_AE63)
         }
         #[inline]
-        fn hash4k(bytes: &[u8; 4096]) -> u64 {
-            let mut h0 = 0x243F_6A88_85A3_08D3u64;
-            let mut h1 = 0x1319_8A2E_0370_7344u64;
-            let mut h2 = 0xA409_3822_299F_31D0u64;
-            let mut h3 = 0x082E_FA98_EC4E_6C89u64;
-            let (blocks, _) = bytes.as_chunks::<32>();
-            for b in blocks {
-                let w0 = u64::from_le_bytes(b[0..8].try_into().unwrap());
-                let w1 = u64::from_le_bytes(b[8..16].try_into().unwrap());
-                let w2 = u64::from_le_bytes(b[16..24].try_into().unwrap());
-                let w3 = u64::from_le_bytes(b[24..32].try_into().unwrap());
-                h0 = h0.wrapping_add(w0.wrapping_mul(P2)).rotate_left(31).wrapping_mul(P1);
-                h1 = h1.wrapping_add(w1.wrapping_mul(P2)).rotate_left(31).wrapping_mul(P1);
-                h2 = h2.wrapping_add(w2.wrapping_mul(P2)).rotate_left(31).wrapping_mul(P1);
-                h3 = h3.wrapping_add(w3.wrapping_mul(P2)).rotate_left(31).wrapping_mul(P1);
+        fn is_zero_4k(bytes: &[u8; 4096]) -> bool {
+            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+            {
+                use core::arch::wasm32::*;
+                let ptr = bytes.as_ptr();
+                let mut i = 0usize;
+                while i < 4096 {
+                    unsafe {
+                        let a = v128_load(ptr.add(i).cast::<v128>());
+                        let b = v128_load(ptr.add(i + 16).cast::<v128>());
+                        let c = v128_load(ptr.add(i + 32).cast::<v128>());
+                        let d = v128_load(ptr.add(i + 48).cast::<v128>());
+                        if v128_any_true(v128_or(v128_or(a, b), v128_or(c, d))) {
+                            return false;
+                        }
+                    }
+                    i += 64;
+                }
+                true
             }
-            h0.rotate_left(1)
-                .wrapping_add(h1.rotate_left(7))
-                .wrapping_add(h2.rotate_left(12))
-                .wrapping_add(h3.rotate_left(18))
+            #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+            {
+                let (blocks, _) = bytes.as_chunks::<64>();
+                blocks.iter().all(|block| {
+                    let (w, _) = block.as_chunks::<8>();
+                    (u64::from_ne_bytes(w[0])
+                        | u64::from_ne_bytes(w[1])
+                        | u64::from_ne_bytes(w[2])
+                        | u64::from_ne_bytes(w[3])
+                        | u64::from_ne_bytes(w[4])
+                        | u64::from_ne_bytes(w[5])
+                        | u64::from_ne_bytes(w[6])
+                        | u64::from_ne_bytes(w[7]))
+                        == 0
+                })
+            }
+        }
+        #[inline]
+        fn hash4k(bytes: &[u8; 4096]) -> u64 {
+            let ptr = bytes.as_ptr();
+            unsafe {
+                let w0 = u64::from_le(ptr.cast::<u64>().read_unaligned());
+                let w1 = u64::from_le(ptr.add(8).cast::<u64>().read_unaligned());
+                let w2 = u64::from_le(ptr.add(16).cast::<u64>().read_unaligned());
+                let w3 = u64::from_le(ptr.add(24).cast::<u64>().read_unaligned());
+                if (w0 | w1 | w2 | w3) == 0 && is_zero_4k(bytes) {
+                    return ZERO_HASH4K;
+                }
+                let mut h0 = 0x243F_6A88_85A3_08D3u64
+                    .wrapping_add(w0.wrapping_mul(P2))
+                    .rotate_left(31)
+                    .wrapping_mul(P1);
+                let mut h1 = 0x1319_8A2E_0370_7344u64
+                    .wrapping_add(w1.wrapping_mul(P2))
+                    .rotate_left(31)
+                    .wrapping_mul(P1);
+                let mut h2 = 0xA409_3822_299F_31D0u64
+                    .wrapping_add(w2.wrapping_mul(P2))
+                    .rotate_left(31)
+                    .wrapping_mul(P1);
+                let mut h3 = 0x082E_FA98_EC4E_6C89u64
+                    .wrapping_add(w3.wrapping_mul(P2))
+                    .rotate_left(31)
+                    .wrapping_mul(P1);
+                let mut p = ptr.add(32);
+                let end = ptr.add(4096);
+                while p < end {
+                    let w0 = u64::from_le(p.cast::<u64>().read_unaligned());
+                    let w1 = u64::from_le(p.add(8).cast::<u64>().read_unaligned());
+                    let w2 = u64::from_le(p.add(16).cast::<u64>().read_unaligned());
+                    let w3 = u64::from_le(p.add(24).cast::<u64>().read_unaligned());
+                    h0 = h0.wrapping_add(w0.wrapping_mul(P2)).rotate_left(31).wrapping_mul(P1);
+                    h1 = h1.wrapping_add(w1.wrapping_mul(P2)).rotate_left(31).wrapping_mul(P1);
+                    h2 = h2.wrapping_add(w2.wrapping_mul(P2)).rotate_left(31).wrapping_mul(P1);
+                    h3 = h3.wrapping_add(w3.wrapping_mul(P2)).rotate_left(31).wrapping_mul(P1);
+                    p = p.add(32);
+                }
+                h0.rotate_left(1)
+                    .wrapping_add(h1.rotate_left(7))
+                    .wrapping_add(h2.rotate_left(12))
+                    .wrapping_add(h3.rotate_left(18))
+            }
         }
         h = mix(h, (u64::from(self.pc) << 16) | u64::from(self.next_pc) | (u64::from(self.status) << 32));
         h = mix(h, u64::from(self.semaphore) | (u64::from(self.mem_addr) << 32));

@@ -263,6 +263,10 @@ struct BurstSlowCtx {
     rsp_snap: *mut rsp::RspQuietSnap,
     base_steps: u64,
     profiling: bool,
+    rsp_mode: u8,
+    rsp_chunk_start: u32,
+    rsp_chunk_end: u32,
+    rsp_instrs: u32,
     rsp_fault_out: Option<(u64, rsp::RspFault)>,
 }
 
@@ -293,6 +297,10 @@ impl Default for BurstSlowCtx {
             rsp_snap: core::ptr::null_mut(),
             base_steps: 0,
             profiling: false,
+            rsp_mode: 0,
+            rsp_chunk_start: 0,
+            rsp_chunk_end: 0,
+            rsp_instrs: 0,
             rsp_fault_out: None,
         }
     }
@@ -414,8 +422,7 @@ fn ram_burst_cop0_mut(
 }
 
 #[inline(never)]
-fn ram_burst_can_step_nonquiet(ctx_ptr: *mut BurstSlowCtx, rdp_guard: bool) -> bool {
-    let ctx = unsafe { &*ctx_ptr };
+fn ram_burst_can_step_nonquiet(ctx: &BurstSlowCtx, rdp_guard: bool) -> bool {
     if ctx.cart_ptr.is_null() || ctx.video_ptr.is_null() || ctx.sys_ptr.is_null() {
         return false;
     }
@@ -446,17 +453,227 @@ fn ram_burst_can_step_nonquiet(ctx_ptr: *mut BurstSlowCtx, rdp_guard: bool) -> b
 }
 
 #[inline(never)]
-fn ram_burst_rsp_lead(ctx_ptr: *mut BurstSlowCtx, cache: &rsp::ImemCache, cap: u32, safe: u32) -> u32 {
-    let ctx = unsafe { &mut *ctx_ptr };
+fn ram_burst_rsp_lead(ctx: &mut BurstSlowCtx, cache: &rsp::ImemCache, cap: u32, safe: u32) -> u32 {
     let cart = unsafe { &mut *ctx.cart_ptr };
     let snap = unsafe { &mut *ctx.rsp_snap };
     cart.rsp.run_quiet_lead(cap, safe, cache, snap)
 }
 
+/// Out-of-line RSP chunk-boundary orchestration for `ram_burst<_, _, true, _>`.
+/// Runs at each RSP chunk boundary (1 instruction in non-quiet mode, up to 768 in
+/// speculative lead chunks, or up to `SAFE_CAP` = 4096 in ordinary quiet chunks), keeping
+/// all `RSP_CHUNKED` monomorphizations compact without adding a shadow-stack frame to `ram_burst`.
+/// Returns the next `rsp_chunk_end` (> 0) to continue, or 0 to break out of the burst.
+/// @ref LLP 0002#d2 [implements]
+#[inline(never)]
+fn ram_burst_rsp_chunk_step(
+    ctx: &mut BurstSlowCtx,
+    cache: &rsp::ImemCache,
+    rdp_guard: bool,
+    done: u32,
+    max_steps: u32,
+    prev_pc: u64,
+    stop_outer: bool,
+) -> u32 {
+    if ctx.rsp_mode == 2 {
+        ctx.rsp_mode = 0;
+        let chunk_done = done - ctx.rsp_chunk_start;
+        if done == ctx.rsp_chunk_end {
+            let (safe, dma_rem) = {
+                let rsp = unsafe { &mut *(*ctx.cart_ptr).rsp };
+                rsp.advance_dma_countdown(chunk_done);
+                ctx.rsp_instrs += chunk_done;
+                ctx.rsp_chunk_start = done;
+                if stop_outer || done >= max_steps {
+                    return 0;
+                }
+                (u32::from(rsp.safe_steps_with(cache)), rsp.dma_remaining())
+            };
+            if safe > 0 && dma_rem != 1 {
+                let rem_b = max_steps - done;
+                let dma_cap = if dma_rem > 1 { rem_b.min(dma_rem - 1) } else { rem_b };
+                if safe + 24 <= dma_cap && safe < 96 {
+                    let ran = ram_burst_rsp_lead(ctx, cache, dma_cap.min(768), safe);
+                    if ran > 0 {
+                        ctx.rsp_chunk_end = done + ran;
+                        ctx.rsp_mode = 2;
+                        return ctx.rsp_chunk_end;
+                    }
+                }
+                ctx.rsp_chunk_end = done + dma_cap.min(safe);
+                return ctx.rsp_chunk_end;
+            }
+            if ram_burst_can_step_nonquiet(ctx, rdp_guard) {
+                ctx.rsp_mode = 1;
+                ctx.rsp_chunk_end = done + 1;
+                return ctx.rsp_chunk_end;
+            }
+            return 0;
+        } else {
+            ram_burst_rsp_rollback(ctx, cache, chunk_done);
+            ctx.rsp_instrs += chunk_done;
+            return 0;
+        }
+    }
+    if ctx.rsp_mode == 1 {
+        ctx.rsp_mode = 0;
+        if done == ctx.rsp_chunk_start {
+            return 0;
+        }
+        let rc = ram_burst_step_rsp_nonquiet(ctx, prev_pc, rdp_guard, cache);
+        if rc == 0 {
+            return 0;
+        }
+        if rc == 1 {
+            ctx.rsp_chunk_start = done;
+        }
+        let debt = done - ctx.rsp_chunk_start;
+        if !stop_outer && done < max_steps {
+            let (safe, dma_rem) = {
+                let rsp = unsafe { &*(*ctx.cart_ptr).rsp };
+                (u32::from(rsp.safe_steps_with(cache)), rsp.dma_remaining())
+            };
+            let cap = if dma_rem > 1 {
+                safe.min(dma_rem - 1)
+            } else if dma_rem == 1 {
+                0
+            } else {
+                safe
+            };
+            if debt == 0 && safe > 0 && dma_rem != 1 {
+                let rem_b = max_steps - done;
+                let dma_cap = if dma_rem > 1 { rem_b.min(dma_rem - 1) } else { rem_b };
+                if safe + 24 <= dma_cap && safe < 96 {
+                    let ran = ram_burst_rsp_lead(ctx, cache, dma_cap.min(768), safe);
+                    if ran > 0 {
+                        ctx.rsp_chunk_end = done + ran;
+                        ctx.rsp_mode = 2;
+                        return ctx.rsp_chunk_end;
+                    }
+                }
+            }
+            if cap > debt {
+                ctx.rsp_chunk_end = max_steps.min(ctx.rsp_chunk_start.saturating_add(cap));
+                return ctx.rsp_chunk_end;
+            }
+            if debt == 0 && ram_burst_can_step_nonquiet(ctx, rdp_guard) {
+                ctx.rsp_mode = 1;
+                ctx.rsp_chunk_end = done + 1;
+                return ctx.rsp_chunk_end;
+            }
+        }
+        if debt > 0 {
+            let rsp = unsafe { &mut *(*ctx.cart_ptr).rsp };
+            rsp.run_quiet_unchecked_with_cache(u64::from(debt), cache);
+            ctx.rsp_instrs += debt;
+        }
+        return 0;
+    }
+    let chunk_done = done - ctx.rsp_chunk_start;
+    let may_continue = !stop_outer && done == ctx.rsp_chunk_end && done < max_steps;
+    if may_continue && chunk_done > 0 {
+        let (debt, safe, dma_rem) = {
+            let rsp = unsafe { &mut *(*ctx.cart_ptr).rsp };
+            let ran = rsp.run_quiet_jit_prefer(u64::from(chunk_done), cache) as u32;
+            rsp.advance_dma_countdown(ran);
+            ctx.rsp_instrs += ran;
+            ctx.rsp_chunk_start += ran;
+            let debt = done - ctx.rsp_chunk_start;
+            (debt, u32::from(rsp.safe_steps_with(cache)), rsp.dma_remaining())
+        };
+        let cap = if dma_rem > 1 {
+            safe.min(dma_rem - 1)
+        } else if dma_rem == 1 {
+            0
+        } else {
+            safe
+        };
+        if debt == 0 && safe > 0 && dma_rem != 1 {
+            let rem_b = max_steps - done;
+            let dma_cap = if dma_rem > 1 { rem_b.min(dma_rem - 1) } else { rem_b };
+            if safe + 24 <= dma_cap && safe < 96 {
+                let lead = ram_burst_rsp_lead(ctx, cache, dma_cap.min(768), safe);
+                if lead > 0 {
+                    ctx.rsp_chunk_end = done + lead;
+                    ctx.rsp_mode = 2;
+                    return ctx.rsp_chunk_end;
+                }
+            }
+        }
+        if cap > debt {
+            ctx.rsp_chunk_end = max_steps.min(ctx.rsp_chunk_start.saturating_add(cap));
+            return ctx.rsp_chunk_end;
+        }
+        if debt > 0 {
+            let (safe2, dma_rem2) = {
+                let rsp = unsafe { &mut *(*ctx.cart_ptr).rsp };
+                rsp.run_quiet_unchecked_with_cache(u64::from(debt), cache);
+                rsp.advance_dma_countdown(debt);
+                ctx.rsp_instrs += debt;
+                ctx.rsp_chunk_start = done;
+                (u32::from(rsp.safe_steps_with(cache)), rsp.dma_remaining())
+            };
+            if safe2 > 0 && dma_rem2 != 1 {
+                let rem_b = max_steps - done;
+                let dma_cap2 = if dma_rem2 > 1 { rem_b.min(dma_rem2 - 1) } else { rem_b };
+                if safe2 + 24 <= dma_cap2 && safe2 < 96 {
+                    let lead = ram_burst_rsp_lead(ctx, cache, dma_cap2.min(768), safe2);
+                    if lead > 0 {
+                        ctx.rsp_chunk_end = done + lead;
+                        ctx.rsp_mode = 2;
+                        return ctx.rsp_chunk_end;
+                    }
+                }
+                ctx.rsp_chunk_end = done + dma_cap2.min(safe2);
+                return ctx.rsp_chunk_end;
+            }
+        }
+        if ram_burst_can_step_nonquiet(ctx, rdp_guard) {
+            ctx.rsp_mode = 1;
+            ctx.rsp_chunk_end = done + 1;
+            return ctx.rsp_chunk_end;
+        }
+        return 0;
+    }
+    if chunk_done > 0 {
+        let rsp = unsafe { &mut *(*ctx.cart_ptr).rsp };
+        rsp.run_quiet_unchecked_with_cache(u64::from(chunk_done), cache);
+        rsp.advance_dma_countdown(chunk_done);
+        ctx.rsp_instrs += chunk_done;
+        ctx.rsp_chunk_start = done;
+    }
+    if stop_outer || done < ctx.rsp_chunk_end || done >= max_steps {
+        return 0;
+    }
+    let (safe, dma_rem) = {
+        let rsp = unsafe { &*(*ctx.cart_ptr).rsp };
+        (u32::from(rsp.safe_steps_with(cache)), rsp.dma_remaining())
+    };
+    if safe > 0 && dma_rem != 1 {
+        let rem_b = max_steps - done;
+        let dma_cap = if dma_rem > 1 { rem_b.min(dma_rem - 1) } else { rem_b };
+        if safe + 24 <= dma_cap && safe < 96 {
+            let lead = ram_burst_rsp_lead(ctx, cache, dma_cap.min(768), safe);
+            if lead > 0 {
+                ctx.rsp_chunk_end = done + lead;
+                ctx.rsp_mode = 2;
+                return ctx.rsp_chunk_end;
+            }
+        }
+        ctx.rsp_chunk_end = done + dma_cap.min(safe);
+        return ctx.rsp_chunk_end;
+    }
+    if ram_burst_can_step_nonquiet(ctx, rdp_guard) {
+        ctx.rsp_mode = 1;
+        ctx.rsp_chunk_end = done + 1;
+        return ctx.rsp_chunk_end;
+    }
+    0
+}
+
 #[cold]
 #[inline(never)]
-fn ram_burst_rsp_rollback(ctx_ptr: *mut BurstSlowCtx, cache: &rsp::ImemCache, actual_steps: u32) {
-    let ctx = unsafe { &mut *ctx_ptr };
+fn ram_burst_rsp_rollback(ctx: &mut BurstSlowCtx, cache: &rsp::ImemCache, actual_steps: u32) {
     let cart = unsafe { &mut *ctx.cart_ptr };
     let snap = unsafe { &*ctx.rsp_snap };
     cart.rsp.rollback_quiet_lead(actual_steps, cache, snap);
@@ -469,12 +686,11 @@ fn ram_burst_rsp_rollback(ctx_ptr: *mut BurstSlowCtx, cache: &rsp::ImemCache, ac
 ///        coalesces into the next RSP JIT chunk without stepping off-leader!
 #[inline(never)]
 fn ram_burst_step_rsp_nonquiet(
-    ctx_ptr: *mut BurstSlowCtx,
+    ctx: &mut BurstSlowCtx,
     prev_pc: u64,
     rdp_guard: bool,
     cache: &rsp::ImemCache,
 ) -> u32 {
-    let ctx = unsafe { &mut *ctx_ptr };
     let cart = unsafe { &mut *ctx.cart_ptr };
     let dirty = unsafe { &*ctx.dirty };
     let profile = unsafe { &mut *ctx.profile_ptr };
@@ -619,9 +835,11 @@ fn ram_burst_store_slow(ctx_ptr: *mut BurstSlowCtx, p: usize, val: u64, size_tag
     };
     let pg = p >> 12;
     let dirty = unsafe { &*ctx.dirty };
-    if dirty.mark_byte_if_not_code(p) {
+    let (not_code_clean, _) = dirty.mark_store_if_not_code(p, words);
+    if not_code_clean {
         let pp = pg << 12;
-        if pg < vr4300_jit::SAFE_MAP_PAGES
+        if !dirty.is_jit_watched(pg)
+            && pg < vr4300_jit::SAFE_MAP_PAGES
             && pg.wrapping_sub(ctx.ai_pg_lo) >= ctx.ai_pg_cnt
             && (ctx.rdp_c_len == 0 || pp >= ctx.rdp_c_lo + ctx.rdp_c_len || ctx.rdp_c_lo >= pp + 4096)
             && (ctx.rdp_z_len == 0 || pp >= ctx.rdp_z_lo + ctx.rdp_z_len || ctx.rdp_z_lo >= pp + 4096)
@@ -737,10 +955,61 @@ fn sdr(t: u64, m: u64, k: u32) -> u64 {
     (m & !mask) | (t << shift)
 }
 
-fn fnv(h: u64, bytes: &[u8]) -> u64 {
-    bytes
-        .iter()
-        .fold(h, |h, &b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3))
+const FNV_PRIME: u64 = 0x100_0000_01b3;
+const FNV_ZERO_8: u64 = FNV_PRIME.wrapping_pow(8);
+const FNV_ZERO_64: u64 = FNV_PRIME.wrapping_pow(64);
+
+#[inline(always)]
+fn fnv_word(mut h: u64, w: u64) -> u64 {
+    if w == 0 {
+        return h.wrapping_mul(FNV_ZERO_8);
+    }
+    h = (h ^ (w & 0xff)).wrapping_mul(FNV_PRIME);
+    h = (h ^ ((w >> 8) & 0xff)).wrapping_mul(FNV_PRIME);
+    h = (h ^ ((w >> 16) & 0xff)).wrapping_mul(FNV_PRIME);
+    h = (h ^ ((w >> 24) & 0xff)).wrapping_mul(FNV_PRIME);
+    h = (h ^ ((w >> 32) & 0xff)).wrapping_mul(FNV_PRIME);
+    h = (h ^ ((w >> 40) & 0xff)).wrapping_mul(FNV_PRIME);
+    h = (h ^ ((w >> 48) & 0xff)).wrapping_mul(FNV_PRIME);
+    (h ^ (w >> 56)).wrapping_mul(FNV_PRIME)
+}
+
+/// Bit-exact FNV-1a 64-bit hash with 64-byte and 8-byte zero-run fast-forwarding
+/// (`(h ^ 0) * P == h * P` in `Z / 2^64 Z`) and 8x unrolled word loads.
+#[inline(never)]
+pub(crate) fn fnv(mut h: u64, bytes: &[u8]) -> u64 {
+    let (blocks, rest) = bytes.as_chunks::<64>();
+    for block in blocks {
+        let (words, _) = block.as_chunks::<8>();
+        let w0 = u64::from_le_bytes(words[0]);
+        let w1 = u64::from_le_bytes(words[1]);
+        let w2 = u64::from_le_bytes(words[2]);
+        let w3 = u64::from_le_bytes(words[3]);
+        let w4 = u64::from_le_bytes(words[4]);
+        let w5 = u64::from_le_bytes(words[5]);
+        let w6 = u64::from_le_bytes(words[6]);
+        let w7 = u64::from_le_bytes(words[7]);
+        if (w0 | w1 | w2 | w3 | w4 | w5 | w6 | w7) == 0 {
+            h = h.wrapping_mul(FNV_ZERO_64);
+        } else {
+            h = fnv_word(h, w0);
+            h = fnv_word(h, w1);
+            h = fnv_word(h, w2);
+            h = fnv_word(h, w3);
+            h = fnv_word(h, w4);
+            h = fnv_word(h, w5);
+            h = fnv_word(h, w6);
+            h = fnv_word(h, w7);
+        }
+    }
+    let (words, tail) = rest.as_chunks::<8>();
+    for word in words {
+        h = fnv_word(h, u64::from_le_bytes(*word));
+    }
+    for &b in tail {
+        h = (h ^ b as u64).wrapping_mul(FNV_PRIME);
+    }
+    h
 }
 const FNV_SEED: u64 = 0xcbf2_9ce4_8422_2325;
 
@@ -953,8 +1222,9 @@ impl Machine {
         if dst != src {
             dst.copy_from_slice(src);
             let epoch = self.dirty.code_epoch();
+            let jit_ep = self.dirty.jit_epoch();
             self.dirty.mark_range(address, width);
-            if self.dirty.code_epoch() != epoch {
+            if self.dirty.jit_epoch() != jit_ep || self.dirty.code_epoch() != epoch {
                 self.invalidate_cpu_jit();
             }
         }
@@ -962,10 +1232,17 @@ impl Machine {
     }
 
     fn invalidate_cpu_jit(&mut self) {
-        self.cpu_jit.invalidate();
+        self.cpu_jit.invalidate(&self.dirty);
         self.icache.clear_jit_traps(&mut self.cpu_jit.jit_traps, &self.ram);
         self.cpu_jit_active = false;
         self.cpu_jit_collecting = true;
+    }
+
+    fn invalidate_cpu_jit_for_restore(&mut self) {
+        self.cpu_jit.invalidate_for_restore(&self.dirty);
+        self.icache.clear_jit_traps(&mut self.cpu_jit.jit_traps, &self.ram);
+        self.cpu_jit_active = false;
+        self.cpu_jit_collecting = self.cpu_jit.collecting;
     }
 
     /// Byte capacity of physical RAM, including any expansion.
@@ -1717,12 +1994,7 @@ impl Machine {
                 let rdp_active = self.rdp_guard_active;
                 let (done, prev_pc) = if rsp_mode == 0 {
                     match (rdp_active, kuseg) {
-                        (true, false) => self.run_ram_burst_kseg0_guarded(
-                            max_burst,
-                            fold_idle,
-                            self.par_frame.skip_idle_pc,
-                        ),
-                        (true, true) => self.run_ram_burst_guarded(
+                        (true, _) => self.run_ram_burst_guarded(
                             max_burst,
                             fold_idle,
                             self.par_frame.skip_idle_pc,
@@ -1745,12 +2017,7 @@ impl Machine {
                         max_burst
                     };
                     let (done, prev_pc) = match (rdp_active, kuseg) {
-                        (true, false) => self.run_ram_burst_kseg0_guarded(
-                            dma_cap,
-                            fold_idle,
-                            self.par_frame.skip_idle_pc,
-                        ),
-                        (true, true) => self.run_ram_burst_guarded(
+                        (true, _) => self.run_ram_burst_guarded(
                             dma_cap,
                             fold_idle,
                             self.par_frame.skip_idle_pc,
@@ -1775,6 +2042,7 @@ impl Machine {
                     }
                     (done, prev_pc)
                 } else {
+                    let use_tlb = kuseg || rdp_active;
                     let (cache, mut tlb_regs) = {
                         let cart = self.cartridge.as_deref_mut().unwrap();
                         if dpc_regs_dirty {
@@ -1782,7 +2050,7 @@ impl Machine {
                             dpc_regs_dirty = false;
                         }
                         let cache = cart.rsp.take_imem_cache();
-                        let tlb_regs = if kuseg {
+                        let tlb_regs = if use_tlb {
                             cart.tlb.burst_regs()
                         } else {
                             tlb::BurstTlbRegs::empty()
@@ -1790,13 +2058,7 @@ impl Machine {
                         (cache, tlb_regs)
                     };
                     let (done, prev_pc, rsp_fault) = match (rdp_active, kuseg) {
-                        (true, false) => self.run_ram_burst_rsp_kseg0_guarded_chunked(
-                            max_burst,
-                            fold_idle,
-                            self.par_frame.skip_idle_pc,
-                            &cache,
-                        ),
-                        (true, true) => self.run_ram_burst_rsp_guarded_chunked(
+                        (true, _) => self.run_ram_burst_rsp_guarded_chunked(
                             max_burst,
                             fold_idle,
                             self.par_frame.skip_idle_pc,
@@ -1819,7 +2081,7 @@ impl Machine {
                     };
                     let cart = self.cartridge.as_deref_mut().unwrap();
                     cart.rsp.put_imem_cache(cache);
-                    if kuseg && done > 0 {
+                    if use_tlb && done > 0 {
                         cart.tlb.set_burst_regs(tlb_regs);
                     }
                     self.sync_rdp_guard_flag();
@@ -2166,27 +2428,34 @@ impl Machine {
             _ => return 1,
         }
         let words = if bytes == 8 { 2 } else { 1 };
-        if self.dirty.mark_byte_if_not_code(p) {
-            let mut safe_dirty = true;
-            if let Some(cart) = self.cartridge.as_deref() {
-                if let Some((a, l)) = cart.audio.state.dma_dram_range() {
-                    let lo = a & !7;
-                    let hi = (a + l + 7) & !7;
-                    let ai_pg_lo = lo >> 12;
-                    let ai_pg_hi = (hi - 1) >> 12;
-                    if pg >= ai_pg_lo && pg <= ai_pg_hi {
-                        safe_dirty = false;
+        let jit_watched = self.dirty.is_jit_watched(pg);
+        let (not_code_clean, hit_jit) = self.dirty.mark_store_if_not_code(p, words);
+        if not_code_clean {
+            if hit_jit {
+                return 2;
+            }
+            let mut safe_dirty = !jit_watched;
+            if safe_dirty {
+                if let Some(cart) = self.cartridge.as_deref() {
+                    if let Some((a, l)) = cart.audio.state.dma_dram_range() {
+                        let lo = a & !7;
+                        let hi = (a + l + 7) & !7;
+                        let ai_pg_lo = lo >> 12;
+                        let ai_pg_hi = (hi - 1) >> 12;
+                        if pg >= ai_pg_lo && pg <= ai_pg_hi {
+                            safe_dirty = false;
+                        }
                     }
-                }
-                if safe_dirty && self.rdp_guard_active {
-                    let q = &cart.rdp_queue;
-                    let pp = pg << 12;
-                    if (pp < q.guard_c_lo + q.guard_c_len && q.guard_c_lo < pp + 4096)
-                        || (q.guard_z_len != 0
-                            && pp < q.guard_z_lo + q.guard_z_len
-                            && q.guard_z_lo < pp + 4096)
-                    {
-                        safe_dirty = false;
+                    if safe_dirty && self.rdp_guard_active {
+                        let q = &cart.rdp_queue;
+                        let pp = pg << 12;
+                        if (pp < q.guard_c_lo + q.guard_c_len && q.guard_c_lo < pp + 4096)
+                            || (q.guard_z_len != 0
+                                && pp < q.guard_z_lo + q.guard_z_len
+                                && q.guard_z_lo < pp + 4096)
+                        {
+                            safe_dirty = false;
+                        }
                     }
                 }
             }
@@ -2201,8 +2470,7 @@ impl Machine {
                 unsafe { core::slice::from_raw_parts(self.ram.as_ptr() as *const [u8; 4], wlen) };
             let (ic_p2s, _, _, ic_pages, _, _, _) = self.icache.split_mut();
             pages::ICache::sync_store(ic_p2s, ic_pages, p, words, ram4, wmask);
-            let pp = pg << 12;
-            if self.cpu_jit.active_pages.iter().any(|ap| ap.ppage == pp) {
+            if hit_jit {
                 2
             } else {
                 0
@@ -2466,14 +2734,13 @@ impl Machine {
             return 0;
         }
         self.par_frame.calls += jit_done;
-        // Self-tuning profitability guard: if after 512 entries average steps/entry is < 160
+        // Self-tuning profitability guard: if after 512 entries average steps/entry is < 64
         // (e.g. tight RSP microcode forcing frequent short bursts), detach cleanly so we incur
-        // 0.0% overhead on RSP-chopped workloads while keeping 10-20% wins on long-trip loops!
-        if self.cpu_jit.hits == 512 && self.cpu_jit.jit_steps < 512 * 160 {
+        // 0.0% overhead on RSP-chopped workloads while keeping wins on medium/long-trip loops!
+        if self.cpu_jit.hits == 512 && self.cpu_jit.jit_steps < 512 * 64 {
             self.icache.clear_jit_traps(&mut self.cpu_jit.jit_traps, &self.ram);
             self.icache.invalidate_v2s();
-            self.cpu_jit.fn_idx = 0;
-            self.cpu_jit.collecting = false;
+            self.cpu_jit.disable_for_session(&self.dirty);
             self.cpu_jit_active = false;
             self.cpu_jit_collecting = false;
         }
@@ -2508,7 +2775,7 @@ impl Machine {
     /// `self.cpu.pc` matches a compiled hot-loop leader. When `rsp_cache` is `Some`,
     /// refills RSP chunks in-place via `e.r` (`oc_cpu_jit_rsp_refill`) without exiting Wasm!
     #[cfg(target_arch = "wasm32")]
-    #[inline(always)]
+    #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     fn try_run_cpu_jit(
         &mut self,
@@ -2678,7 +2945,7 @@ impl Machine {
         let er = (ctx.exit_reason as usize).min(7);
         self.cpu_jit.exit_counts[er] = self.cpu_jit.exit_counts[er].saturating_add(1);
         if ctx.self_mod != 0 {
-            self.cpu_jit.invalidate();
+            self.cpu_jit.invalidate(&self.dirty);
             self.icache.clear_jit_traps(&mut self.cpu_jit.jit_traps, &self.ram);
             self.icache.invalidate_v2s();
             self.cpu_jit_active = false;
@@ -2740,6 +3007,36 @@ impl Machine {
     /// restore clears it until the next scanout.
     pub fn picture(&self) -> Option<Picture<'_>> {
         self.video.as_ref().and_then(|v| v.picture())
+    }
+    /// Why the machine is halted, as host words `[kind, pc, detail, rsp]`.
+    /// Kind: 0 running, 1 unimplemented instruction (detail = the word),
+    /// 2 unmapped address, 3 unaligned address (detail = the address),
+    /// 4 integer overflow, 5 frame step budget spent (pc = where it stopped,
+    /// detail = the budget), 6 RSP fault, 7 stepped while already halted.
+    /// `rsp` is zero or `kind << 56 | reg << 48 | pc << 32 | word`, with
+    /// kind 1 unimplemented RSP instruction, 2 refused register write,
+    /// 3 DMA out of range. Diagnostics only: never part of machine state.
+    pub fn fault_words(&self) -> [u64; 4] {
+        let rsp_word = |rf: rsp::RspFault| match rf {
+            rsp::RspFault::Unimplemented { pc, instr } => {
+                1 << 56 | u64::from(pc) << 32 | u64::from(instr)
+            }
+            rsp::RspFault::BadRegisterWrite { pc, reg, value } => {
+                2 << 56 | u64::from(reg) << 48 | u64::from(pc) << 32 | u64::from(value)
+            }
+            rsp::RspFault::DmaOutOfRange => 3 << 56,
+        };
+        let pending = self.rsp_fault.map_or(0, rsp_word);
+        match self.fault {
+            None => [0, 0, 0, pending],
+            Some(Fault::Unimplemented { pc, word }) => [1, pc, u64::from(word), pending],
+            Some(Fault::Unmapped { pc, addr }) => [2, pc, addr, pending],
+            Some(Fault::Unaligned { pc, addr }) => [3, pc, addr, pending],
+            Some(Fault::Overflow { pc }) => [4, pc, 0, pending],
+            Some(Fault::Budget { steps }) => [5, self.cpu.pc, steps, pending],
+            Some(Fault::Rsp { pc, fault }) => [6, pc, 0, rsp_word(fault)],
+            Some(Fault::Halted) => [7, self.cpu.pc, 0, pending],
+        }
     }
     /// Why a video machine halted on something it does not model, while halted.
     pub fn unsupported(&self) -> Option<Unsupported> {
@@ -2913,12 +3210,98 @@ impl Machine {
                     }
                 }
             }
-            let max_burst = if rsp_blocks_burst {
+            let mut max_burst = if rsp_blocks_burst {
                 0
             } else {
                 self.safe_burst_steps(budget - calls)
             };
             if max_burst > 0 {
+                if self.cpu_jit_collecting && self.cartridge.is_some() {
+                    self.sample_cpu_jit_pc();
+                    max_burst = max_burst.min(64);
+                }
+                #[cfg(target_arch = "wasm32")]
+                if self.cpu_jit_active && max_burst >= 2 {
+                    if let Some(cur_target) = self.cpu_jit.lookup_vpc(self.cpu.pc) {
+                        let (rsp_mode, rsp_dma_rem) = match self.cartridge.as_deref() {
+                            Some(c) if c.rsp.is_active() => {
+                                let rem = c.rsp.dma_remaining();
+                                if !c.rsp.halted() {
+                                    (2u8, rem)
+                                } else {
+                                    (1u8, rem)
+                                }
+                            }
+                            _ => (0u8, 0u32),
+                        };
+                        let jit_cap = if rsp_mode != 0 && rsp_dma_rem > 1 {
+                            max_burst.min(u64::from(rsp_dma_rem - 1))
+                        } else {
+                            max_burst
+                        };
+                        let (jit_done, jit_prev_pc) = if rsp_mode == 2 {
+                            let cache = {
+                                let cart = self.cartridge.as_deref_mut().unwrap();
+                                cart.sync_rsp_dpc_regs();
+                                cart.rsp.take_imem_cache()
+                            };
+                            let res = self.try_run_cpu_jit(
+                                cur_target,
+                                jit_cap,
+                                fold_idle,
+                                skip_idle_pc,
+                                false,
+                                Some(&cache),
+                            );
+                            self.cartridge.as_deref_mut().unwrap().rsp.put_imem_cache(cache);
+                            res
+                        } else {
+                            let res = self.try_run_cpu_jit(
+                                cur_target,
+                                jit_cap,
+                                fold_idle,
+                                skip_idle_pc,
+                                false,
+                                None,
+                            );
+                            if rsp_mode == 1 && res.0 > 0 {
+                                self.cartridge
+                                    .as_deref_mut()
+                                    .unwrap()
+                                    .rsp
+                                    .advance_dma_countdown(res.0 as u32);
+                            }
+                            res
+                        };
+                        if jit_done > 0 {
+                            calls += jit_done;
+                            if self.cpu_jit.hits == 512 && self.cpu_jit.jit_steps < 512 * 64 {
+                                self.icache.clear_jit_traps(&mut self.cpu_jit.jit_traps, &self.ram);
+                                self.icache.invalidate_v2s();
+                                self.cpu_jit.disable_for_session(&self.dirty);
+                                self.cpu_jit_active = false;
+                                self.cpu_jit_collecting = false;
+                            }
+                            if fold_idle {
+                                let pc = self.cpu.pc;
+                                let back = jit_prev_pc.wrapping_sub(pc);
+                                if pc != skip_idle_pc
+                                    && back.wrapping_sub(4) <= idle::MAX_BACK_BYTES - 4
+                                {
+                                    let folded = self.try_fold_idle_loop(pc, back, budget - calls)?;
+                                    if folded > 0 {
+                                        self.profile.idle_steps += folded;
+                                        calls += folded;
+                                        skip_idle_pc = u64::MAX;
+                                    } else {
+                                        skip_idle_pc = pc;
+                                    }
+                                }
+                            }
+                            continue;
+                        }
+                    }
+                }
                 let rsp_active = self.cartridge.as_ref().is_some_and(|c| c.rsp.is_active());
                 let kuseg = self.cartridge.is_some()
                     && self.cpu.pc.wrapping_sub(0xFFFF_FFFF_8000_0000) >= 0x4000_0000;
@@ -3051,27 +3434,6 @@ impl Machine {
     }
 
     #[inline(never)]
-    fn run_ram_burst_kseg0_guarded(&mut self, max_steps: u64, stop_on_back_branch: bool, skip_idle_pc: u64) -> (u64, u64) {
-        let mut tlb_regs = tlb::BurstTlbRegs::empty();
-        let (done, prev_pc, fault) =
-            self.ram_burst::<false, false, false, true>(max_steps, stop_on_back_branch, skip_idle_pc, &mut tlb_regs, None);
-        debug_assert!(fault.is_none());
-        (done, prev_pc)
-    }
-
-    #[inline(never)]
-    fn run_ram_burst_rsp_kseg0_guarded_chunked(
-        &mut self,
-        max_steps: u64,
-        stop_on_back_branch: bool,
-        skip_idle_pc: u64,
-        cache: &rsp::ImemCache,
-    ) -> (u64, u64, Option<Fault>) {
-        let mut tlb_regs = tlb::BurstTlbRegs::empty();
-        self.ram_burst::<false, false, true, true>(max_steps, stop_on_back_branch, skip_idle_pc, &mut tlb_regs, Some(cache))
-    }
-
-    #[inline(never)]
     fn run_ram_burst_guarded(&mut self, max_steps: u64, stop_on_back_branch: bool, skip_idle_pc: u64) -> (u64, u64) {
         let mut tlb_regs = self.cartridge.as_deref().map_or(tlb::BurstTlbRegs::empty(), |c| c.tlb.burst_regs());
         let (done, prev_pc, fault) =
@@ -3119,7 +3481,7 @@ impl Machine {
         self.ram_burst::<false, true, true, true>(max_steps, stop_on_back_branch, skip_idle_pc, tlb_regs, Some(cache))
     }
 
-    #[inline]
+    #[inline(never)]
     fn commit_burst_clocks(&mut self, full: u64, in_delay: bool) {
         let old_steps = self.cpu.steps;
         self.cpu.steps = old_steps.wrapping_add(full);
@@ -3337,8 +3699,6 @@ impl Machine {
         if (TLB || RSP_CHUNKED) && cart_ref.is_none() {
             return (0, pc, None);
         }
-        let mut rsp_chunk_start = 0u32;
-        let mut rsp_mode = 0u8;
         let mut rsp_chunk_end = if RSP_CHUNKED {
             let rsp_r = &cart_ref.as_deref().unwrap().rsp;
             let safe = u32::from(rsp_r.safe_steps_with(rsp_cache.unwrap()));
@@ -3438,6 +3798,10 @@ impl Machine {
             rsp_snap: &mut *self.rsp_snap as *mut rsp::RspQuietSnap,
             base_steps: self.cpu.steps,
             profiling: self.profiling,
+            rsp_mode: 0,
+            rsp_chunk_start: 0,
+            rsp_chunk_end,
+            rsp_instrs: 0,
             rsp_fault_out: None,
         };
         let slow_ctx = &mut self.burst_slow as *mut BurstSlowCtx;
@@ -3578,14 +3942,15 @@ impl Machine {
         }
 
         if RSP_CHUNKED {
-            let rsp_r = unsafe { &*rsp_ptr };
-            let dma_rem = rsp_r.dma_remaining();
+            let dma_rem = unsafe { (*rsp_ptr).dma_remaining() };
             let dma_cap = if dma_rem > 1 { max_steps.min(dma_rem - 1) } else { max_steps };
             if rsp_chunk_end + 24 <= dma_cap && rsp_chunk_end < 96 {
-                let ran = ram_burst_rsp_lead(slow_ctx, rsp_cache.unwrap(), dma_cap.min(768), rsp_chunk_end);
+                let ctx = unsafe { &mut *slow_ctx };
+                let ran = ram_burst_rsp_lead(ctx, rsp_cache.unwrap(), dma_cap.min(768), rsp_chunk_end);
                 if ran > 0 {
                     rsp_chunk_end = ran;
-                    rsp_mode = 2;
+                    ctx.rsp_chunk_end = ran;
+                    ctx.rsp_mode = 2;
                 }
             }
         }
@@ -4117,183 +4482,19 @@ impl Machine {
             if !RSP_CHUNKED {
                 break;
             }
-            let cache = rsp_cache.unwrap();
-            if rsp_mode == 2 {
-                rsp_mode = 0;
-                let chunk_done = done - rsp_chunk_start;
-                if done == rsp_chunk_end {
-                    let rsp = unsafe { &mut *rsp_ptr };
-                    rsp.advance_dma_countdown(chunk_done);
-                    rsp_instrs += chunk_done;
-                    rsp_chunk_start = done;
-                    if stop_outer || done >= max_steps {
-                        break;
-                    }
-                    let safe = u32::from(rsp.safe_steps_with(cache));
-                    let dma_rem = rsp.dma_remaining();
-                    if safe > 0 && dma_rem != 1 {
-                        let rem_b = max_steps - done;
-                        let dma_cap = if dma_rem > 1 { rem_b.min(dma_rem - 1) } else { rem_b };
-                        if safe + 24 <= dma_cap && safe < 96 {
-                            let ran = ram_burst_rsp_lead(slow_ctx, cache, dma_cap.min(768), safe);
-                            if ran > 0 {
-                                rsp_chunk_end = done + ran;
-                                rsp_mode = 2;
-                                continue;
-                            }
-                        }
-                        rsp_chunk_end = done + dma_cap.min(safe);
-                        continue;
-                    }
-                    if ram_burst_can_step_nonquiet(slow_ctx, RDP_GUARD) {
-                        rsp_mode = 1;
-                        rsp_chunk_end = done + 1;
-                        continue;
-                    }
-                    break;
-                } else {
-                    ram_burst_rsp_rollback(slow_ctx, cache, chunk_done);
-                    rsp_instrs += chunk_done;
-                    break;
-                }
-            }
-            if rsp_mode == 1 {
-                rsp_mode = 0;
-                if done == rsp_chunk_start {
-                    break;
-                }
-                let rc = ram_burst_step_rsp_nonquiet(slow_ctx, prev_pc, RDP_GUARD, cache);
-                if rc == 0 {
-                    break;
-                }
-                if rc == 1 {
-                    rsp_chunk_start = done;
-                }
-                let debt = done - rsp_chunk_start;
-                if !stop_outer && done < max_steps {
-                    let rsp = unsafe { &*rsp_ptr };
-                    let safe = u32::from(rsp.safe_steps_with(cache));
-                    let dma_rem = rsp.dma_remaining();
-                    let cap = if dma_rem > 1 { safe.min(dma_rem - 1) } else if dma_rem == 1 { 0 } else { safe };
-                    if debt == 0 && safe > 0 && dma_rem != 1 {
-                        let rem_b = max_steps - done;
-                        let dma_cap = if dma_rem > 1 { rem_b.min(dma_rem - 1) } else { rem_b };
-                        if safe + 24 <= dma_cap && safe < 96 {
-                            let ran = ram_burst_rsp_lead(slow_ctx, cache, dma_cap.min(768), safe);
-                            if ran > 0 {
-                                rsp_chunk_end = done + ran;
-                                rsp_mode = 2;
-                                continue;
-                            }
-                        }
-                    }
-                    if cap > debt {
-                        rsp_chunk_end = max_steps.min(rsp_chunk_start.saturating_add(cap));
-                        continue;
-                    }
-                    if debt == 0 && ram_burst_can_step_nonquiet(slow_ctx, RDP_GUARD) {
-                        rsp_mode = 1;
-                        rsp_chunk_end = done + 1;
-                        continue;
-                    }
-                }
-                if debt > 0 {
-                    let rsp = unsafe { &mut *rsp_ptr };
-                    rsp.run_quiet_unchecked_with_cache(u64::from(debt), cache);
-                    rsp_instrs += debt;
-                }
+            let next_end = ram_burst_rsp_chunk_step(
+                unsafe { &mut *slow_ctx },
+                rsp_cache.unwrap(),
+                RDP_GUARD,
+                done,
+                max_steps,
+                prev_pc,
+                stop_outer,
+            );
+            if next_end == 0 {
                 break;
             }
-            let chunk_done = done - rsp_chunk_start;
-            let may_continue = !stop_outer && done == rsp_chunk_end && done < max_steps;
-            if may_continue && chunk_done > 0 {
-                let rsp = unsafe { &mut *rsp_ptr };
-                let ran = rsp.run_quiet_jit_prefer(u64::from(chunk_done), cache) as u32;
-                rsp.advance_dma_countdown(ran);
-                rsp_instrs += ran;
-                rsp_chunk_start += ran;
-                let debt = done - rsp_chunk_start;
-                let safe = u32::from(rsp.safe_steps_with(cache));
-                let dma_rem = rsp.dma_remaining();
-                let cap = if dma_rem > 1 { safe.min(dma_rem - 1) } else if dma_rem == 1 { 0 } else { safe };
-                if debt == 0 && safe > 0 && dma_rem != 1 {
-                    let rem_b = max_steps - done;
-                    let dma_cap = if dma_rem > 1 { rem_b.min(dma_rem - 1) } else { rem_b };
-                    if safe + 24 <= dma_cap && safe < 96 {
-                        let lead = ram_burst_rsp_lead(slow_ctx, cache, dma_cap.min(768), safe);
-                        if lead > 0 {
-                            rsp_chunk_end = done + lead;
-                            rsp_mode = 2;
-                            continue;
-                        }
-                    }
-                }
-                if cap > debt {
-                    rsp_chunk_end = max_steps.min(rsp_chunk_start.saturating_add(cap));
-                    continue;
-                }
-                if debt > 0 {
-                    rsp.run_quiet_unchecked_with_cache(u64::from(debt), cache);
-                    rsp.advance_dma_countdown(debt);
-                    rsp_instrs += debt;
-                    rsp_chunk_start = done;
-                    let safe2 = u32::from(rsp.safe_steps_with(cache));
-                    let dma_rem2 = rsp.dma_remaining();
-                    if safe2 > 0 && dma_rem2 != 1 {
-                        let rem_b = max_steps - done;
-                        let dma_cap2 = if dma_rem2 > 1 { rem_b.min(dma_rem2 - 1) } else { rem_b };
-                        if safe2 + 24 <= dma_cap2 && safe2 < 96 {
-                            let lead = ram_burst_rsp_lead(slow_ctx, cache, dma_cap2.min(768), safe2);
-                            if lead > 0 {
-                                rsp_chunk_end = done + lead;
-                                rsp_mode = 2;
-                                continue;
-                            }
-                        }
-                        rsp_chunk_end = done + dma_cap2.min(safe2);
-                        continue;
-                    }
-                }
-                if ram_burst_can_step_nonquiet(slow_ctx, RDP_GUARD) {
-                    rsp_mode = 1;
-                    rsp_chunk_end = done + 1;
-                    continue;
-                }
-                break;
-            }
-            if chunk_done > 0 {
-                let rsp = unsafe { &mut *rsp_ptr };
-                rsp.run_quiet_unchecked_with_cache(u64::from(chunk_done), cache);
-                rsp.advance_dma_countdown(chunk_done);
-                rsp_instrs += chunk_done;
-                rsp_chunk_start = done;
-            }
-            if stop_outer || done < rsp_chunk_end || done >= max_steps {
-                break;
-            }
-            let rsp = unsafe { &*rsp_ptr };
-            let safe = u32::from(rsp.safe_steps_with(cache));
-            let dma_rem = rsp.dma_remaining();
-            if safe > 0 && dma_rem != 1 {
-                let rem_b = max_steps - done;
-                let dma_cap = if dma_rem > 1 { rem_b.min(dma_rem - 1) } else { rem_b };
-                if safe + 24 <= dma_cap && safe < 96 {
-                    let lead = ram_burst_rsp_lead(slow_ctx, cache, dma_cap.min(768), safe);
-                    if lead > 0 {
-                        rsp_chunk_end = done + lead;
-                        rsp_mode = 2;
-                        continue;
-                    }
-                }
-                rsp_chunk_end = done + dma_cap.min(safe);
-                continue;
-            }
-            if ram_burst_can_step_nonquiet(slow_ctx, RDP_GUARD) {
-                rsp_mode = 1;
-                rsp_chunk_end = done + 1;
-                continue;
-            }
-            break;
+            rsp_chunk_end = next_end;
         }
 
         if TLB {
@@ -4308,6 +4509,7 @@ impl Machine {
             unsafe { (*rsp_ptr).advance_dma_countdown(done) };
         }
         if RSP_CHUNKED {
+            rsp_instrs = self.burst_slow.rsp_instrs;
             if let Some(f) = self.burst_slow.rsp_fault_out.take() {
                 rsp_fault = Some(f);
             }
@@ -4529,8 +4731,9 @@ impl Machine {
                     4 => self.ram[p..p + 4].copy_from_slice(&(v as u32).to_be_bytes()),
                     _ => self.ram[p..p + 8].copy_from_slice(&v.to_be_bytes()),
                 }
-                if !self.dirty.mark_byte_if_not_code(p) {
-                    self.icache.sync_step_store(p, if size == 8 { 2 } else { 1 }, &self.ram);
+                let words = if size == 8 { 2 } else { 1 };
+                if !self.dirty.mark_store_if_not_code(p, words).0 {
+                    self.icache.sync_step_store(p, words, &self.ram);
                 }
                 return Ok(());
             }
@@ -5201,7 +5404,7 @@ impl Machine {
             44 | 45 => {
                 let v = if op == 44 { sdl(t, m, k) } else { sdr(t, m, k) };
                 self.ram[p..p + 8].copy_from_slice(&v.to_be_bytes());
-                if !self.dirty.mark_byte_if_not_code(p) {
+                if !self.dirty.mark_store_if_not_code(p, 2).0 {
                     self.icache.sync_step_store(p, 2, &self.ram);
                 }
                 Ok((0, 0))
@@ -5429,8 +5632,9 @@ impl Machine {
             }
             let bytes = v.to_be_bytes();
             self.ram[p..p + size as usize].copy_from_slice(&bytes[8 - size as usize..]);
-            if !self.dirty.mark_byte_if_not_code(p) {
-                self.icache.sync_step_store(p, if size == 8 { 2 } else { 1 }, &self.ram);
+            let words = if size == 8 { 2 } else { 1 };
+            if !self.dirty.mark_store_if_not_code(p, words).0 {
+                self.icache.sync_step_store(p, words, &self.ram);
             }
             return Ok(());
         }
@@ -5596,16 +5800,9 @@ impl Machine {
         self.digest_header_with(false)
     }
 
+    #[inline(never)]
     fn digest_header_with(&self, fast_rdp: bool) -> u64 {
-        let c = &self.cpu;
-        let mut h = fnv(FNV_SEED, &self.program.to_le_bytes());
-        for v in c
-            .gpr
-            .iter()
-            .chain([c.hi, c.lo, c.pc, c.next_pc, c.steps, self.pad as u64].iter())
-        {
-            h = fnv(h, &v.to_le_bytes());
-        }
+        let mut h = hash_cpu_header(self.program, &self.cpu, self.pad);
         if let Some(sys) = &self.system {
             h = fnv(h, &sys.bytes());
         }
@@ -5642,57 +5839,90 @@ impl Machine {
     }
 }
 
+#[inline(never)]
+fn hash_cpu_header(program: u64, c: &Cpu, pad: u32) -> u64 {
+    let mut h = fnv(FNV_SEED, &program.to_le_bytes());
+    for v in &c.gpr {
+        h = fnv(h, &v.to_le_bytes());
+    }
+    for v in [c.hi, c.lo, c.pc, c.next_pc, c.steps, pad as u64] {
+        h = fnv(h, &v.to_le_bytes());
+    }
+    h
+}
+
 impl<R> Snapshot<R> {
     pub(crate) fn digest_header(&self) -> u64 {
-        let c = &self.cpu;
-        let mut h = fnv(FNV_SEED, &self.program.to_le_bytes());
-        for v in c
-            .gpr
-            .iter()
-            .chain([c.hi, c.lo, c.pc, c.next_pc, c.steps, self.pad as u64].iter())
-        {
-            h = fnv(h, &v.to_le_bytes());
-        }
-        if let Some(sys) = &self.system {
-            h = fnv(h, &sys.bytes());
-        }
-        if let Some(v) = &self.video {
-            h = fnv(h, &v.bytes());
-        }
-        if let Some(serial) = &self.serial {
-            h = fnv(h, &serial.bytes());
-        }
-        if let (
-            Some(cart_state),
-            Some(rsp),
-            Some(fpu),
-            Some(audio),
-            Some(tlb),
-            Some(rdp),
-            Some(flash),
-        ) = (
-            &self.cart_state,
-            &self.rsp,
-            &self.fpu,
-            &self.audio,
-            &self.tlb,
-            &self.rdp,
-            &self.flash,
-        ) {
-            h = cart_state.hash_into(h);
-            h = rsp.hash_into(h);
-            h = fpu.hash_into(h);
-            h = audio.hash_into(h);
-            h = tlb.hash_into(h);
-            h = rdp.hash_into(h);
-            h = flash.hash_into(h);
-        } else if let Some(regs) = &self.fpr {
-            for bits in regs.iter() {
-                h = fnv(h, &bits.to_be_bytes());
-            }
-        }
-        h
+        digest_snapshot_header_parts(
+            self.program,
+            &self.cpu,
+            self.pad,
+            self.system.as_ref(),
+            self.video.as_ref(),
+            self.serial.as_ref(),
+            self.cart_state.as_ref(),
+            self.rsp.as_deref(),
+            self.fpu.as_deref(),
+            self.audio.as_ref(),
+            self.tlb.as_deref(),
+            self.rdp.as_deref(),
+            self.flash.as_deref(),
+            self.fpr.as_deref(),
+        )
     }
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn digest_snapshot_header_parts(
+    program: u64,
+    cpu: &Cpu,
+    pad: u32,
+    system: Option<&Cop0>,
+    video: Option<&ViState>,
+    serial: Option<&si::Serial>,
+    cart_state: Option<&cartridge::CartState>,
+    rsp: Option<&rsp::Rsp>,
+    fpu: Option<&fpu::Fpu>,
+    audio: Option<&ai::AiState>,
+    tlb: Option<&tlb::Tlb>,
+    rdp: Option<&rdp::RdpState>,
+    flash: Option<&flashram::FlashRam>,
+    fpr: Option<&[u32; 32]>,
+) -> u64 {
+    let mut h = hash_cpu_header(program, cpu, pad);
+    if let Some(sys) = system {
+        h = fnv(h, &sys.bytes());
+    }
+    if let Some(v) = video {
+        h = fnv(h, &v.bytes());
+    }
+    if let Some(serial) = serial {
+        h = fnv(h, &serial.bytes());
+    }
+    if let (
+        Some(cart_state),
+        Some(rsp),
+        Some(fpu),
+        Some(audio),
+        Some(tlb),
+        Some(rdp),
+        Some(flash),
+    ) = (cart_state, rsp, fpu, audio, tlb, rdp, flash)
+    {
+        h = cart_state.hash_into(h);
+        h = rsp.hash_into(h);
+        h = fpu.hash_into(h);
+        h = audio.hash_into(h);
+        h = tlb.hash_into(h);
+        h = rdp.hash_into(h);
+        h = flash.hash_into(h);
+    } else if let Some(regs) = fpr {
+        for bits in regs.iter() {
+            h = fnv(h, &bits.to_be_bytes());
+        }
+    }
+    h
 }
 
 impl Machine {
@@ -5701,12 +5931,13 @@ impl Machine {
         self.snapshot_with(self.ram.clone())
     }
 
-    fn snapshot_with<R>(&self, ram: R) -> Snapshot<R> {
+    #[inline(never)]
+    fn snapshot_header(&self) -> Snapshot<()> {
         Snapshot {
             format: self.format(),
             program: self.program,
             cpu: self.cpu.clone(),
-            ram,
+            ram: (),
             pad: self.pad,
             system: self.system.clone(),
             video: self.video.as_ref().map(|v| v.state.clone()),
@@ -5722,6 +5953,28 @@ impl Machine {
         }
     }
 
+    fn snapshot_with<R>(&self, ram: R) -> Snapshot<R> {
+        let h = self.snapshot_header();
+        Snapshot {
+            format: h.format,
+            program: h.program,
+            cpu: h.cpu,
+            ram,
+            pad: h.pad,
+            system: h.system,
+            video: h.video,
+            cart_state: h.cart_state,
+            rsp: h.rsp,
+            fpu: h.fpu,
+            audio: h.audio,
+            tlb: h.tlb,
+            rdp: h.rdp,
+            flash: h.flash,
+            serial: h.serial,
+            fpr: h.fpr,
+        }
+    }
+
     /// Restore a snapshot from the same snapshot format and program image. Clears any fault.
     pub fn restore(&mut self, s: &Snapshot) -> Result<(), RestoreError> {
         self.apply_snapshot(s)
@@ -5730,49 +5983,61 @@ impl Machine {
     // Portable checkpoints borrow the payload so restoring also takes just
     // one RAM copy, even with the expansion installed.
     fn apply_snapshot(&mut self, s: &Snapshot<impl pages::RamImage>) -> Result<(), RestoreError> {
-        self.apply_snapshot_inner(s, None)
+        self.apply_snapshot_inner(s, None, false)
     }
 
-    fn apply_snapshot_inner(
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn apply_snapshot_state(
         &mut self,
-        s: &Snapshot<impl pages::RamImage>,
-        delta_restore: Option<(u64, &[u64; pages::MAX_DIRTY_WORDS])>,
+        format: u32,
+        program: u64,
+        cpu: &Cpu,
+        pad: u32,
+        system: Option<&Cop0>,
+        video: Option<&ViState>,
+        cart_state: Option<&cartridge::CartState>,
+        rsp_state: Option<&Box<rsp::Rsp>>,
+        fpu_state: Option<&Box<fpu::Fpu>>,
+        audio_state: Option<&ai::AiState>,
+        tlb_state: Option<&Box<tlb::Tlb>>,
+        rdp_state: Option<&Box<rdp::RdpState>>,
+        flash_state: Option<&Box<flashram::FlashRam>>,
+        serial: Option<&si::Serial>,
+        fpr: Option<&Box<[u32; 32]>>,
+        trusted_internal: bool,
     ) -> Result<(), RestoreError> {
-        if s.ram.bytes() != self.ram.len() {
-            return Err(RestoreError::Size(s.ram.bytes()));
-        }
-        if s.format != self.format()
-            || s.cart_state.is_some() != self.cartridge.is_some()
-            || s.rsp.is_some() != self.cartridge.is_some()
-            || s.fpu.is_some() != self.cartridge.is_some()
-            || s.audio.is_some() != self.cartridge.is_some()
-            || s.tlb.is_some() != self.cartridge.is_some()
-            || s.rdp.is_some() != self.cartridge.is_some()
-            || s.flash.is_some() != self.cartridge.is_some()
-            || s.system.is_some() != self.system.is_some()
-            || s.video.is_some() != self.video.is_some()
-            || s.serial.is_some() != self.serial.is_some()
-            || s.fpr.is_some() != self.fpr.is_some()
+        if format != self.format()
+            || cart_state.is_some() != self.cartridge.is_some()
+            || rsp_state.is_some() != self.cartridge.is_some()
+            || fpu_state.is_some() != self.cartridge.is_some()
+            || audio_state.is_some() != self.cartridge.is_some()
+            || tlb_state.is_some() != self.cartridge.is_some()
+            || rdp_state.is_some() != self.cartridge.is_some()
+            || flash_state.is_some() != self.cartridge.is_some()
+            || system.is_some() != self.system.is_some()
+            || video.is_some() != self.video.is_some()
+            || serial.is_some() != self.serial.is_some()
+            || fpr.is_some() != self.fpr.is_some()
         {
-            return Err(RestoreError::Format(s.format));
+            return Err(RestoreError::Format(format));
         }
-        if s.program != self.program {
-            return Err(RestoreError::Program(s.program));
+        if program != self.program {
+            return Err(RestoreError::Program(program));
         }
-        if s.system.as_ref().is_some_and(|c| !c.valid()) {
-            return Err(RestoreError::Cop0);
-        }
-        if let (Some(v), Some(c)) = (&s.video, &s.system) {
-            // IP2 must equal the MI line, and no other external line has a source.
-            let ip2 = if v.line() { vi::IP2 } else { 0 };
-            if !v.valid(s.serial.is_some(), s.cart_state.is_some())
-                || c.cause & 0x7C00 != ip2
-                || s
-                    .serial
-                    .as_ref()
-                    .is_some_and(|si| !si.valid_irq(v, s.cart_state.is_some()))
-            {
+        if !trusted_internal {
+            if system.is_some_and(|c| !c.valid()) {
                 return Err(RestoreError::Cop0);
+            }
+            if let (Some(v), Some(c)) = (video, system) {
+                // IP2 must equal the MI line, and no other external line has a source.
+                let ip2 = if v.line() { vi::IP2 } else { 0 };
+                if !v.valid(serial.is_some(), cart_state.is_some())
+                    || c.cause & 0x7C00 != ip2
+                    || serial.is_some_and(|si| !si.valid_irq(v, cart_state.is_some()))
+                {
+                    return Err(RestoreError::Cop0);
+                }
             }
         }
         if let (
@@ -5786,29 +6051,33 @@ impl Machine {
             Some(flash_state),
         ) = (
             &mut self.cartridge,
-            &s.cart_state,
-            &s.rsp,
-            &s.fpu,
-            &s.audio,
-            &s.tlb,
-            &s.rdp,
-            &s.flash,
+            cart_state,
+            rsp_state,
+            fpu_state,
+            audio_state,
+            tlb_state,
+            rdp_state,
+            flash_state,
         ) {
-            if !cart.accepts_state(pi, flash_state, self.ram.len())
+            if trusted_internal {
+                // `PageSnapshot` is an opaque in-process capture from a valid `Machine`;
+                // verify device kinds match without re-scanning 128 KiB FlashRAM/SRAM zeros.
+                if flash_state.kind != cart.flash.kind || pi.eeprom.kind != cart.state.eeprom.kind {
+                    return Err(RestoreError::Cop0);
+                }
+            } else if !cart.accepts_state(pi, flash_state, self.ram.len())
                 || fpu_state.fcsr & !fpu::FCSR_WRITABLE != 0
                 || !audio_state.valid(self.ram.len())
             {
                 return Err(RestoreError::Cop0);
             }
             cart.state = pi.clone();
-            let prev_imem_cache = cart.rsp.take_imem_cache_slot();
-            cart.rsp = rsp_state.clone();
-            cart.rsp.restore_imem_cache_slot(prev_imem_cache);
+            cart.rsp.restore_from(rsp_state);
             cart.fpu = (**fpu_state).clone();
             cart.audio.state = audio_state.clone();
             cart.audio.clear_output();
             cart.tlb = tlb_state.clone();
-            cart.rdp = rdp_state.clone();
+            cart.rdp.restore_from(rdp_state);
             cart.rdp_queue.invalidate();
             cart.flash = flash_state.clone();
         }
@@ -5817,38 +6086,78 @@ impl Machine {
         self.rdp_guard_active = false;
         self.trivial_spin_pc = u64::MAX;
         self.icache.invalidate_v2s();
-        self.fpr.clone_from(&s.fpr);
-        self.serial = s.serial.clone();
-        self.cpu = s.cpu.clone();
-        self.system = s.system.clone();
-        if let (Some(v), Some(state)) = (&mut self.video, &s.video) {
+        match (&mut self.fpr, fpr) {
+            (Some(dst), Some(src)) => dst.clone_from(src),
+            (dst, src) => *dst = src.cloned(),
+        }
+        self.serial = serial.cloned();
+        self.cpu = cpu.clone();
+        self.system = system.cloned();
+        if let (Some(v), Some(state)) = (&mut self.video, video) {
             v.state = state.clone();
             v.clear_output();
         }
+        self.pad = pad;
+        self.frame_done = false;
+        self.fault = None;
+        self.rsp_fault = None;
+        Ok(())
+    }
+
+    fn apply_snapshot_inner(
+        &mut self,
+        s: &Snapshot<impl pages::RamImage>,
+        delta_restore: Option<(u64, &[u64; pages::MAX_DIRTY_WORDS])>,
+        trusted_internal: bool,
+    ) -> Result<(), RestoreError> {
+        if s.ram.bytes() != self.ram.len() {
+            return Err(RestoreError::Size(s.ram.bytes()));
+        }
+        self.apply_snapshot_state(
+            s.format,
+            s.program,
+            &s.cpu,
+            s.pad,
+            s.system.as_ref(),
+            s.video.as_ref(),
+            s.cart_state.as_ref(),
+            s.rsp.as_ref(),
+            s.fpu.as_ref(),
+            s.audio.as_ref(),
+            s.tlb.as_ref(),
+            s.rdp.as_ref(),
+            s.flash.as_ref(),
+            s.serial.as_ref(),
+            s.fpr.as_ref(),
+            trusted_internal,
+        )?;
         if let Some((target_epoch, changed_mask)) = delta_restore {
+            let pre_jit_ep = self.dirty.jit_epoch();
             s.ram.restore_masked(&mut self.ram, changed_mask, self.dirty.word_count());
             self.dirty.sync_delta_restore(target_epoch, changed_mask);
             let restored_fr = self.system.as_ref().is_none_or(|c| {
                 (c.status & cop0::FR != 0) || (c.status == cop0::STATUS_RESET)
             });
-            // Only invalidate VR4300 JIT when one of its own active/pending code pages changed
-            // or COP0 FR flipped — unrelated `.text+.data` pages already cleared `code_clean`.
-            if self.cpu_jit.overlaps_mask(changed_mask)
-                || (self.cpu_jit_active && self.cpu_jit.active_fpu_fr != restored_fr)
-            {
-                self.invalidate_cpu_jit();
-            } else {
+            let overlaps = self.cpu_jit.overlaps_mask(changed_mask);
+            if !overlaps && (!self.cpu_jit_active || self.cpu_jit.active_fpu_fr == restored_fr) {
                 self.cpu_jit.on_delta_restore();
+            } else if self.cpu_jit_active
+                && self.cpu_jit.active_fpu_fr == restored_fr
+                && pre_jit_ep == self.cpu_jit.jit_check_epoch
+                && self.cpu_jit.active_code_unchanged(&self.ram)
+            {
+                // Shared `.text+.data` page restored: `.data` changed, but every compiled JIT
+                // instruction word still matches `active_hash`. Re-arm ICache traps and keep JIT hot!
+                self.cpu_jit.rearm_traps(&self.ram, &self.dirty, &mut self.icache);
+                self.cpu_jit.on_delta_restore();
+            } else {
+                self.invalidate_cpu_jit_for_restore();
             }
         } else {
             s.ram.restore_into(&mut self.ram);
             self.dirty.invalidate();
-            self.invalidate_cpu_jit();
+            self.invalidate_cpu_jit_for_restore();
         }
-        self.pad = s.pad;
-        self.frame_done = false;
-        self.fault = None;
-        self.rsp_fault = None;
         Ok(())
     }
 }

@@ -248,6 +248,7 @@ fn put_word(ram: &mut [u8], at: usize, v: u32) {
 
 /// The first MiB at offset 4096 must fit at the entry address. The immutable
 /// cartridge stays mapped for later reads. Only its identity enters saves.
+#[inline(never)]
 pub fn load(bytes: &[u8], ram_mib: u32) -> Result<Machine, LoadError> {
     let capacity = match ram_mib {
         4 => RDRAM_SIZE,
@@ -494,6 +495,7 @@ impl CartState {
     /// Big-endian: the format-12 fields, then MI_MODE, PI direction, EEPROM kind, DP pending
     /// word count, a zero byte, the held DPC_END (`u32::MAX` if none), four zero bytes, EEPROM
     /// bytes, SRAM bytes, and DP pending words.
+    #[inline(never)]
     pub(crate) fn write_bytes(&self, out: &mut [u8]) {
         out[..LEGACY_STATE_BYTES].copy_from_slice(&self.legacy_bytes());
         out[36..40].copy_from_slice(&self.mi_mode.to_be_bytes());
@@ -505,19 +507,17 @@ impl CartState {
         out[48..52].fill(0);
         out[EEPROM_AT..SRAM_AT].copy_from_slice(&self.eeprom.data[..]);
         out[SRAM_AT..DP_BUF_AT].copy_from_slice(&self.sram[..]);
-        for (dst, &w) in out[DP_BUF_AT..STATE_BYTES]
-            .chunks_exact_mut(8)
-            .zip(self.dp_buf.iter())
-        {
-            dst.copy_from_slice(&w.to_be_bytes());
-        }
+        crate::checkpoint::write_be_u64s(&mut out[DP_BUF_AT..STATE_BYTES], &self.dp_buf);
     }
+    #[cfg(test)]
+    #[inline(never)]
     pub(crate) fn bytes(&self) -> [u8; STATE_BYTES] {
         let mut out = [0; STATE_BYTES];
         self.write_bytes(&mut out);
         out
     }
     /// FNV-1a over [`CartState::bytes`] without building them.
+    #[inline(never)]
     pub(crate) fn hash_into(&self, h: u64) -> u64 {
         let mut head = [0u8; EEPROM_AT];
         head[..LEGACY_STATE_BYTES].copy_from_slice(&self.legacy_bytes());
@@ -541,9 +541,7 @@ impl CartState {
             h.wrapping_mul(FNV_ZERO_DP_BUF)
         } else {
             let mut tail = [0u8; DP_BUF_WORDS * 8];
-            for (dst, &w) in tail.chunks_exact_mut(8).zip(self.dp_buf.iter()) {
-                dst.copy_from_slice(&w.to_be_bytes());
-            }
+            crate::checkpoint::write_be_u64s(&mut tail, &self.dp_buf);
             fnv(h, &tail)
         }
     }
@@ -582,24 +580,27 @@ impl CartState {
         h
     }
     /// The format-12 layout: PI and DP registers and PI domain timings.
+    #[inline(never)]
     pub(crate) fn legacy_bytes(&self) -> [u8; LEGACY_STATE_BYTES] {
         let mut out = [0; LEGACY_STATE_BYTES];
-        for (dst, n) in out[..28].chunks_exact_mut(4).zip([
-            self.dram,
-            self.cart,
-            self.len,
-            self.remaining,
-            self.dp_start.unwrap_or(u32::MAX),
-            self.dp_current,
-            self.dp_status,
-        ]) {
-            dst.copy_from_slice(&n.to_be_bytes());
-        }
+        crate::checkpoint::write_be_u32s(
+            &mut out[..28],
+            &[
+                self.dram,
+                self.cart,
+                self.len,
+                self.remaining,
+                self.dp_start.unwrap_or(u32::MAX),
+                self.dp_current,
+                self.dp_status,
+            ],
+        );
         out[28..36].copy_from_slice(&self.pi_bsd);
         out
     }
     /// Inverse of [`CartState::bytes`]. A [`LEGACY_STATE_BYTES`] slice (format 12)
     /// decodes with no EEPROM, zero SRAM and MI_MODE 0.
+    #[inline(never)]
     pub(crate) fn decode(bytes: &[u8]) -> Self {
         let word = |i: usize| u32::from_be_bytes(bytes[i..i + 4].try_into().unwrap());
         let mut s = Self {
@@ -629,13 +630,7 @@ impl CartState {
         s.eeprom.kind = kind.unwrap_or_default();
         s.eeprom.data = Arc::new(bytes[EEPROM_AT..SRAM_AT].try_into().unwrap());
         s.sram = Arc::new(bytes[SRAM_AT..DP_BUF_AT].try_into().unwrap());
-        for (dst, src) in s
-            .dp_buf
-            .iter_mut()
-            .zip(bytes[DP_BUF_AT..STATE_BYTES].chunks_exact(8))
-        {
-            *dst = u64::from_be_bytes(src.try_into().unwrap());
-        }
+        crate::checkpoint::read_be_u64s(&bytes[DP_BUF_AT..STATE_BYTES], &mut s.dp_buf);
         s
     }
     fn in_range(&self, ram: usize, has_flash: bool) -> bool {

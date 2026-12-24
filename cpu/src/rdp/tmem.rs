@@ -274,8 +274,12 @@ fn iteration(
     up.mode = Some(mode);
 
     let vram = Vram { ram };
-    let tm = &mut *s.tmem;
-    Ok(apply_upload(&up, &vram, tm))
+    let tm = std::sync::Arc::make_mut(&mut s.tmem);
+    let range = apply_upload(&up, &vram, tm);
+    if range.1 > 256 {
+        s.scratch.invalidate_tmem();
+    }
+    Ok(range)
 }
 
 #[inline(always)]
@@ -293,6 +297,7 @@ fn range4_linear(off: i32, len: i32) -> (usize, usize) {
 }
 
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(never)]
 fn upload_qwords_block_simd(src: &[u8], dst: &mut [u16], dxt: i32) {
     if dxt == 0 {
         upload_qwords_tile_simd(src, dst, false);
@@ -343,103 +348,171 @@ fn upload_qwords_block_simd(src: &[u8], dst: &mut [u16], dxt: i32) {
     for (chunk, out) in rem_s.chunks_exact(8).zip(rem_d.chunks_exact_mut(4)) {
         let lo32 = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
         let hi32 = u32::from_be_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
-        if (dxt_acc & 0x1_0000) == 0 {
-            out[0] = lo32 as u16;
-            out[1] = (lo32 >> 16) as u16;
-            out[2] = hi32 as u16;
-            out[3] = (hi32 >> 16) as u16;
-        } else {
-            out[0] = hi32 as u16;
-            out[1] = (hi32 >> 16) as u16;
-            out[2] = lo32 as u16;
-            out[3] = (lo32 >> 16) as u16;
-        }
+        let (a, b) = if (dxt_acc & 0x1_0000) == 0 { (lo32, hi32) } else { (hi32, lo32) };
+        out[0] = a as u16;
+        out[1] = (a >> 16) as u16;
+        out[2] = b as u16;
+        out[3] = (b >> 16) as u16;
         dxt_acc = dxt_acc.wrapping_add(dxt);
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+/// # Safety
+/// Caller must ensure `sp` is valid for reading `qwords * 8` bytes, `dp` is valid
+/// for writing `qwords * 4` `u16`s, and the two regions do not overlap.
+#[inline(always)]
+unsafe fn upload_qwords_tile_row_simd(sp: *const u8, dp: *mut u16, qwords: usize, flip: bool) {
+    use core::arch::wasm32::*;
+    let pairs = qwords >> 1;
+    let mut i = 0usize;
+    if !flip {
+        while i + 2 <= pairs {
+            let v0 = v128_load(sp.add(i * 16).cast::<v128>());
+            let v1 = v128_load(sp.add((i + 1) * 16).cast::<v128>());
+            let o0 = i8x16_shuffle::<3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12>(v0, v0);
+            let o1 = i8x16_shuffle::<3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12>(v1, v1);
+            v128_store(dp.add(i * 8).cast::<v128>(), o0);
+            v128_store(dp.add((i + 1) * 8).cast::<v128>(), o1);
+            i += 2;
+        }
+        if i < pairs {
+            let v = v128_load(sp.add(i * 16).cast::<v128>());
+            let o = i8x16_shuffle::<3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12>(v, v);
+            v128_store(dp.add(i * 8).cast::<v128>(), o);
+        }
+        if (qwords & 1) != 0 {
+            let v = v128_load64_zero(sp.add(pairs * 16).cast::<u64>());
+            let o = i8x16_shuffle::<3, 2, 1, 0, 7, 6, 5, 4, 0, 0, 0, 0, 0, 0, 0, 0>(v, v);
+            v128_store64_lane::<0>(o, dp.add(pairs * 8).cast::<u64>());
+        }
+    } else {
+        while i + 2 <= pairs {
+            let v0 = v128_load(sp.add(i * 16).cast::<v128>());
+            let v1 = v128_load(sp.add((i + 1) * 16).cast::<v128>());
+            let o0 = i8x16_shuffle::<7, 6, 5, 4, 3, 2, 1, 0, 15, 14, 13, 12, 11, 10, 9, 8>(v0, v0);
+            let o1 = i8x16_shuffle::<7, 6, 5, 4, 3, 2, 1, 0, 15, 14, 13, 12, 11, 10, 9, 8>(v1, v1);
+            v128_store(dp.add(i * 8).cast::<v128>(), o0);
+            v128_store(dp.add((i + 1) * 8).cast::<v128>(), o1);
+            i += 2;
+        }
+        if i < pairs {
+            let v = v128_load(sp.add(i * 16).cast::<v128>());
+            let o = i8x16_shuffle::<7, 6, 5, 4, 3, 2, 1, 0, 15, 14, 13, 12, 11, 10, 9, 8>(v, v);
+            v128_store(dp.add(i * 8).cast::<v128>(), o);
+        }
+        if (qwords & 1) != 0 {
+            let v = v128_load64_zero(sp.add(pairs * 16).cast::<u64>());
+            let o = i8x16_shuffle::<7, 6, 5, 4, 3, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0>(v, v);
+            v128_store64_lane::<0>(o, dp.add(pairs * 8).cast::<u64>());
+        }
     }
 }
 
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[inline(always)]
 fn upload_qwords_tile_simd(src: &[u8], dst: &mut [u16], flip: bool) {
-    use core::arch::wasm32::*;
-    let pairs = (src.len() / 16).min(dst.len() / 8);
-    let sp = src.as_ptr();
-    let dp = dst.as_mut_ptr();
-    let mut i = 0usize;
-    if !flip {
-        while i + 2 <= pairs {
-            unsafe {
-                let v0 = v128_load(sp.add(i * 16).cast::<v128>());
-                let v1 = v128_load(sp.add((i + 1) * 16).cast::<v128>());
-                let o0 = i8x16_shuffle::<3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12>(v0, v0);
-                let o1 = i8x16_shuffle::<3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12>(v1, v1);
-                v128_store(dp.add(i * 8).cast::<v128>(), o0);
-                v128_store(dp.add((i + 1) * 8).cast::<v128>(), o1);
+    let qwords = (src.len() / 8).min(dst.len() / 4);
+    // SAFETY: `qwords * 8 <= src.len()` and `qwords * 4 <= dst.len()`; shared `&[u8]` and `&mut [u16]` cannot alias.
+    unsafe { upload_qwords_tile_row_simd(src.as_ptr(), dst.as_mut_ptr(), qwords, flip) };
+}
+
+/// Bulk-upload contiguous RGBA32 quads (16 bytes -> 4 lower-TMEM `u16`s + 4 upper-TMEM `u16`s).
+#[inline(always)]
+fn upload_rgba32_quads(src: &[u8], dst_lo: &mut [u16], dst_hi: &mut [u16], flip: bool) {
+    let qwords = (src.len() / 16).min(dst_lo.len() / 4).min(dst_hi.len() / 4);
+    // SAFETY: `qwords * 16 <= src.len()`, `qwords * 4 <= dst_lo.len()`, and `qwords * 4 <= dst_hi.len()`;
+    // `src`, `dst_lo`, and `dst_hi` are disjoint slices.
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    unsafe {
+        use core::arch::wasm32::*;
+        let sp = src.as_ptr();
+        let dlo = dst_lo.as_mut_ptr();
+        let dhi = dst_hi.as_mut_ptr();
+        let mut qi = 0usize;
+        if !flip {
+            while qi + 2 <= qwords {
+                let v0 = v128_load(sp.add(qi * 16).cast::<v128>());
+                let v1 = v128_load(sp.add((qi + 1) * 16).cast::<v128>());
+                let p0 = i8x16_shuffle::<5, 4, 1, 0, 13, 12, 9, 8, 7, 6, 3, 2, 15, 14, 11, 10>(v0, v0);
+                let p1 = i8x16_shuffle::<5, 4, 1, 0, 13, 12, 9, 8, 7, 6, 3, 2, 15, 14, 11, 10>(v1, v1);
+                let lo = i64x2_shuffle::<0, 2>(p0, p1);
+                let hi = i64x2_shuffle::<1, 3>(p0, p1);
+                v128_store(dlo.add(qi * 4).cast::<v128>(), lo);
+                v128_store(dhi.add(qi * 4).cast::<v128>(), hi);
+                qi += 2;
             }
-            i += 2;
-        }
-        if i < pairs {
-            unsafe {
-                let v = v128_load(sp.add(i * 16).cast::<v128>());
-                let out = i8x16_shuffle::<3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12>(v, v);
-                v128_store(dp.add(i * 8).cast::<v128>(), out);
+            if qi < qwords {
+                let v = v128_load(sp.add(qi * 16).cast::<v128>());
+                let p = i8x16_shuffle::<5, 4, 1, 0, 13, 12, 9, 8, 7, 6, 3, 2, 15, 14, 11, 10>(v, v);
+                v128_store64_lane::<0>(p, dlo.add(qi * 4).cast::<u64>());
+                v128_store64_lane::<1>(p, dhi.add(qi * 4).cast::<u64>());
             }
-        }
-    } else {
-        while i + 2 <= pairs {
-            unsafe {
-                let v0 = v128_load(sp.add(i * 16).cast::<v128>());
-                let v1 = v128_load(sp.add((i + 1) * 16).cast::<v128>());
-                let o0 = i8x16_shuffle::<7, 6, 5, 4, 3, 2, 1, 0, 15, 14, 13, 12, 11, 10, 9, 8>(v0, v0);
-                let o1 = i8x16_shuffle::<7, 6, 5, 4, 3, 2, 1, 0, 15, 14, 13, 12, 11, 10, 9, 8>(v1, v1);
-                v128_store(dp.add(i * 8).cast::<v128>(), o0);
-                v128_store(dp.add((i + 1) * 8).cast::<v128>(), o1);
+        } else {
+            while qi + 2 <= qwords {
+                let v0 = v128_load(sp.add(qi * 16).cast::<v128>());
+                let v1 = v128_load(sp.add((qi + 1) * 16).cast::<v128>());
+                let p0 = i8x16_shuffle::<13, 12, 9, 8, 5, 4, 1, 0, 15, 14, 11, 10, 7, 6, 3, 2>(v0, v0);
+                let p1 = i8x16_shuffle::<13, 12, 9, 8, 5, 4, 1, 0, 15, 14, 11, 10, 7, 6, 3, 2>(v1, v1);
+                let lo = i64x2_shuffle::<0, 2>(p0, p1);
+                let hi = i64x2_shuffle::<1, 3>(p0, p1);
+                v128_store(dlo.add(qi * 4).cast::<v128>(), lo);
+                v128_store(dhi.add(qi * 4).cast::<v128>(), hi);
+                qi += 2;
             }
-            i += 2;
-        }
-        if i < pairs {
-            unsafe {
-                let v = v128_load(sp.add(i * 16).cast::<v128>());
-                let out = i8x16_shuffle::<7, 6, 5, 4, 3, 2, 1, 0, 15, 14, 13, 12, 11, 10, 9, 8>(v, v);
-                v128_store(dp.add(i * 8).cast::<v128>(), out);
+            if qi < qwords {
+                let v = v128_load(sp.add(qi * 16).cast::<v128>());
+                let p = i8x16_shuffle::<13, 12, 9, 8, 5, 4, 1, 0, 15, 14, 11, 10, 7, 6, 3, 2>(v, v);
+                v128_store64_lane::<0>(p, dlo.add(qi * 4).cast::<u64>());
+                v128_store64_lane::<1>(p, dhi.add(qi * 4).cast::<u64>());
             }
         }
     }
-    let rem_s = &src[pairs * 16..];
-    let rem_d = &mut dst[pairs * 8..];
-    for (chunk, out) in rem_s.chunks_exact(8).zip(rem_d.chunks_exact_mut(4)) {
-        let lo32 = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-        let hi32 = u32::from_be_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
-        if !flip {
-            out[0] = lo32 as u16;
-            out[1] = (lo32 >> 16) as u16;
-            out[2] = hi32 as u16;
-            out[3] = (hi32 >> 16) as u16;
-        } else {
-            out[0] = hi32 as u16;
-            out[1] = (hi32 >> 16) as u16;
-            out[2] = lo32 as u16;
-            out[3] = (lo32 >> 16) as u16;
-        }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    for (chunk, (dlo, dhi)) in src
+        .chunks_exact(16)
+        .take(qwords)
+        .zip(dst_lo.chunks_exact_mut(4).zip(dst_hi.chunks_exact_mut(4)))
+    {
+        let w0 = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        let w1 = u32::from_be_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+        let w2 = u32::from_be_bytes([chunk[8], chunk[9], chunk[10], chunk[11]]);
+        let w3 = u32::from_be_bytes([chunk[12], chunk[13], chunk[14], chunk[15]]);
+        let (a0, a1, b0, b1) = if !flip { (w1, w0, w3, w2) } else { (w3, w2, w1, w0) };
+        dlo[0] = (a0 >> 16) as u16;
+        dhi[0] = a0 as u16;
+        dlo[1] = (a1 >> 16) as u16;
+        dhi[1] = a1 as u16;
+        dlo[2] = (b0 >> 16) as u16;
+        dhi[2] = b0 as u16;
+        dlo[3] = (b1 >> 16) as u16;
+        dhi[3] = b1 as u16;
     }
 }
 
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-#[inline(always)]
+#[inline(never)]
 fn upload_tlut_simd(src: &[u8], dst: &mut [u16]) {
     use core::arch::wasm32::*;
-    let quads = (src.len() / 8).min(dst.len() / 16);
-    for i in 0..quads {
+    let octs = (src.len() / 16).min(dst.len() / 32);
+    let sp = src.as_ptr();
+    let dp = dst.as_mut_ptr();
+    for i in 0..octs {
         unsafe {
-            let v = v128_load64_zero(src.as_ptr().add(i * 8).cast::<u64>());
+            let v = v128_load(sp.add(i * 16).cast::<v128>());
             let out0 = i8x16_shuffle::<1, 0, 1, 0, 1, 0, 1, 0, 3, 2, 3, 2, 3, 2, 3, 2>(v, v);
             let out1 = i8x16_shuffle::<5, 4, 5, 4, 5, 4, 5, 4, 7, 6, 7, 6, 7, 6, 7, 6>(v, v);
-            v128_store(dst.as_mut_ptr().add(i * 16).cast::<v128>(), out0);
-            v128_store(dst.as_mut_ptr().add(i * 16 + 8).cast::<v128>(), out1);
+            let out2 = i8x16_shuffle::<9, 8, 9, 8, 9, 8, 9, 8, 11, 10, 11, 10, 11, 10, 11, 10>(v, v);
+            let out3 = i8x16_shuffle::<13, 12, 13, 12, 13, 12, 13, 12, 15, 14, 15, 14, 15, 14, 15, 14>(v, v);
+            let d = dp.add(i * 32);
+            v128_store(d.cast::<v128>(), out0);
+            v128_store(d.add(8).cast::<v128>(), out1);
+            v128_store(d.add(16).cast::<v128>(), out2);
+            v128_store(d.add(24).cast::<v128>(), out3);
         }
     }
-    let rem_s = &src[quads * 8..];
-    let rem_d = &mut dst[quads * 16..];
+    let rem_s = &src[octs * 16..];
+    let rem_d = &mut dst[octs * 32..];
     for (chunk, out) in rem_s.chunks_exact(2).zip(rem_d.chunks_exact_mut(4)) {
         let v = u16::from_be_bytes([chunk[0], chunk[1]]);
         out[0] = v;
@@ -449,601 +522,360 @@ fn upload_tlut_simd(src: &[u8], dst: &mut [u16]) {
     }
 }
 
+#[inline(never)]
+fn upload_tile_2d_16(
+    ram: &[u8],
+    tm: &mut [u16; 2048],
+    base_u: usize,
+    vram_row_bytes: usize,
+    off_u: usize,
+    stride_u: usize,
+    qwords: usize,
+    height: usize,
+) {
+    for y in 0..height {
+        let lu = base_u + y * vram_row_bytes;
+        let row_u = off_u + y * stride_u;
+        let src = &ram[lu..lu + qwords * 8];
+        let dst = &mut tm[row_u..row_u + qwords * 4];
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        upload_qwords_tile_simd(src, dst, (y & 1) != 0);
+        #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+        upload_qwords_tile_scalar(src, dst, (y & 1) != 0);
+    }
+}
+
+#[inline(never)]
+fn upload_tile_2d_32(
+    ram: &[u8],
+    tm: &mut [u16; 2048],
+    base_u: usize,
+    vram_row_bytes: usize,
+    off_u: usize,
+    stride_u: usize,
+    width_u: usize,
+    height: usize,
+) {
+    let row_bytes = width_u * 4;
+    let (tm_lo, tm_hi) = tm.split_at_mut(1024);
+    for y in 0..height {
+        let lu = base_u + y * vram_row_bytes;
+        let row_u = off_u + y * stride_u;
+        upload_rgba32_quads(
+            &ram[lu..lu + row_bytes],
+            &mut tm_lo[row_u..row_u + width_u],
+            &mut tm_hi[row_u..row_u + width_u],
+            (y & 1) != 0,
+        );
+    }
+}
+
+#[inline(never)]
+fn upload_rgba32_block_fast(
+    src: &[u8],
+    tm: &mut [u16; 2048],
+    off_u: usize,
+    fp: usize,
+    dxt: i32,
+) {
+    let (tm_lo, tm_hi) = tm.split_at_mut(1024);
+    let dst_lo = &mut tm_lo[off_u..off_u + fp * 4];
+    let dst_hi = &mut tm_hi[off_u..off_u + fp * 4];
+    let mut dxt_acc = 0i32;
+    let mut pi = 0usize;
+    while pi < fp {
+        let ft = dxt_acc >> 16;
+        let a1 = dxt_acc.wrapping_add(dxt);
+        let st = a1 >> 16;
+        if ft == st {
+            let run_start = pi;
+            let flip = (ft & 1) != 0;
+            dxt_acc = a1.wrapping_add(dxt);
+            pi += 1;
+            while pi < fp {
+                let nft = dxt_acc >> 16;
+                let na1 = dxt_acc.wrapping_add(dxt);
+                let nst = na1 >> 16;
+                if nft != nst || ((nft & 1) != 0) != flip {
+                    break;
+                }
+                dxt_acc = na1.wrapping_add(dxt);
+                pi += 1;
+            }
+            upload_rgba32_quads(
+                &src[run_start * 16..pi * 16],
+                &mut dst_lo[run_start * 4..pi * 4],
+                &mut dst_hi[run_start * 4..pi * 4],
+                flip,
+            );
+        } else {
+            dxt_acc = a1.wrapping_add(dxt);
+            let chunk = &src[pi * 16..(pi + 1) * 16];
+            let dlo = &mut dst_lo[pi * 4..(pi + 1) * 4];
+            let dhi = &mut dst_hi[pi * 4..(pi + 1) * 4];
+            let first = (pi as i32) << 1;
+            let second = first + 1;
+            let fw = first ^ (ft & 1);
+            let sw = second ^ (st & 1);
+            for (sub, word) in [(0usize, first), (2usize, second)] {
+                let x_xor = if sw == word {
+                    (st & 1) << 1
+                } else if fw == word {
+                    (ft & 1) << 1
+                } else {
+                    continue;
+                };
+                let po = word << 1;
+                let x0 = (po ^ x_xor) as usize;
+                let x1 = ((po + 1) ^ x_xor) as usize;
+                let a0 = (x0 - (pi << 2)) * 4;
+                let a1 = (x1 - (pi << 2)) * 4;
+                let w0 = u32::from_be_bytes([chunk[a0], chunk[a0 + 1], chunk[a0 + 2], chunk[a0 + 3]]);
+                let w1 = u32::from_be_bytes([chunk[a1], chunk[a1 + 1], chunk[a1 + 2], chunk[a1 + 3]]);
+                dlo[sub] = (w1 >> 16) as u16;
+                dhi[sub] = w1 as u16;
+                dlo[sub + 1] = (w0 >> 16) as u16;
+                dhi[sub + 1] = w0 as u16;
+            }
+            pi += 1;
+        }
+    }
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+#[inline(always)]
+fn upload_qwords_tile_scalar(src: &[u8], dst: &mut [u16], flip: bool) {
+    for (chunk, out) in src.chunks_exact(8).zip(dst.chunks_exact_mut(4)) {
+        let lo32 = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        let hi32 = u32::from_be_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+        let (a, b) = if !flip { (lo32, hi32) } else { (hi32, lo32) };
+        out[0] = a as u16;
+        out[1] = (a >> 16) as u16;
+        out[2] = b as u16;
+        out[3] = (b >> 16) as u16;
+    }
+}
+
 /// Apply a prepared `Upload` to `tm`, returning a conservative `(first4, last4)` 4-word range
-/// (`0..=512`) covering every modified word. Uses direct forward loops for the common non-overlapping
-/// block, tile and TLUT cases (identical to `apply_upload_reference`, checked by unit tests)
-/// and falls back to the inverse 2048-word scan for exotic stride/conversion layouts.
+/// (`0..=512`) covering every modified word. Uses direct SIMD forward loops for the common
+/// aligned non-wrapping block, tile and TLUT cases (identical to `apply_upload_reference`,
+/// checked by unit tests) and falls back to `apply_upload_reference` for wrapping/unaligned/exotic layouts.
+#[inline(never)]
 fn apply_upload(up: &Upload, vram: &Vram, tm: &mut [u16; 2048]) -> (usize, usize) {
     let mode = up.mode.unwrap();
-    if mode == Mode::Block
-        && up.tmem_size != 3
-        && up.tmem_fmt != FMT_YUV
-        && up.tmem_stride_words == 0
-        && up.tmem_size == up.vram_size
-    {
-        let off = (up.tmem_offset & 0xfff) >> 1;
-        let count = up.width.clamp(0, 2048);
-        let words = count >> 2;
-        let ram = vram.ram;
-        let ram_len = ram.len();
-        let base_u = up.vram_addr as u32 as usize;
-        let contiguous = up.vram_addr >= 0 && base_u.saturating_add((words as usize) * 8) <= ram_len;
-        if contiguous {
-            let src = &ram[base_u..base_u + (words as usize) * 8];
+    let ram = vram.ram;
+    let ram_len = ram.len();
+
+    if up.tmem_fmt != FMT_YUV {
+        // 16-bit / 8-bit / 4-bit LoadBlock (stride == 0, same size)
+        if mode == Mode::Block && up.tmem_size != 3 && up.tmem_stride_words == 0 && up.tmem_size == up.vram_size {
+            let off = (up.tmem_offset & 0xfff) >> 1;
+            let count = up.width.clamp(0, 2048);
+            let words = (count >> 2) as usize;
             let off_u = off as usize;
-            let no_wrap = (off_u & 3) == 0 && off_u + (words as usize) * 4 <= 2048;
-            if no_wrap {
-                let dst = &mut tm[off_u..off_u + (words as usize) * 4];
-                let dxt = up.dxt;
+            let base_u = up.vram_addr as u32 as usize;
+            if (count & 3) == 0
+                && up.vram_addr >= 0
+                && base_u.saturating_add(words * 8) <= ram_len
+                && (off_u & 3) == 0
+                && off_u + words * 4 <= 2048
+            {
+                let src = &ram[base_u..base_u + words * 8];
+                let dst = &mut tm[off_u..off_u + words * 4];
                 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-                {
-                    upload_qwords_block_simd(src, dst, dxt);
-                }
+                upload_qwords_block_simd(src, dst, up.dxt);
                 #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
                 {
                     let mut dxt_acc = 0i32;
                     for (chunk, out) in src.chunks_exact(8).zip(dst.chunks_exact_mut(4)) {
                         let lo32 = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
                         let hi32 = u32::from_be_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
-                        if (dxt_acc & 0x1_0000) == 0 {
-                            out[0] = lo32 as u16;
-                            out[1] = (lo32 >> 16) as u16;
-                            out[2] = hi32 as u16;
-                            out[3] = (hi32 >> 16) as u16;
-                        } else {
-                            out[0] = hi32 as u16;
-                            out[1] = (hi32 >> 16) as u16;
-                            out[2] = lo32 as u16;
-                            out[3] = (lo32 >> 16) as u16;
-                        }
-                        dxt_acc = dxt_acc.wrapping_add(dxt);
+                        let (a, b) = if (dxt_acc & 0x1_0000) == 0 { (lo32, hi32) } else { (hi32, lo32) };
+                        out[0] = a as u16;
+                        out[1] = (a >> 16) as u16;
+                        out[2] = b as u16;
+                        out[3] = (b >> 16) as u16;
+                        dxt_acc = dxt_acc.wrapping_add(up.dxt);
                     }
                 }
-            } else {
-                let dxt = up.dxt;
-                let mut dxt_acc = 0i32;
-                for (wi, chunk) in src.chunks_exact(8).enumerate() {
-                    let lo32 = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-                    let hi32 = u32::from_be_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
-                    let (a, b) = if (dxt_acc & 0x1_0000) == 0 { (lo32, hi32) } else { (hi32, lo32) };
-                    dxt_acc = dxt_acc.wrapping_add(dxt);
-                    let po0 = off + ((wi as i32) << 2);
-                    tm[(((po0) & 0x7ff) ^ 1) as usize] = (a >> 16) as u16;
-                    tm[(((po0 + 1) & 0x7ff) ^ 1) as usize] = a as u16;
-                    tm[(((po0 + 2) & 0x7ff) ^ 1) as usize] = (b >> 16) as u16;
-                    tm[(((po0 + 3) & 0x7ff) ^ 1) as usize] = b as u16;
-                }
+                return range4_linear(off, count);
             }
-        } else {
-            for w in 0..words {
-                let x_xor = (((w * up.dxt) >> 16) & 1) << 1;
-                let line = up.vram_addr.wrapping_add(w * 8);
-                let po0 = off + (w << 2);
-                for k in 0..4 {
-                    let xs = k ^ x_xor;
-                    let p = (((po0 + k) & 0x7ff) ^ 1) as usize;
-                    tm[p] = vram.w16(line.wrapping_add(2 * xs)) as u16;
-                }
-            }
+            return apply_upload_reference(up, vram, tm);
         }
-        for po in (words << 2)..count {
-            let x_xor = ((((po >> 2) * up.dxt) >> 16) & 1) << 1;
-            let xs = po ^ x_xor;
-            let addr = up.vram_addr.wrapping_add((po & !3) * 2).wrapping_add(2 * (xs & 3));
-            let p = (((off + po) & 0x7ff) ^ 1) as usize;
-            tm[p] = vram.w16(addr) as u16;
-        }
-        return range4_linear(off, count);
-    }
-    if mode == Mode::Tile
-        && up.tmem_size != 3
-        && up.tmem_fmt != FMT_YUV
-        && up.tmem_stride_words == 0
-        && up.height > 0
-        && up.tmem_size == up.vram_size
-    {
-        // Single-row LoadBlock (dt == 0) or stride-0 Tile: y is always height - 1.
-        let off = (up.tmem_offset & 0xfff) >> 1;
-        let count = up.width.clamp(0, 2048);
-        let y = up.height - 1;
-        let line = up.vram_addr.wrapping_add((y * up.vram_width) << (up.vram_size - 1));
-        let y_xor = (y & 1) << 1;
-        let ram = vram.ram;
-        let ram_len = ram.len();
-        let row_bytes = ((count + 3) & !3) as usize * 2;
-        let lu = line as u32 as usize;
-        if line >= 0 && lu.saturating_add(row_bytes) <= ram_len {
+
+        // Single-row LoadBlock (dt == 0) or stride-0 Tile (same size, non-RGBA32)
+        if mode == Mode::Tile && up.tmem_size != 3 && up.tmem_stride_words == 0 && up.height > 0 && up.tmem_size == up.vram_size {
+            let off = (up.tmem_offset & 0xfff) >> 1;
+            let count = up.width.clamp(0, 2048);
             let qwords = (count >> 2) as usize;
             let off_u = off as usize;
-            if qwords > 0 && (off_u & 3) == 0 && off_u + qwords * 4 <= 2048 {
+            let y = up.height - 1;
+            let line = up.vram_addr.wrapping_add((y * up.vram_width) << (up.vram_size - 1));
+            let lu = line as u32 as usize;
+            if (count & 3) == 0
+                && line >= 0
+                && lu.saturating_add(qwords * 8) <= ram_len
+                && (off_u & 3) == 0
+                && off_u + qwords * 4 <= 2048
+            {
                 let src = &ram[lu..lu + qwords * 8];
                 let dst = &mut tm[off_u..off_u + qwords * 4];
                 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-                {
-                    upload_qwords_tile_simd(src, dst, y_xor != 0);
-                }
+                upload_qwords_tile_simd(src, dst, (y & 1) != 0);
                 #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-                if y_xor == 0 {
-                    for (chunk, out) in src.chunks_exact(8).zip(dst.chunks_exact_mut(4)) {
-                        let lo32 = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-                        let hi32 = u32::from_be_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
-                        out[0] = lo32 as u16;
-                        out[1] = (lo32 >> 16) as u16;
-                        out[2] = hi32 as u16;
-                        out[3] = (hi32 >> 16) as u16;
-                    }
-                } else {
-                    for (chunk, out) in src.chunks_exact(8).zip(dst.chunks_exact_mut(4)) {
-                        let lo32 = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-                        let hi32 = u32::from_be_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
-                        out[0] = hi32 as u16;
-                        out[1] = (hi32 >> 16) as u16;
-                        out[2] = lo32 as u16;
-                        out[3] = (lo32 >> 16) as u16;
-                    }
-                }
-                for x in ((qwords as i32) << 2)..count {
-                    let xs = x ^ y_xor;
-                    let a = lu + (((x & !3) * 2 + 2 * (xs & 3)) as usize);
-                    let p = (((off + x) & 0x7ff) ^ 1) as usize;
-                    tm[p] = u16::from_be_bytes([ram[a], ram[a + 1]]);
-                }
-            } else {
-                for x in 0..count {
-                    let xs = x ^ y_xor;
-                    let a = lu + (((x & !3) * 2 + 2 * (xs & 3)) as usize);
-                    let p = (((off + x) & 0x7ff) ^ 1) as usize;
-                    tm[p] = u16::from_be_bytes([ram[a], ram[a + 1]]);
-                }
+                upload_qwords_tile_scalar(src, dst, (y & 1) != 0);
+                return range4_linear(off, count);
             }
-        } else {
-            for x in 0..count {
-                let xs = x ^ y_xor;
-                let addr = line.wrapping_add((x & !3) * 2).wrapping_add(2 * (xs & 3));
-                let p = (((off + x) & 0x7ff) ^ 1) as usize;
-                tm[p] = vram.w16(addr) as u16;
-            }
+            return apply_upload_reference(up, vram, tm);
         }
-        return range4_linear(off, count);
-    }
-    if mode == Mode::Tile
-        && up.tmem_size != 3
-        && up.tmem_fmt != FMT_YUV
-        && up.tmem_stride_words >= up.width
-        && up.tmem_stride_words > 0
-        && up.height > 0
-        && (up.height as i64) * (up.tmem_stride_words as i64) <= 2048
-        && (up.tmem_size == up.vram_size || up.vram_size - up.tmem_size == 1)
-    {
-        let off = (up.tmem_offset & 0xfff) >> 1;
-        let stride = up.tmem_stride_words;
-        let ram = vram.ram;
-        let ram_len = ram.len();
-        let shift = up.vram_size - 1;
-        let same_size = up.tmem_size == up.vram_size;
-        let eff_lim = up.vram_effective_width >> (3 - up.vram_size);
-        for y in 0..up.height {
-            let line = up.vram_addr.wrapping_add((y * up.vram_width) << shift);
-            let y_xor = (y & 1) << 1;
-            let row_off = off + y * stride;
-            let row_bytes = ((up.width + 3) & !3) as usize * if same_size { 2 } else { 4 } + if same_size { 0 } else { 8 };
-            let lu = line as u32 as usize;
-            if same_size && line >= 0 && lu.saturating_add(row_bytes) <= ram_len {
-                let row_src = &ram[lu..lu + row_bytes];
-                let qwords = (up.width >> 2) as usize;
-                let row_u = (row_off & 0x7ff) as usize;
-                let no_wrap = (row_u & 3) == 0 && row_u + qwords * 4 <= 2048;
-                if no_wrap {
-                    let dst = &mut tm[row_u..row_u + qwords * 4];
-                    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-                    {
-                        upload_qwords_tile_simd(&row_src[..qwords * 8], dst, y_xor != 0);
-                    }
-                    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-                    if y_xor == 0 {
-                        for (chunk, out) in row_src.chunks_exact(8).take(qwords).zip(dst.chunks_exact_mut(4)) {
-                            let lo32 = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-                            let hi32 = u32::from_be_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
-                            out[0] = lo32 as u16;
-                            out[1] = (lo32 >> 16) as u16;
-                            out[2] = hi32 as u16;
-                            out[3] = (hi32 >> 16) as u16;
-                        }
-                    } else {
-                        for (chunk, out) in row_src.chunks_exact(8).take(qwords).zip(dst.chunks_exact_mut(4)) {
-                            let lo32 = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-                            let hi32 = u32::from_be_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
-                            out[0] = hi32 as u16;
-                            out[1] = (hi32 >> 16) as u16;
-                            out[2] = lo32 as u16;
-                            out[3] = (lo32 >> 16) as u16;
-                        }
-                    }
-                } else {
-                    for (qi, chunk) in row_src.chunks_exact(8).take(qwords).enumerate() {
-                        let lo32 = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-                        let hi32 = u32::from_be_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
-                        let (a, b) = if y_xor == 0 { (lo32, hi32) } else { (hi32, lo32) };
-                        let po0 = row_off + ((qi as i32) << 2);
-                        tm[(((po0) & 0x7ff) ^ 1) as usize] = (a >> 16) as u16;
-                        tm[(((po0 + 1) & 0x7ff) ^ 1) as usize] = a as u16;
-                        tm[(((po0 + 2) & 0x7ff) ^ 1) as usize] = (b >> 16) as u16;
-                        tm[(((po0 + 3) & 0x7ff) ^ 1) as usize] = b as u16;
-                    }
-                }
-                for x in ((qwords as i32) << 2)..up.width {
-                    let xs = x ^ y_xor;
-                    let a = ((x & !3) * 2 + 2 * (xs & 3)) as usize;
-                    let p = (((row_off + x) & 0x7ff) ^ 1) as usize;
-                    tm[p] = u16::from_be_bytes([row_src[a], row_src[a + 1]]);
-                }
-            } else {
-                for x in 0..up.width {
-                    let iter_off = if same_size {
-                        (x & !3) * 2
-                    } else {
-                        let mut o = (x & !3) * 4;
-                        if (x & !3) + 2 < eff_lim {
-                            o += 8;
-                        }
-                        o
-                    };
-                    let xs = x ^ y_xor;
-                    let addr = line.wrapping_add(iter_off).wrapping_add(2 * (xs & 3));
-                    let p = (((row_off + x) & 0x7ff) ^ 1) as usize;
-                    tm[p] = vram.w16(addr) as u16;
-                }
-            }
-        }
-        let span = if up.width > 0 {
-            (up.height - 1) * stride + up.width
-        } else {
-            0
-        };
-        return range4_linear(off, span);
-    }
-    if mode == Mode::Block
-        && up.tmem_size == 3
-        && up.vram_size == 3
-        && up.tmem_fmt != FMT_YUV
-        && up.tmem_stride_words == 0
-    {
-        let off = (up.tmem_offset & 0x7ff) >> 1;
-        let width = up.width.clamp(0, 1024);
-        let pairs = ((width + 3) >> 2).min(256);
-        let ram = vram.ram;
-        let ram_len = ram.len();
-        let base_u = up.vram_addr as u32 as usize;
-        let full_pairs = (width >> 2).min(256);
-        let contiguous = up.vram_addr >= 0 && base_u.saturating_add((pairs as usize) * 16) <= ram_len;
-        let dxt = up.dxt;
-        if contiguous && (off & 3) == 0 && (off + full_pairs * 4) <= 1024 {
-            let src = &ram[base_u..base_u + (full_pairs as usize) * 16];
-            let (tm_lo, tm_hi) = tm.split_at_mut(1024);
+
+        // 2D LoadTile (same size, non-RGBA32)
+        if mode == Mode::Tile
+            && up.tmem_size != 3
+            && up.tmem_stride_words >= up.width
+            && up.tmem_stride_words > 0
+            && up.height > 0
+            && up.tmem_size == up.vram_size
+        {
+            let off = (up.tmem_offset & 0xfff) >> 1;
             let off_u = off as usize;
-            let dst_lo = &mut tm_lo[off_u..off_u + (full_pairs as usize) * 4];
-            let dst_hi = &mut tm_hi[off_u..off_u + (full_pairs as usize) * 4];
-            let mut dxt_acc = 0i32;
-            for (pi, (chunk, (dlo, dhi))) in src
-                .chunks_exact(16)
-                .zip(dst_lo.chunks_exact_mut(4).zip(dst_hi.chunks_exact_mut(4)))
-                .enumerate()
+            let stride_u = up.tmem_stride_words as usize;
+            let width_u = up.width as usize;
+            let height_u = up.height as usize;
+            let qwords = width_u >> 2;
+            let base_u = up.vram_addr as u32 as usize;
+            let vram_row_bytes = (up.vram_width as usize) << (up.vram_size - 1);
+            let span_words = if width_u > 0 { (height_u - 1) * stride_u + width_u } else { 0 };
+            let last_vram_end = base_u
+                .saturating_add((height_u - 1).saturating_mul(vram_row_bytes))
+                .saturating_add(qwords * 8);
+            if (width_u & 3) == 0
+                && (off_u & 3) == 0
+                && (stride_u & 3) == 0
+                && off_u + span_words <= 2048
+                && up.vram_addr >= 0
+                && up.vram_width >= 0
+                && last_vram_end <= ram_len
             {
-                let ft = dxt_acc >> 16;
-                let a1 = dxt_acc.wrapping_add(dxt);
-                let st = a1 >> 16;
-                dxt_acc = a1.wrapping_add(dxt);
-                if ft == st {
-                    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-                    unsafe {
-                        use core::arch::wasm32::*;
-                        let v = v128_load(chunk.as_ptr().cast::<v128>());
-                        let p = if (ft & 1) == 0 {
-                            i8x16_shuffle::<5, 4, 1, 0, 13, 12, 9, 8, 7, 6, 3, 2, 15, 14, 11, 10>(v, v)
-                        } else {
-                            i8x16_shuffle::<13, 12, 9, 8, 5, 4, 1, 0, 15, 14, 11, 10, 7, 6, 3, 2>(v, v)
-                        };
-                        v128_store64_lane::<0>(p, dlo.as_mut_ptr().cast::<u64>());
-                        v128_store64_lane::<1>(p, dhi.as_mut_ptr().cast::<u64>());
-                    }
-                    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-                    {
-                        let w0 = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-                        let w1 = u32::from_be_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
-                        let w2 = u32::from_be_bytes([chunk[8], chunk[9], chunk[10], chunk[11]]);
-                        let w3 = u32::from_be_bytes([chunk[12], chunk[13], chunk[14], chunk[15]]);
-                        if (ft & 1) == 0 {
-                            dlo[0] = (w1 >> 16) as u16;
-                            dhi[0] = w1 as u16;
-                            dlo[1] = (w0 >> 16) as u16;
-                            dhi[1] = w0 as u16;
-                            dlo[2] = (w3 >> 16) as u16;
-                            dhi[2] = w3 as u16;
-                            dlo[3] = (w2 >> 16) as u16;
-                            dhi[3] = w2 as u16;
-                        } else {
-                            dlo[0] = (w3 >> 16) as u16;
-                            dhi[0] = w3 as u16;
-                            dlo[1] = (w2 >> 16) as u16;
-                            dhi[1] = w2 as u16;
-                            dlo[2] = (w1 >> 16) as u16;
-                            dhi[2] = w1 as u16;
-                            dlo[3] = (w0 >> 16) as u16;
-                            dhi[3] = w0 as u16;
-                        }
-                    }
-                } else {
-                    let first = (pi as i32) << 1;
-                    let second = first + 1;
-                    let fw = first ^ (ft & 1);
-                    let sw = second ^ (st & 1);
-                    for (sub, word) in [(0usize, first), (2usize, second)] {
-                        let x_xor = if sw == word {
-                            (st & 1) << 1
-                        } else if fw == word {
-                            (ft & 1) << 1
-                        } else {
-                            continue;
-                        };
-                        let po = word << 1;
-                        let x0 = (po ^ x_xor) as usize;
-                        let x1 = ((po + 1) ^ x_xor) as usize;
-                        let a0 = (x0 - ((pi) << 2)) * 4;
-                        let a1 = (x1 - ((pi) << 2)) * 4;
-                        let w0 = u32::from_be_bytes([chunk[a0], chunk[a0 + 1], chunk[a0 + 2], chunk[a0 + 3]]);
-                        let w1 = u32::from_be_bytes([chunk[a1], chunk[a1 + 1], chunk[a1 + 2], chunk[a1 + 3]]);
-                        dlo[sub] = (w1 >> 16) as u16;
-                        dhi[sub] = w1 as u16;
-                        dlo[sub + 1] = (w0 >> 16) as u16;
-                        dhi[sub + 1] = w0 as u16;
-                    }
+                if qwords > 0 {
+                    upload_tile_2d_16(ram, tm, base_u, vram_row_bytes, off_u, stride_u, qwords, height_u);
                 }
+                return range4_linear(off, span_words as i32);
             }
-            for pi in full_pairs..pairs {
-                let first = pi << 1;
-                let second = first + 1;
-                let ft = (first.wrapping_mul(dxt)) >> 16;
-                let st = (second.wrapping_mul(dxt)) >> 16;
-                let fw = first ^ (ft & 1);
-                let sw = second ^ (st & 1);
-                for word in [first, second] {
-                    let x_xor = if ft == st {
-                        (ft & 1) << 1
-                    } else if sw == word {
-                        (st & 1) << 1
-                    } else if fw == word {
-                        (ft & 1) << 1
-                    } else {
-                        continue;
-                    };
-                    for sub in 0..2 {
-                        let po = (word << 1) | sub;
-                        let x = po ^ x_xor;
-                        if x < width {
-                            let w = vram.w32(up.vram_addr.wrapping_add(4 * x));
-                            let p = (((off + po) & 0x3ff) ^ 1) as usize;
-                            tm[p] = (w >> 16) as u16;
-                            tm[p | 0x400] = w as u16;
-                        }
-                    }
-                }
-            }
-        } else {
-            for pi in 0..pairs {
-                let first = pi << 1;
-                let second = first + 1;
-                let ft = (first.wrapping_mul(dxt)) >> 16;
-                let st = (second.wrapping_mul(dxt)) >> 16;
-                let fw = first ^ (ft & 1);
-                let sw = second ^ (st & 1);
-                for word in [first, second] {
-                    let x_xor = if ft == st {
-                        (ft & 1) << 1
-                    } else if sw == word {
-                        (st & 1) << 1
-                    } else if fw == word {
-                        (ft & 1) << 1
-                    } else {
-                        continue;
-                    };
-                    for sub in 0..2 {
-                        let po = (word << 1) | sub;
-                        let x = po ^ x_xor;
-                        if x < width {
-                            let w = vram.w32(up.vram_addr.wrapping_add(4 * x));
-                            let p = (((off + po) & 0x3ff) ^ 1) as usize;
-                            tm[p] = (w >> 16) as u16;
-                            tm[p | 0x400] = w as u16;
-                        }
-                    }
-                }
-            }
+            return apply_upload_reference(up, vram, tm);
         }
-        return (0, 512);
-    }
-    if mode == Mode::Tile
-        && up.tmem_size == 3
-        && up.vram_size == 3
-        && up.tmem_fmt != FMT_YUV
-        && up.tmem_stride_words == 0
-        && up.height == 1
-    {
-        // Single-row RGBA32 LoadBlock (dt == 0) or stride-0 Tile: y == 0, y_xor == 0.
-        let off = (up.tmem_offset & 0x7ff) >> 1;
-        let width = up.width.clamp(0, 1024);
-        let ram = vram.ram;
-        let ram_len = ram.len();
-        let base_u = up.vram_addr as u32 as usize;
-        let bytes = (width as usize) * 4;
-        if up.vram_addr >= 0 && base_u.saturating_add(bytes) <= ram_len {
-            let src = &ram[base_u..base_u + bytes];
-            let pairs = (width >> 1) as usize;
+
+        // RGBA32 LoadBlock (stride == 0)
+        if mode == Mode::Block && up.tmem_size == 3 && up.vram_size == 3 && up.tmem_stride_words == 0 {
+            let off = (up.tmem_offset & 0x7ff) >> 1;
+            let width = up.width.clamp(0, 1024);
+            let width_u = width as usize;
+            let full_pairs = width_u >> 2;
+            let rem = width_u & 3;
+            let total_slots = (full_pairs + usize::from(rem != 0)) * 4;
             let off_u = off as usize;
-            if (off_u & 1) == 0 && off_u + pairs * 2 <= 1024 {
-                let (tm_lo, tm_hi) = tm.split_at_mut(1024);
-                let dst_lo = &mut tm_lo[off_u..off_u + pairs * 2];
-                let dst_hi = &mut tm_hi[off_u..off_u + pairs * 2];
-                #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-                let pair_i = {
-                    use core::arch::wasm32::*;
-                    let quads = pairs >> 1;
-                    for qi in 0..quads {
-                        unsafe {
-                            let v = v128_load(src.as_ptr().add(qi * 16).cast::<v128>());
-                            let p = i8x16_shuffle::<5, 4, 1, 0, 13, 12, 9, 8, 7, 6, 3, 2, 15, 14, 11, 10>(v, v);
-                            v128_store64_lane::<0>(p, dst_lo.as_mut_ptr().add(qi * 4).cast::<u64>());
-                            v128_store64_lane::<1>(p, dst_hi.as_mut_ptr().add(qi * 4).cast::<u64>());
+            let base_u = up.vram_addr as u32 as usize;
+            if up.vram_addr >= 0
+                && base_u.saturating_add(full_pairs * 16) <= ram_len
+                && (off_u & 3) == 0
+                && off_u + total_slots <= 1024
+            {
+                if full_pairs > 0 {
+                    upload_rgba32_block_fast(&ram[base_u..base_u + full_pairs * 16], tm, off_u, full_pairs, up.dxt);
+                }
+                if rem != 0 {
+                    let p_base = off_u + full_pairs * 4;
+                    for p in p_base..p_base + 4 {
+                        let index = (p ^ 1) as i32;
+                        if let Some(v) = update_32(up, vram, index, false, false) {
+                            tm[p] = v as u16;
+                        }
+                        if let Some(v) = update_32(up, vram, index, true, false) {
+                            tm[p + 1024] = v as u16;
                         }
                     }
-                    quads << 1
-                };
-                #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-                let pair_i = 0usize;
-                for (chunk, (dlo, dhi)) in src[pair_i * 8..]
-                    .chunks_exact(8)
-                    .zip(dst_lo[pair_i * 2..].chunks_exact_mut(2).zip(dst_hi[pair_i * 2..].chunks_exact_mut(2)))
-                {
-                    let w0 = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-                    let w1 = u32::from_be_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
-                    dlo[0] = (w1 >> 16) as u16;
-                    dhi[0] = w1 as u16;
-                    dlo[1] = (w0 >> 16) as u16;
-                    dhi[1] = w0 as u16;
                 }
-                for x in (pairs * 2)..(width as usize) {
-                    let a = x * 4;
-                    let w = u32::from_be_bytes([src[a], src[a + 1], src[a + 2], src[a + 3]]);
-                    let p = (((off + x as i32) & 0x3ff) ^ 1) as usize;
-                    tm[p] = (w >> 16) as u16;
-                    tm[p | 0x400] = w as u16;
-                }
-            } else {
-                for (x, chunk) in src.chunks_exact(4).enumerate() {
-                    let w = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-                    let p = (((off + x as i32) & 0x3ff) ^ 1) as usize;
-                    tm[p] = (w >> 16) as u16;
-                    tm[p | 0x400] = w as u16;
-                }
+                return (0, 512);
             }
-        } else {
-            for x in 0..width {
-                let w = vram.w32(up.vram_addr.wrapping_add(4 * x));
-                let p = (((off + x) & 0x3ff) ^ 1) as usize;
-                tm[p] = (w >> 16) as u16;
-                tm[p | 0x400] = w as u16;
-            }
+            return apply_upload_reference(up, vram, tm);
         }
-        return (0, 512);
-    }
-    if mode == Mode::Tile
-        && up.tmem_size == 3
-        && up.vram_size == 3
-        && up.tmem_fmt != FMT_YUV
-        && up.tmem_stride_words >= up.width
-        && up.tmem_stride_words > 0
-        && up.height > 0
-        && (up.width & 3) == 0
-        && (up.height as i64) * (up.tmem_stride_words as i64) <= 1024
-    {
-        let off = (up.tmem_offset & 0x7ff) >> 1;
-        let stride = up.tmem_stride_words;
-        let ram = vram.ram;
-        let ram_len = ram.len();
-        let row_bytes = (up.width as usize) * 4;
-        for y in 0..up.height {
-            let line = up.vram_addr.wrapping_add((y * up.vram_width) << 2);
-            let y_xor = (y & 1) << 1;
-            let row_off = off + y * stride;
-            let lu = line as u32 as usize;
-            if line >= 0 && lu.saturating_add(row_bytes) <= ram_len {
-                let row_src = &ram[lu..lu + row_bytes];
-                let row_u = (row_off & 0x3ff) as usize;
-                let width_u = up.width as usize;
-                if (row_u & 3) == 0 && row_u + width_u <= 1024 {
+
+        // Single-row RGBA32 LoadBlock (dt == 0) or stride-0 Tile
+        if mode == Mode::Tile && up.tmem_size == 3 && up.vram_size == 3 && up.tmem_stride_words == 0 && up.height == 1 {
+            let off = (up.tmem_offset & 0x7ff) >> 1;
+            let width = up.width.clamp(0, 1024);
+            let width_u = width as usize;
+            let quads = width_u >> 2;
+            let rem = width_u & 3;
+            let total_slots = (quads + usize::from(rem != 0)) * 4;
+            let off_u = off as usize;
+            let base_u = up.vram_addr as u32 as usize;
+            if up.vram_addr >= 0
+                && base_u.saturating_add(quads * 16) <= ram_len
+                && (off_u & 3) == 0
+                && off_u + total_slots <= 1024
+            {
+                if quads > 0 {
                     let (tm_lo, tm_hi) = tm.split_at_mut(1024);
-                    let dst_lo = &mut tm_lo[row_u..row_u + width_u];
-                    let dst_hi = &mut tm_hi[row_u..row_u + width_u];
-                    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-                    unsafe {
-                        use core::arch::wasm32::*;
-                        let qwords = width_u >> 2;
-                        if y_xor == 0 {
-                            for qi in 0..qwords {
-                                let v = v128_load(row_src.as_ptr().add(qi * 16).cast::<v128>());
-                                let p = i8x16_shuffle::<5, 4, 1, 0, 13, 12, 9, 8, 7, 6, 3, 2, 15, 14, 11, 10>(v, v);
-                                v128_store64_lane::<0>(p, dst_lo.as_mut_ptr().add(qi * 4).cast::<u64>());
-                                v128_store64_lane::<1>(p, dst_hi.as_mut_ptr().add(qi * 4).cast::<u64>());
-                            }
-                        } else {
-                            for qi in 0..qwords {
-                                let v = v128_load(row_src.as_ptr().add(qi * 16).cast::<v128>());
-                                let p = i8x16_shuffle::<13, 12, 9, 8, 5, 4, 1, 0, 15, 14, 11, 10, 7, 6, 3, 2>(v, v);
-                                v128_store64_lane::<0>(p, dst_lo.as_mut_ptr().add(qi * 4).cast::<u64>());
-                                v128_store64_lane::<1>(p, dst_hi.as_mut_ptr().add(qi * 4).cast::<u64>());
-                            }
+                    upload_rgba32_quads(
+                        &ram[base_u..base_u + quads * 16],
+                        &mut tm_lo[off_u..off_u + quads * 4],
+                        &mut tm_hi[off_u..off_u + quads * 4],
+                        false,
+                    );
+                }
+                if rem != 0 {
+                    let p_base = off_u + quads * 4;
+                    for p in p_base..p_base + 4 {
+                        let index = (p ^ 1) as i32;
+                        if let Some(v) = update_32(up, vram, index, false, false) {
+                            tm[p] = v as u16;
                         }
-                    }
-                    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-                    for (chunk, (dlo, dhi)) in row_src
-                        .chunks_exact(16)
-                        .zip(dst_lo.chunks_exact_mut(4).zip(dst_hi.chunks_exact_mut(4)))
-                    {
-                        let w0 = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-                        let w1 = u32::from_be_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
-                        let w2 = u32::from_be_bytes([chunk[8], chunk[9], chunk[10], chunk[11]]);
-                        let w3 = u32::from_be_bytes([chunk[12], chunk[13], chunk[14], chunk[15]]);
-                        if y_xor == 0 {
-                            dlo[0] = (w1 >> 16) as u16;
-                            dhi[0] = w1 as u16;
-                            dlo[1] = (w0 >> 16) as u16;
-                            dhi[1] = w0 as u16;
-                            dlo[2] = (w3 >> 16) as u16;
-                            dhi[2] = w3 as u16;
-                            dlo[3] = (w2 >> 16) as u16;
-                            dhi[3] = w2 as u16;
-                        } else {
-                            dlo[0] = (w3 >> 16) as u16;
-                            dhi[0] = w3 as u16;
-                            dlo[1] = (w2 >> 16) as u16;
-                            dhi[1] = w2 as u16;
-                            dlo[2] = (w1 >> 16) as u16;
-                            dhi[2] = w1 as u16;
-                            dlo[3] = (w0 >> 16) as u16;
-                            dhi[3] = w0 as u16;
-                        }
-                    }
-                } else {
-                    for (qi, chunk) in row_src.chunks_exact(16).enumerate() {
-                        let w0 = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-                        let w1 = u32::from_be_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
-                        let w2 = u32::from_be_bytes([chunk[8], chunk[9], chunk[10], chunk[11]]);
-                        let w3 = u32::from_be_bytes([chunk[12], chunk[13], chunk[14], chunk[15]]);
-                        let ws = if y_xor == 0 {
-                            [w0, w1, w2, w3]
-                        } else {
-                            [w2, w3, w0, w1]
-                        };
-                        let po0 = row_off + ((qi as i32) << 2);
-                        for k in 0..4 {
-                            let p = (((po0 + k) & 0x3ff) ^ 1) as usize;
-                            let w = ws[k as usize];
-                            tm[p] = (w >> 16) as u16;
-                            tm[p | 0x400] = w as u16;
+                        if let Some(v) = update_32(up, vram, index, true, false) {
+                            tm[p + 1024] = v as u16;
                         }
                     }
                 }
-            } else {
-                for x in 0..up.width {
-                    let xs = x ^ y_xor;
-                    let w = vram.w32(line.wrapping_add(4 * xs));
-                    let p = (((row_off + x) & 0x3ff) ^ 1) as usize;
-                    tm[p] = (w >> 16) as u16;
-                    tm[p | 0x400] = w as u16;
-                }
+                return (0, 512);
             }
+            return apply_upload_reference(up, vram, tm);
         }
-        return (0, 512);
+
+        // 2D RGBA32 LoadTile
+        if mode == Mode::Tile
+            && up.tmem_size == 3
+            && up.vram_size == 3
+            && up.tmem_stride_words >= up.width
+            && up.tmem_stride_words > 0
+            && up.height > 0
+            && (up.width & 3) == 0
+        {
+            let off = (up.tmem_offset & 0x7ff) >> 1;
+            let off_u = off as usize;
+            let stride_u = up.tmem_stride_words as usize;
+            let width_u = up.width as usize;
+            let height_u = up.height as usize;
+            let base_u = up.vram_addr as u32 as usize;
+            let vram_row_bytes = (up.vram_width as usize) << 2;
+            let span_words = (height_u - 1) * stride_u + width_u;
+            let last_vram_end = base_u
+                .saturating_add((height_u - 1).saturating_mul(vram_row_bytes))
+                .saturating_add(width_u * 4);
+            if (off_u & 3) == 0
+                && (stride_u & 3) == 0
+                && off_u + span_words <= 1024
+                && up.vram_addr >= 0
+                && up.vram_width >= 0
+                && last_vram_end <= ram_len
+            {
+                upload_tile_2d_32(ram, tm, base_u, vram_row_bytes, off_u, stride_u, width_u, height_u);
+                return (0, 512);
+            }
+            return apply_upload_reference(up, vram, tm);
+        }
     }
+
+    // LoadTLUT (16-bit palette -> 4x replicated TMEM words)
     if mode == Mode::Tlut && up.vram_size == 2 && up.tmem_size == 0 {
         let off = (up.tmem_offset & 0xfff) >> 1;
         let count = up.vram_effective_width.clamp(0, 512);
@@ -1054,46 +886,28 @@ fn apply_upload(up: &Upload, vram: &Vram, tm: &mut [u16; 2048]) -> (usize, usize
             && up.vram_addr >= 0
             && (off_u & 3) == 0
             && off_u + count_u * 4 <= 2048
-            && base_u.saturating_add(count_u * 2) <= vram.ram.len()
+            && base_u.saturating_add(count_u * 2) <= ram_len
         {
-            let src = &vram.ram[base_u..base_u + count_u * 2];
+            let src = &ram[base_u..base_u + count_u * 2];
             let dst = &mut tm[off_u..off_u + count_u * 4];
             #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-            {
-                upload_tlut_simd(src, dst);
-            }
+            upload_tlut_simd(src, dst);
             #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-            {
-                for (chunk, out) in src.chunks_exact(2).zip(dst.chunks_exact_mut(4)) {
-                    let v = u16::from_be_bytes([chunk[0], chunk[1]]);
-                    out[0] = v;
-                    out[1] = v;
-                    out[2] = v;
-                    out[3] = v;
-                }
+            for (chunk, out) in src.chunks_exact(2).zip(dst.chunks_exact_mut(4)) {
+                let v = u16::from_be_bytes([chunk[0], chunk[1]]);
+                out[0] = v;
+                out[1] = v;
+                out[2] = v;
+                out[3] = v;
             }
-        } else {
-            for splat in 0..count {
-                let addr = up.vram_addr.wrapping_add(splat << 1);
-                let po0 = off + (splat << 2);
-                if addr & 1 == 0 {
-                    let v = vram.w16(addr) as u16;
-                    tm[(((po0) & 0x7ff) ^ 1) as usize] = v;
-                    tm[(((po0 + 1) & 0x7ff) ^ 1) as usize] = v;
-                    tm[(((po0 + 2) & 0x7ff) ^ 1) as usize] = v;
-                    tm[(((po0 + 3) & 0x7ff) ^ 1) as usize] = v;
-                } else {
-                    for k in 0..4 {
-                        tm[(((po0 + k) & 0x7ff) ^ 1) as usize] = vram.w16(addr.wrapping_add(2 * k)) as u16;
-                    }
-                }
-            }
+            return range4_linear(off, count * 4);
         }
-        return range4_linear(off, count * 4);
     }
     apply_upload_reference(up, vram, tm)
 }
 
+#[cold]
+#[inline(never)]
 fn apply_upload_reference(up: &Upload, vram: &Vram, tm: &mut [u16; 2048]) -> (usize, usize) {
     let mode = up.mode.unwrap();
     let mut min_p = 2048usize;
@@ -1643,6 +1457,42 @@ mod tests {
             apply_upload(&up, &vram, &mut fast);
             apply_upload_reference(&up, &vram, &mut slow);
             assert_eq!(fast, slow, "tlut mismatch: {vram_addr} {count} {tmem_offset}");
+        }
+
+        // Small / non-multiple-of-4 RGBA32 LoadBlock & single-row Tile tail parity
+        for &(mode, width, dxt, tmem_offset) in &[
+            (Mode::Block, 1i32, 0i32, 0i32),
+            (Mode::Block, 2, 0, 0),
+            (Mode::Block, 3, 0, 0x10),
+            (Mode::Block, 5, 0, 0),
+            (Mode::Block, 6, 0, 0),
+            (Mode::Block, 6, 128, 0),
+            (Mode::Block, 6, 0x8000, 0x20),
+            (Mode::Block, 7, 0x10000, 0x40),
+            (Mode::Tile, 6, 0, 0),
+            (Mode::Tile, 7, 0, 0x10),
+        ] {
+            let up = Upload {
+                vram_addr: 64,
+                vram_width: width,
+                vram_effective_width: width,
+                vram_size: 3,
+                tmem_offset,
+                tmem_stride_words: 0,
+                tmem_size: 3,
+                tmem_fmt: 0,
+                width,
+                height: 1,
+                dxt,
+                min_t_div: 1,
+                max_t_div: 1,
+                mode: Some(mode),
+            };
+            let mut fast = [0x1234u16; 2048];
+            let mut slow = [0x1234u16; 2048];
+            apply_upload(&up, &vram, &mut fast);
+            apply_upload_reference(&up, &vram, &mut slow);
+            assert_eq!(fast, slow, "small rgba32 tail mismatch: is_block={} w={width} dxt={dxt}", mode == Mode::Block);
         }
     }
 }

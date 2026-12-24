@@ -116,6 +116,7 @@ fn inv_odd_u32(a: u32) -> u32 {
 /// takes the branch. Returns `(counter_reg, delta, max_taken_iters)` where
 /// `max_taken_iters >= 1` is the exact number of consecutive whole iterations
 /// guaranteed to take the branch before exiting (or `u64::MAX` if never).
+#[inline(never)]
 fn detect_linear_counter(words: &[u32], gpr: &[u64; 32]) -> Option<(usize, i32, u64)> {
     let len = words.len();
     if len > 4 {
@@ -1226,7 +1227,7 @@ impl Machine {
 
     /// Execute one pre-screened pure instruction against `gpr` without mutating `self`.
     /// Returns `false` if a load faults.
-    #[inline(always)]
+    #[inline(never)]
     fn dry_exec_pure(
         &self,
         word: u32,

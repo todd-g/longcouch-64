@@ -208,11 +208,56 @@ impl Machine {
     }
 }
 
+#[inline(never)]
+pub(crate) fn write_be_u64s(dst: &mut [u8], src: &[u64]) {
+    for (chunk, &v) in dst.chunks_exact_mut(8).zip(src.iter()) {
+        chunk.copy_from_slice(&v.to_be_bytes());
+    }
+}
+
+#[inline(never)]
+pub(crate) fn read_be_u64s(src: &[u8], dst: &mut [u64]) {
+    for (slot, chunk) in dst.iter_mut().zip(src.chunks_exact(8)) {
+        *slot = u64::from_be_bytes([
+            chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+        ]);
+    }
+}
+
+#[inline(never)]
+pub(crate) fn write_be_u32s(dst: &mut [u8], src: &[u32]) {
+    for (chunk, &v) in dst.chunks_exact_mut(4).zip(src.iter()) {
+        chunk.copy_from_slice(&v.to_be_bytes());
+    }
+}
+
+#[inline(never)]
+pub(crate) fn write_be_u16s(dst: &mut [u8], src: &[u16]) {
+    for (chunk, &v) in dst.chunks_exact_mut(2).zip(src.iter()) {
+        chunk.copy_from_slice(&v.to_be_bytes());
+    }
+}
+
+#[inline(never)]
+pub(crate) fn read_be_u16s(src: &[u8], dst: &mut [u16]) {
+    for (slot, chunk) in dst.iter_mut().zip(src.chunks_exact(2)) {
+        *slot = u16::from_be_bytes([chunk[0], chunk[1]]);
+    }
+}
+
+#[inline(never)]
+fn write_be_u64_low32s(dst: &mut [u8], src: &[u64]) {
+    for (chunk, &v) in dst.chunks_exact_mut(4).zip(src.iter()) {
+        chunk.copy_from_slice(&(v as u32).to_be_bytes());
+    }
+}
+
 impl Machine {
     // @ref LLP 0006#d3 [constrained-by] — changing saved state needs a new version
     /// Capture at any instruction boundary, including a pending delay slot
     /// or between a multiply/divide and the MFHI/MFLO that reads it.
     /// As with snapshot(), a halt or frame-complete signal is transient.
+    #[inline(never)]
     pub fn write_checkpoint(&self, bytes: &mut [u8]) -> Result<(), RestoreError> {
         if bytes.len() != self.checkpoint_size() {
             return Err(RestoreError::Size(bytes.len()));
@@ -220,15 +265,12 @@ impl Machine {
         let layout = self.layout();
         bytes[..4].copy_from_slice(MAGIC);
         bytes[4..8].copy_from_slice(&layout.format.to_be_bytes());
-        bytes[8..16].copy_from_slice(&self.program.to_be_bytes());
-        bytes[16..24].copy_from_slice(&self.cpu.pc.to_be_bytes());
-        bytes[24..32].copy_from_slice(&self.cpu.next_pc.to_be_bytes());
-        bytes[32..40].copy_from_slice(&self.cpu.steps.to_be_bytes());
-        for (chunk, value) in bytes[REGISTERS..HI].chunks_exact_mut(8).zip(self.cpu.gpr) {
-            chunk.copy_from_slice(&value.to_be_bytes());
-        }
-        bytes[HI..LO].copy_from_slice(&self.cpu.hi.to_be_bytes());
-        bytes[LO..PAD].copy_from_slice(&self.cpu.lo.to_be_bytes());
+        write_be_u64s(
+            &mut bytes[8..40],
+            &[self.program, self.cpu.pc, self.cpu.next_pc, self.cpu.steps],
+        );
+        write_be_u64s(&mut bytes[REGISTERS..HI], &self.cpu.gpr);
+        write_be_u64s(&mut bytes[HI..PAD], &[self.cpu.hi, self.cpu.lo]);
         bytes[PAD..RAM].copy_from_slice(&self.pad.to_be_bytes());
         if let (Some(at), Some(sys)) = (layout.cop0, &self.system) {
             bytes[at..at + COP0_BYTES].copy_from_slice(&sys.bytes());
@@ -240,26 +282,19 @@ impl Machine {
             bytes[V4.ram..V5.ram].copy_from_slice(&si.bytes());
         }
         if let Some(cart) = &self.cartridge {
-            for (out, reg) in bytes[V5.ram..V6.ram]
-                .chunks_exact_mut(4)
-                .zip(cart.fpu.fpr.iter())
-            {
-                out.copy_from_slice(&(*reg as u32).to_be_bytes());
-            }
-            bytes[V7.ram..V8.ram].copy_from_slice(&cart.state.bytes());
-            bytes[V8.ram..V9.ram].copy_from_slice(&cart.rsp.to_bytes());
+            write_be_u64_low32s(&mut bytes[V5.ram..V6.ram], &cart.fpu.fpr);
+            cart.state.write_bytes(&mut bytes[V7.ram..V8.ram]);
+            cart.rsp.write_bytes(&mut bytes[V8.ram..V9.ram]);
             let fpu_end = V9.ram + crate::fpu::STATE_BYTES;
             bytes[V9.ram..fpu_end].copy_from_slice(&cart.fpu.to_bytes());
             bytes[fpu_end..V10.ram].copy_from_slice(&cart.audio.state.to_bytes());
             let tlb_end = V10.ram + crate::tlb::STATE_BYTES;
             let rdp_end = tlb_end + crate::rdp::STATE_BYTES;
             bytes[V10.ram..tlb_end].copy_from_slice(&cart.tlb.to_bytes());
-            bytes[tlb_end..rdp_end].copy_from_slice(&cart.rdp.to_bytes());
+            cart.rdp.write_bytes(&mut bytes[tlb_end..rdp_end]);
             cart.flash.write_bytes(&mut bytes[rdp_end..V14.ram]);
         } else if let Some(regs) = &self.fpr {
-            for (out, value) in bytes[V5.ram..V6.ram].chunks_exact_mut(4).zip(regs.iter()) {
-                out.copy_from_slice(&value.to_be_bytes());
-            }
+            write_be_u32s(&mut bytes[V5.ram..V6.ram], regs.as_ref());
         }
         bytes[layout.ram..layout.checksum].copy_from_slice(&self.ram);
         let h = crate::memory_digest::hash(FNV_SEED, &bytes[..layout.ram]);
@@ -271,6 +306,7 @@ impl Machine {
     /// Validate before changing any state. The checksum catches accidental
     /// corruption only. Use trusted images, as RAM includes executable code.
     /// The length selects the layout; the stored version must agree with it.
+    #[inline(never)]
     pub fn restore_checkpoint(&mut self, bytes: &[u8]) -> Result<(), RestoreError> {
         let layout = match bytes.len() {
             CART_SIZE => &V14,
@@ -313,7 +349,8 @@ impl Machine {
         if program != self.program {
             return Err(RestoreError::Program(program));
         }
-        let gpr = std::array::from_fn(|i| double(REGISTERS + i * 8));
+        let mut gpr = [0u64; 32];
+        read_be_u64s(&bytes[REGISTERS..HI], &mut gpr);
         if gpr[0] != 0 {
             return Err(RestoreError::ZeroRegister);
         }

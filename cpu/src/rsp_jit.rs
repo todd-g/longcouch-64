@@ -20,13 +20,16 @@ const L_DMEM: u32 = 1;
 const L_REM: u32 = 2;
 const L_LUT: u32 = 3;
 const L_BLK: u32 = 4;
-// Extra i32 locals (4 scratch + GC_SLOTS GPR cache/pin slots)
+// Extra i32 locals (5 scratch + GC_SLOTS GPR cache/pin slots)
 const L_PC: u32 = 5;
 const L_T0: u32 = 6;
 const L_T1: u32 = 7;
 const L_T2: u32 = 8;
-const L_GC_BASE: u32 = 9;
-const GC_SLOTS: usize = 6;
+/// Dedicated branch-condition / `JR` target / `$exit_delay` `next_pc` local;
+/// never written by any delay-slot instruction emitter.
+const L_BR_TMP: u32 = 9;
+const L_GC_BASE: u32 = 10;
+const GC_SLOTS: usize = 8;
 // Extra v128 locals (8 scratch/acc + VC_SLOTS intra-block/loop-pinned VPR cache)
 const L_ACC0: u32 = L_GC_BASE + GC_SLOTS as u32;
 const L_ACC1: u32 = L_ACC0 + 1;
@@ -37,7 +40,13 @@ const L_VP0: u32 = L_ACC0 + 5;
 const L_VP1: u32 = L_ACC0 + 6;
 const L_VM0: u32 = L_ACC0 + 7;
 const L_VC_BASE: u32 = L_ACC0 + 8;
-const VC_SLOTS: usize = 10;
+const VC_SLOTS: usize = 16;
+// Block-local SIMD flag mask cache (VCO lo/hi, VCC lo/hi, VCE) for VCH->VCL & VCMP->VMRG.
+const L_F_VCO_LO: u32 = L_VC_BASE + VC_SLOTS as u32;
+const L_F_VCO_HI: u32 = L_F_VCO_LO + 1;
+const L_F_VCC_LO: u32 = L_F_VCO_LO + 2;
+const L_F_VCC_HI: u32 = L_F_VCO_LO + 3;
+const L_F_VCE: u32 = L_F_VCO_LO + 4;
 
 /// Cap on basic blocks emitted into one Wasm module so nested `block` depth stays
 /// comfortably below all browser Wasm validator limits (typically 80..220 blocks).
@@ -46,9 +55,6 @@ const MAX_JIT_BLOCKS: usize = 600;
 const SHUF_PACK_LO16: [u8; 16] = [0, 1, 4, 5, 8, 9, 12, 13, 16, 17, 20, 21, 24, 25, 28, 29];
 const SHUF_PACK_HI16: [u8; 16] = [2, 3, 6, 7, 10, 11, 14, 15, 18, 19, 22, 23, 26, 27, 30, 31];
 const SHUF_BSWAP16: [u8; 16] = [1, 0, 3, 2, 5, 4, 7, 6, 9, 8, 11, 10, 13, 12, 15, 14];
-const BIT_POS_BYTES: [u8; 16] = [
-    1, 0, 2, 0, 4, 0, 8, 0, 16, 0, 32, 0, 64, 0, 128, 0,
-];
 
 #[derive(Clone, Debug)]
 enum Term {
@@ -104,6 +110,10 @@ struct WasmBuf {
     gcache_pin: usize,
     gcache_rr: usize,
     gpr_read_later: u32,
+    vcc_lo_cached: bool,
+    vcc_hi_cached: bool,
+    vch_co_ce_cached: bool,
+    div_dp_state: Option<bool>,
 }
 
 impl WasmBuf {
@@ -122,6 +132,26 @@ impl WasmBuf {
             gcache_pin: 0,
             gcache_rr: 0,
             gpr_read_later: 0,
+            vcc_lo_cached: false,
+            vcc_hi_cached: false,
+            vch_co_ce_cached: false,
+            div_dp_state: None,
+        }
+    }
+
+    #[inline(always)]
+    fn flags_clear(&mut self) {
+        self.vcc_lo_cached = false;
+        self.vcc_hi_cached = false;
+        self.vch_co_ce_cached = false;
+        self.div_dp_state = None;
+    }
+
+    #[inline(always)]
+    fn vcache_invalidate_nonpinned(&mut self) {
+        for i in self.vcache_pin..VC_SLOTS {
+            self.vcache[i] = 0xFF;
+            self.vcache_dirty[i] = false;
         }
     }
 
@@ -134,6 +164,7 @@ impl WasmBuf {
         self.vcache_rr = 0;
         self.read_later = 0;
         self.vpr_overwritten_later = 0;
+        self.flags_clear();
     }
 
     #[inline(always)]
@@ -221,6 +252,7 @@ impl WasmBuf {
         }
     }
 
+    #[inline(never)]
     fn vcache_flush_one(&mut self, v: usize) {
         let target = v as u8;
         for i in self.vcache_pin..VC_SLOTS {
@@ -275,6 +307,7 @@ impl WasmBuf {
         }
     }
 
+    #[inline(never)]
     fn gcache_alloc(&mut self, r: usize) -> u32 {
         let target = r as u8;
         for i in 0..GC_SLOTS {
@@ -315,7 +348,7 @@ impl WasmBuf {
         self.vcache_want(v) && (self.vpr_overwritten_later & (1u32 << v)) != 0
     }
 
-    #[inline(always)]
+    #[inline(never)]
     fn vcache_find(&self, v: usize) -> Option<u32> {
         let target = v as u8;
         for i in 0..VC_SLOTS {
@@ -326,7 +359,7 @@ impl WasmBuf {
         None
     }
 
-    #[inline(always)]
+    #[inline(never)]
     fn vcache_invalidate(&mut self, v: usize) {
         let target = v as u8;
         for i in self.vcache_pin..VC_SLOTS {
@@ -337,6 +370,7 @@ impl WasmBuf {
         }
     }
 
+    #[inline(never)]
     fn vcache_alloc_inner(&mut self, v: usize, dirty: bool) -> u32 {
         let target = v as u8;
         for i in 0..VC_SLOTS {
@@ -384,7 +418,7 @@ impl WasmBuf {
         self.b.push(byte);
     }
 
-    #[inline(always)]
+    #[inline(never)]
     fn uleb(&mut self, mut v: u32) {
         loop {
             let mut byte = (v & 0x7F) as u8;
@@ -399,7 +433,7 @@ impl WasmBuf {
         }
     }
 
-    #[inline(always)]
+    #[inline(never)]
     fn sleb(&mut self, mut v: i32) {
         loop {
             let mut byte = (v & 0x7F) as u8;
@@ -439,7 +473,7 @@ impl WasmBuf {
         self.uleb(idx);
     }
 
-    #[inline(always)]
+    #[inline(never)]
     fn memarg(&mut self, align: u32, offset: u32) {
         self.uleb(align);
         self.uleb(offset);
@@ -493,7 +527,7 @@ impl WasmBuf {
         self.memarg(align, offset);
     }
 
-    #[inline(always)]
+    #[inline(never)]
     fn simd(&mut self, subop: u32) {
         self.op(0xFD);
         self.uleb(subop);
@@ -517,13 +551,13 @@ impl WasmBuf {
         self.memarg(align, offset);
     }
 
-    #[inline(always)]
+    #[inline(never)]
     fn v128_const(&mut self, bytes: [u8; 16]) {
         self.simd(0x0C);
         self.b.extend_from_slice(&bytes);
     }
 
-    #[inline(always)]
+    #[inline(never)]
     fn i8x16_shuffle(&mut self, lanes: [u8; 16]) {
         self.simd(0x0D);
         self.b.extend_from_slice(&lanes);
@@ -542,13 +576,13 @@ impl WasmBuf {
         self.op(0);
     }
 
-    #[inline(always)]
+    #[inline(never)]
     fn i16x8_splat_const(&mut self, v: i16) {
         let [lo, hi] = v.to_le_bytes();
         self.v128_const([lo, hi, lo, hi, lo, hi, lo, hi, lo, hi, lo, hi, lo, hi, lo, hi]);
     }
 
-    #[inline(always)]
+    #[inline(never)]
     fn i32x4_splat_const(&mut self, v: i32) {
         let [b0, b1, b2, b3] = v.to_le_bytes();
         self.v128_const([b0, b1, b2, b3, b0, b1, b2, b3, b0, b1, b2, b3, b0, b1, b2, b3]);
@@ -566,8 +600,10 @@ impl WasmBuf {
         self.uleb(depth);
     }
 
+    /// Call helper for memory-only instructions (`LWC2`/`SWC2`) that never touch
+    /// `VCO`/`VCC`/`VCE` or `div_dp`, preserving block-local SIMD flag caches.
     #[inline(always)]
-    fn call_helper(&mut self, instr: u32) {
+    fn call_helper_mem(&mut self, instr: u32) {
         self.gcache_flush_mut();
         self.vcache_flush_mut();
         self.local_get(L_RSP);
@@ -578,8 +614,15 @@ impl WasmBuf {
         self.gcache_reload_mut();
     }
 
+    #[inline(always)]
+    fn call_helper(&mut self, instr: u32) {
+        self.call_helper_mem(instr);
+        self.flags_clear();
+    }
+
     // ---- RSP state helpers ----
 
+    #[inline(never)]
     fn load_gpr(&mut self, r: usize) {
         if r == 0 {
             self.i32_const(0);
@@ -617,6 +660,7 @@ impl WasmBuf {
         self.i32_store(2, Rsp::OFF_GPR + (r as u32) * 4);
     }
 
+    #[inline(never)]
     fn load_vpr(&mut self, v: usize) {
         if let Some(loc) = self.vcache_find(v) {
             self.local_get(loc);
@@ -647,6 +691,7 @@ impl WasmBuf {
     /// When `vd` is read later AND proven overwritten later in the same basic block before
     /// any helper call or memory-only VPR access, keeps `vd` strictly in its Wasm SIMD local
     /// and skips the 16-byte memory store (`write-back` deferred store).
+    #[inline(never)]
     fn store_vpr_tos(&mut self, vd: usize) {
         if let Some(loc) = self.vcache_mut_find(vd) {
             self.local_set(loc);
@@ -668,6 +713,7 @@ impl WasmBuf {
         self.v128_store(2, Rsp::OFF_VPR + (vd as u32) * 16);
     }
 
+    #[inline(never)]
     fn load_vte(&mut self, vt: usize, e: usize) {
         let base = Rsp::OFF_VPR + (vt as u32) * 16;
         let e = e & 15;
@@ -714,58 +760,52 @@ impl WasmBuf {
         }
     }
 
-    /// Control-flow-safe `load_vte` that never mutates `vcache`.
-    fn load_vte_noalloc(&mut self, vt: usize, e: usize) {
-        let base = Rsp::OFF_VPR + (vt as u32) * 16;
-        let e = e & 15;
-        if e < 2 {
-            self.load_vpr_noalloc(vt);
-        } else if e >= 8 {
-            if let Some(loc) = self.vcache_find(vt) {
-                let b0 = ((e & 7) * 2) as u8;
-                let b1 = b0 + 1;
-                self.local_get(loc);
-                self.local_get(loc);
-                self.i8x16_shuffle([
-                    b0, b1, b0, b1, b0, b1, b0, b1, b0, b1, b0, b1, b0, b1, b0, b1,
-                ]);
-            } else {
-                self.local_get(L_RSP);
-                self.v128_load16_splat(1, base + ((e & 7) as u32) * 2);
-            }
-        } else {
-            if let Some(loc) = self.vcache_find(vt) {
-                self.local_get(loc);
-                self.local_get(loc);
-            } else {
-                self.local_get(L_RSP);
-                self.v128_load(2, base);
-                self.local_tee(L_VT);
-                self.local_get(L_VT);
-            }
-            let lanes = match e {
-                2 => [0, 1, 0, 1, 4, 5, 4, 5, 8, 9, 8, 9, 12, 13, 12, 13],
-                3 => [2, 3, 2, 3, 6, 7, 6, 7, 10, 11, 10, 11, 14, 15, 14, 15],
-                4 => [0, 1, 0, 1, 0, 1, 0, 1, 8, 9, 8, 9, 8, 9, 8, 9],
-                5 => [2, 3, 2, 3, 2, 3, 2, 3, 10, 11, 10, 11, 10, 11, 10, 11],
-                6 => [4, 5, 4, 5, 4, 5, 4, 5, 12, 13, 12, 13, 12, 13, 12, 13],
-                _ => [6, 7, 6, 7, 6, 7, 6, 7, 14, 15, 14, 15, 14, 15, 14, 15],
-            };
-            self.i8x16_shuffle(lanes);
+    /// Write scalar 16-bit lane `val_loc` into `vpr[vd][lane]` without invalidating
+    /// pinned or cached SIMD locals (`i16x8.replace_lane`).
+    #[inline(never)]
+    fn store_vpr_lane(&mut self, vd: usize, lane: usize, val_loc: u32) {
+        if let Some(loc) = self.vcache_mut_find(vd) {
+            self.local_get(loc);
+            self.local_get(val_loc);
+            self.simd(0x1A); // i16x8.replace_lane
+            self.op(lane as u8);
+            self.local_set(loc);
+            return;
         }
+        let target = vd as u8;
+        for i in self.vcache_pin..VC_SLOTS {
+            if self.vcache[i] == target {
+                let loc = L_VC_BASE + i as u32;
+                self.local_get(loc);
+                self.local_get(val_loc);
+                self.simd(0x1A); // i16x8.replace_lane
+                self.op(lane as u8);
+                self.local_set(loc);
+                if !self.vcache_dirty[i] {
+                    self.local_get(L_RSP);
+                    self.local_get(val_loc);
+                    self.i32_store16(1, Rsp::OFF_VPR + (vd as u32) * 16 + (lane as u32) * 2);
+                }
+                return;
+            }
+        }
+        self.local_get(L_RSP);
+        self.local_get(val_loc);
+        self.i32_store16(1, Rsp::OFF_VPR + (vd as u32) * 16 + (lane as u32) * 2);
     }
 
-    /// Push a `v128` 8x16-bit lane mask from the 8-bit integer on top of stack.
+    /// Push a `v128` 8x16-bit lane mask from the 8-bit integer (`0..255`) on top of stack.
+    #[inline(never)]
     fn emit_mask_from_u8_tos(&mut self) {
-        // stack: [bits_u8: i32] -> [mask: v128]
-        self.simd(0x10); // i16x8.splat
-        self.v128_const(BIT_POS_BYTES);
-        self.simd(0x4E); // v128.and
-        self.i16x8_splat_const(0);
-        self.simd(0x2E); // i16x8.ne
+        // stack: [bits_u8: i32] -> [mask: v128] via 256x16 static table (2 ops vs 5 SIMD ops)
+        let tbl = crate::rsp::mask8_table_ptr();
+        self.i32_const(4);
+        self.op(0x74); // i32.shl 4
+        self.v128_load(4, tbl);
     }
 
     /// Compute `(gpr[rs] + simm) & 0xFFF` into `L_T0`.
+    #[inline(never)]
     fn emit_dmem_addr(&mut self, rs: usize, simm: i32) {
         self.load_gpr(rs);
         if simm != 0 {
@@ -778,6 +818,7 @@ impl WasmBuf {
     }
 
     /// Byte-swap `i32` in `loc` (big-endian <-> little-endian), leaving result on stack.
+    #[inline(never)]
     fn emit_bswap32_local(&mut self, loc: u32) {
         // (rotl(x, 8) & 0x00FF00FF) | (rotl(x, 24) & 0xFF00FF00)
         self.local_get(loc);
@@ -798,6 +839,8 @@ impl WasmBuf {
     /// `dead_vd`: caller proved `vpr[vd]` is overwritten later in this basic block before any read.
     /// `dead_accl`: caller proved `L_ACCL` is overwritten later in this basic block before any read.
     /// `vco_zero`: caller proved `rsp.vco == 0` on entry to this instruction.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
     fn emit_instr(
         &mut self,
         instr: u32,
@@ -806,6 +849,8 @@ impl WasmBuf {
         dead_acchm: bool,
         vco_zero: bool,
         accl_zero: bool,
+        dead_vco_vce: bool,
+        dead_vcc: bool,
     ) {
         if instr == 0 {
             return;
@@ -1036,7 +1081,16 @@ impl WasmBuf {
             }
             0x12 => {
                 if instr & (1 << 25) != 0 {
-                    self.emit_vector_op(instr, dead_vd, dead_accl, dead_acchm, vco_zero, accl_zero);
+                    self.emit_vector_op(
+                        instr,
+                        dead_vd,
+                        dead_accl,
+                        dead_acchm,
+                        vco_zero,
+                        accl_zero,
+                        dead_vco_vce,
+                        dead_vcc,
+                    );
                 } else {
                     // MFC2 / CFC2 / MTC2 / CTC2 (does not touch accumulator)
                     let mv = (instr >> 21) & 31;
@@ -1129,16 +1183,20 @@ impl WasmBuf {
                                     self.local_get(L_RSP);
                                     self.load_gpr(rt);
                                     self.i32_store16(1, Rsp::OFF_VCO);
+                                    self.vch_co_ce_cached = false;
                                 }
                                 1 => {
                                     self.local_get(L_RSP);
                                     self.load_gpr(rt);
                                     self.i32_store16(1, Rsp::OFF_VCC);
+                                    self.vcc_lo_cached = false;
+                                    self.vcc_hi_cached = false;
                                 }
                                 2 => {
                                     self.local_get(L_RSP);
                                     self.load_gpr(rt);
                                     self.i32_store8(Rsp::OFF_VCE);
+                                    self.vch_co_ce_cached = false;
                                 }
                                 _ => self.call_helper(instr),
                             }
@@ -1260,14 +1318,39 @@ impl WasmBuf {
                         }
                         self.i32_store(2, gpr_off);
                     }
-                    self.op(0x05); // else rare wrap
-                    self.call_helper(instr);
-                    if mut_slot.is_none() {
-                        if let Some(slot) = slot_opt {
-                            self.local_get(L_RSP);
-                            self.i32_load(2, gpr_off);
-                            self.local_set(slot);
+                    self.op(0x05); // else rare wrap (100% inline, zero call_helper!)
+                    // b0..b3 at (da + k) & 0xFFF assembled big-endian into L_T1
+                    self.local_get(L_DMEM);
+                    self.local_get(L_T0);
+                    self.op(0x6A);
+                    self.i32_load8_u(0);
+                    self.i32_const(24);
+                    self.op(0x74);
+                    for (k, sh) in [(1i32, 16i32), (2, 8), (3, 0)] {
+                        self.local_get(L_DMEM);
+                        self.local_get(L_T0);
+                        self.i32_const(k);
+                        self.op(0x6A);
+                        self.i32_const(0xFFF);
+                        self.op(0x71);
+                        self.op(0x6A);
+                        self.i32_load8_u(0);
+                        if sh != 0 {
+                            self.i32_const(sh);
+                            self.op(0x74);
                         }
+                        self.op(0x72); // or
+                    }
+                    if let Some(slot) = mut_slot {
+                        self.local_set(slot);
+                    } else {
+                        self.local_set(L_T1);
+                        self.local_get(L_RSP);
+                        self.local_get(L_T1);
+                        if let Some(slot) = slot_opt {
+                            self.local_tee(slot);
+                        }
+                        self.i32_store(2, gpr_off);
                     }
                     self.op(0x0B);
                 }
@@ -1330,8 +1413,24 @@ impl WasmBuf {
                 self.op(0x6A);
                 self.emit_bswap32_local(L_T1);
                 self.i32_store(0, 0);
-                self.op(0x05);
-                self.call_helper(instr);
+                self.op(0x05); // else rare wrap (100% inline, zero call_helper!)
+                for (k, sh) in [(0i32, 24i32), (1, 16), (2, 8), (3, 0)] {
+                    self.local_get(L_DMEM);
+                    self.local_get(L_T0);
+                    if k != 0 {
+                        self.i32_const(k);
+                        self.op(0x6A);
+                        self.i32_const(0xFFF);
+                        self.op(0x71);
+                    }
+                    self.op(0x6A);
+                    self.local_get(L_T1);
+                    if sh != 0 {
+                        self.i32_const(sh);
+                        self.op(0x76);
+                    }
+                    self.i32_store8(0);
+                }
                 self.op(0x0B);
             }
             0x32 => self.emit_lwc2(instr),
@@ -1340,6 +1439,7 @@ impl WasmBuf {
         }
     }
 
+    #[inline(never)]
     fn emit_lwc2(&mut self, instr: u32) {
         let rs = ((instr >> 21) & 31) as usize;
         let vt = ((instr >> 16) & 31) as usize;
@@ -1441,7 +1541,7 @@ impl WasmBuf {
                 self.v128_store(2, vpr_off);
             }
             self.op(0x05);
-            self.call_helper(instr);
+            self.call_helper_mem(instr);
             if mut_slot.is_none() {
                 if let Some(slot) = slot_opt {
                     self.local_get(L_RSP);
@@ -1451,8 +1551,64 @@ impl WasmBuf {
             }
             self.op(0x0B);
             self.op(0x0B);
-        } else if lop == 5 && e == 0 {
-            // LRV (e == 0): 100% inline SIMD for all 4096 DMEM addresses (aligned = no-op).
+        } else if lop == 4 && e > 0 {
+            // Inline SIMD LQV for any e != 0 when da <= 4080.
+            let mask_ptr = crate::rsp::lqv_mask_table_ptr();
+            let vpr_off = Rsp::OFF_VPR + (vt as u32) * 16;
+            let mut shuf = [16u8; 16];
+            for j in e..16 {
+                shuf[j] = (j - e) as u8;
+            }
+            self.vcache_flush_one(vt);
+            self.emit_dmem_addr(rs, byte_off);
+            self.local_get(L_T0);
+            self.i32_const(4080);
+            self.op(0x4D); // le_u
+            self.op(0x04);
+            self.op(0x40);
+            // row = max(da & 15, e) -> count = min(16 - m, 16 - e)
+            self.local_get(L_T0);
+            self.i32_const(15);
+            self.op(0x71);
+            self.local_tee(L_T1);
+            self.i32_const(e as i32);
+            self.local_get(L_T1);
+            self.i32_const(e as i32);
+            self.op(0x4A); // gt_s
+            self.op(0x1B); // select -> max(m, e)
+            self.i32_const(4);
+            self.op(0x74); // row << 4
+            self.local_set(L_T1);
+
+            self.local_get(L_RSP);
+            // Shifted dmem bytes: [0; e, dmem[0..16-e]]
+            self.local_get(L_DMEM);
+            self.local_get(L_T0);
+            self.op(0x6A);
+            self.v128_load(0, 0);
+            self.v128_const([0; 16]);
+            self.i8x16_shuffle(shuf);
+            // Old vpr in big-endian byte order
+            self.load_vpr_noalloc(vt);
+            self.local_tee(L_VT);
+            self.local_get(L_VT);
+            self.i8x16_shuffle(SHUF_BSWAP16);
+            // Shifted mask: [0x00; e, 0xFF; count, 0x00..]
+            self.local_get(L_T1);
+            self.v128_load(4, mask_ptr);
+            self.v128_const([0; 16]);
+            self.i8x16_shuffle(shuf);
+            self.simd(0x52); // v128.bitselect(dmem_shifted, old_vpr_be, mask)
+            self.local_tee(L_VS);
+            self.local_get(L_VS);
+            self.i8x16_shuffle(SHUF_BSWAP16);
+            self.v128_store(2, vpr_off);
+            self.op(0x05);
+            self.call_helper_mem(instr);
+            self.op(0x0B);
+            self.vcache_invalidate(vt);
+        } else if lop == 5 {
+            // LRV (any e): 100% inline SIMD for all 4096 DMEM addresses (no-op when misalign <= e).
             let mask_ptr = crate::rsp::lqv_mask_table_ptr();
             let swiz_ptr = crate::rsp::lrv_swiz_table_ptr();
             let vpr_off = Rsp::OFF_VPR + (vt as u32) * 16;
@@ -1461,20 +1617,28 @@ impl WasmBuf {
             self.local_get(L_T0);
             self.i32_const(15);
             self.op(0x71);
-            self.local_tee(L_T1);
-            self.op(0x04); // if misalign != 0
+            if e != 0 {
+                self.i32_const(e as i32);
+                self.op(0x6B); // m_eff = misalign - e
+                self.local_tee(L_T1);
+                self.i32_const(0);
+                self.op(0x4A); // gt_s (misalign > e)
+            } else {
+                self.local_tee(L_T1);
+            }
+            self.op(0x04); // if m_eff > 0
             self.op(0x40);
             self.local_get(L_T1);
             self.i32_const(4);
             self.op(0x74);
-            self.local_set(L_T2); // m << 4
+            self.local_set(L_T2); // m_eff << 4
             self.local_get(L_RSP);
             // old vpr in big-endian byte order
             self.load_vpr_noalloc(vt);
             self.local_tee(L_VT);
             self.local_get(L_VT);
             self.i8x16_shuffle(SHUF_BSWAP16);
-            // loaded dmem[da & !15] swizzled into lanes (16-m)..16
+            // loaded dmem[da & !15] swizzled into lanes (16-m_eff)..16
             self.local_get(L_DMEM);
             self.local_get(L_T0);
             self.i32_const(!15i32);
@@ -1484,7 +1648,7 @@ impl WasmBuf {
             self.local_get(L_T2);
             self.v128_load(4, swiz_ptr);
             self.simd(0x0E); // i8x16.swizzle
-            // mask: 0xFF for 0..(16-m) (keep old vpr), 0x00 for (16-m)..16 (take swizzled dmem)
+            // mask: 0xFF for 0..(16-m_eff) (keep old vpr), 0x00 for (16-m_eff)..16 (take swizzled dmem)
             self.local_get(L_T2);
             self.v128_load(4, mask_ptr);
             self.simd(0x52); // v128.bitselect(old_vpr, swizzled, mask)
@@ -1527,7 +1691,7 @@ impl WasmBuf {
                 }
                 self.local_set(loc);
                 self.op(0x05);
-                self.call_helper(instr);
+                self.call_helper_mem(instr);
                 self.op(0x0B);
             } else {
                 self.vcache_flush_one(vt);
@@ -1547,10 +1711,46 @@ impl WasmBuf {
                 self.i8x16_shuffle(SHUF_BSWAP16);
                 self.v128_store64_lane0(1, Rsp::OFF_VPR + (vt as u32) * 16 + lane_byte);
                 self.op(0x05);
-                self.call_helper(instr);
+                self.call_helper_mem(instr);
                 self.op(0x0B);
                 self.vcache_invalidate(vt);
             }
+        } else if lop == 3 && (e & 1) == 1 && e <= 8 {
+            // Odd-element LDV (e in {1, 3, 5, 7}) inline SIMD when da <= 4088.
+            let vpr_off = Rsp::OFF_VPR + (vt as u32) * 16;
+            let mut shuf = [0u8; 16];
+            for j in 0..16 {
+                shuf[j] = if j >= e && j < e + 8 {
+                    (16 + j - e) as u8
+                } else {
+                    j as u8
+                };
+            }
+            self.vcache_flush_one(vt);
+            self.emit_dmem_addr(rs, byte_off);
+            self.local_get(L_T0);
+            self.i32_const(4088);
+            self.op(0x4D);
+            self.op(0x04);
+            self.op(0x40);
+            self.local_get(L_RSP);
+            self.load_vpr_noalloc(vt);
+            self.local_tee(L_VT);
+            self.local_get(L_VT);
+            self.i8x16_shuffle(SHUF_BSWAP16);
+            self.local_get(L_DMEM);
+            self.local_get(L_T0);
+            self.op(0x6A);
+            self.v128_load64_zero(0, 0);
+            self.i8x16_shuffle(shuf);
+            self.local_tee(L_VS);
+            self.local_get(L_VS);
+            self.i8x16_shuffle(SHUF_BSWAP16);
+            self.v128_store(2, vpr_off);
+            self.op(0x05);
+            self.call_helper_mem(instr);
+            self.op(0x0B);
+            self.vcache_invalidate(vt);
         } else if lop == 2 && (e & 1) == 0 && e <= 12 {
             // LLV fast path when da <= 4092
             let lane_byte = (e as u32).min(12);
@@ -1582,7 +1782,44 @@ impl WasmBuf {
             self.op(0x72);
             self.i32_store(1, Rsp::OFF_VPR + (vt as u32) * 16 + lane_byte);
             self.op(0x05);
-            self.call_helper(instr);
+            self.call_helper_mem(instr);
+            self.op(0x0B);
+            self.vcache_invalidate(vt);
+        } else if lop == 2 && (e & 1) == 1 && e <= 12 {
+            // Odd-element LLV (4 bytes) inline SIMD when da <= 4092.
+            let vpr_off = Rsp::OFF_VPR + (vt as u32) * 16;
+            let mut shuf = [0u8; 16];
+            for j in 0..16 {
+                shuf[j] = if j >= e && j < e + 4 {
+                    (16 + j - e) as u8
+                } else {
+                    j as u8
+                };
+            }
+            self.vcache_flush_one(vt);
+            self.emit_dmem_addr(rs, byte_off);
+            self.local_get(L_T0);
+            self.i32_const(4092);
+            self.op(0x4D);
+            self.op(0x04);
+            self.op(0x40);
+            self.local_get(L_RSP);
+            self.load_vpr_noalloc(vt);
+            self.local_tee(L_VT);
+            self.local_get(L_VT);
+            self.i8x16_shuffle(SHUF_BSWAP16);
+            self.local_get(L_DMEM);
+            self.local_get(L_T0);
+            self.op(0x6A);
+            self.simd(0x5C); // v128.load32_zero
+            self.memarg(0, 0);
+            self.i8x16_shuffle(shuf);
+            self.local_tee(L_VS);
+            self.local_get(L_VS);
+            self.i8x16_shuffle(SHUF_BSWAP16);
+            self.v128_store(2, vpr_off);
+            self.op(0x05);
+            self.call_helper_mem(instr);
             self.op(0x0B);
             self.vcache_invalidate(vt);
         } else if lop == 1 && (e & 1) == 0 && e <= 14 {
@@ -1610,7 +1847,34 @@ impl WasmBuf {
             self.op(0x72);
             self.i32_store16(1, Rsp::OFF_VPR + (vt as u32) * 16 + lane_byte);
             self.op(0x05);
-            self.call_helper(instr);
+            self.call_helper_mem(instr);
+            self.op(0x0B);
+            self.vcache_invalidate(vt);
+        } else if lop == 1 && (e & 1) == 1 && e <= 14 {
+            // Odd-element LSV (2 bytes) inline when da <= 4094.
+            let vpr_off = Rsp::OFF_VPR + (vt as u32) * 16;
+            self.vcache_flush_one(vt);
+            self.emit_dmem_addr(rs, byte_off);
+            self.local_get(L_T0);
+            self.i32_const(4094);
+            self.op(0x4D);
+            self.op(0x04);
+            self.op(0x40);
+            self.local_get(L_DMEM);
+            self.local_get(L_T0);
+            self.op(0x6A);
+            self.i32_load16_u(0, 0);
+            self.local_set(L_T1);
+            self.local_get(L_RSP);
+            self.local_get(L_T1);
+            self.i32_store8(vpr_off + ((e ^ 1) as u32));
+            self.local_get(L_RSP);
+            self.local_get(L_T1);
+            self.i32_const(8);
+            self.op(0x76);
+            self.i32_store8(vpr_off + (((e + 1) ^ 1) as u32));
+            self.op(0x05);
+            self.call_helper_mem(instr);
             self.op(0x0B);
             self.vcache_invalidate(vt);
         } else if (lop == 6 || lop == 7) && e == 0 {
@@ -1652,7 +1916,7 @@ impl WasmBuf {
                 self.v128_store(2, vpr_off);
             }
             self.op(0x05);
-            self.call_helper(instr);
+            self.call_helper_mem(instr);
             if mut_slot.is_none() {
                 if let Some(slot) = slot_opt {
                     self.local_get(L_RSP);
@@ -1661,6 +1925,203 @@ impl WasmBuf {
                 }
             }
             self.op(0x0B);
+        } else if (lop == 6 || lop == 7) && e != 0 {
+            // Inline SIMD LPV (<< 8) / LUV (<< 7) for ANY e != 0 when (da & !7) <= 4080.
+            let shift = if lop == 6 { 8 } else { 7 };
+            let swiz_ptr = crate::rsp::lpv_swiz_table_ptr();
+            let vpr_off = Rsp::OFF_VPR + (vt as u32) * 16;
+            self.vcache_flush_one(vt);
+            self.emit_dmem_addr(rs, byte_off);
+            self.local_get(L_T0);
+            self.i32_const(!7i32);
+            self.op(0x71);
+            self.local_tee(L_T1); // aligned = da & !7
+            self.i32_const(4080);
+            self.op(0x4D); // le_u
+            self.op(0x04);
+            self.op(0x40);
+            self.local_get(L_RSP);
+            self.local_get(L_DMEM);
+            self.local_get(L_T1);
+            self.op(0x6A);
+            self.v128_load(0, 0);
+            self.local_get(L_T0);
+            self.i32_const(7);
+            self.op(0x71);
+            self.i32_const(e as i32);
+            self.op(0x6B); // (da & 7) - e
+            self.i32_const(15);
+            self.op(0x71);
+            self.i32_const(4);
+            self.op(0x74); // idx << 4
+            self.v128_load(4, swiz_ptr);
+            self.simd(0x0E); // i8x16.swizzle
+            self.i32_const(shift);
+            self.simd(0x8B); // i16x8.shl
+            self.v128_store(2, vpr_off);
+            self.op(0x05);
+            self.call_helper_mem(instr);
+            self.op(0x0B);
+            self.vcache_invalidate(vt);
+        } else if lop == 8 {
+            // Inline SIMD LHV (any e) when (da & !7) <= 4080.
+            let swiz_ptr = crate::rsp::lhv_swiz_table_ptr();
+            let vpr_off = Rsp::OFF_VPR + (vt as u32) * 16;
+            self.vcache_flush_one(vt);
+            self.emit_dmem_addr(rs, byte_off);
+            self.local_get(L_T0);
+            self.i32_const(!7i32);
+            self.op(0x71);
+            self.local_tee(L_T1);
+            self.i32_const(4080);
+            self.op(0x4D);
+            self.op(0x04);
+            self.op(0x40);
+            self.local_get(L_RSP);
+            self.local_get(L_DMEM);
+            self.local_get(L_T1);
+            self.op(0x6A);
+            self.v128_load(0, 0);
+            self.local_get(L_T0);
+            self.i32_const(7);
+            self.op(0x71);
+            if e != 0 {
+                self.i32_const(e as i32);
+                self.op(0x6B);
+            }
+            self.i32_const(15);
+            self.op(0x71);
+            self.i32_const(4);
+            self.op(0x74);
+            self.v128_load(4, swiz_ptr);
+            self.simd(0x0E); // i8x16.swizzle
+            self.i32_const(7);
+            self.simd(0x8B); // i16x8.shl 7
+            self.v128_store(2, vpr_off);
+            self.op(0x05);
+            self.call_helper_mem(instr);
+            self.op(0x0B);
+            self.vcache_invalidate(vt);
+        } else if lop == 9 {
+            // Inline SIMD LFV for ANY e (0..15) when (da & !7) <= 4080.
+            let swiz_ptr = crate::rsp::lfv_swiz_table_ptr();
+            let vpr_off = Rsp::OFF_VPR + (vt as u32) * 16;
+            let end = if e > 8 { 16 } else { e + 8 };
+            let mut merge = [0u8; 16];
+            for j in 0..16 {
+                let be = j ^ 1;
+                merge[j] = if be >= e && be < end {
+                    (16 + j) as u8
+                } else {
+                    j as u8
+                };
+            }
+            let mut_loc = self.vcache_mut_find(vt);
+            if mut_loc.is_none() {
+                self.vcache_flush_one(vt);
+            }
+            self.emit_dmem_addr(rs, byte_off);
+            self.local_get(L_T0);
+            self.i32_const(!7i32);
+            self.op(0x71);
+            self.local_tee(L_T1);
+            self.i32_const(4080);
+            self.op(0x4D);
+            self.op(0x04);
+            self.op(0x40);
+            if mut_loc.is_none() {
+                self.local_get(L_RSP);
+            }
+            self.load_vpr_noalloc(vt);
+            self.local_get(L_DMEM);
+            self.local_get(L_T1);
+            self.op(0x6A);
+            self.v128_load(0, 0);
+            self.local_get(L_T0);
+            self.i32_const(7);
+            self.op(0x71);
+            if e != 0 {
+                self.i32_const(e as i32);
+                self.op(0x6B);
+            }
+            self.i32_const(15);
+            self.op(0x71);
+            self.i32_const(4);
+            self.op(0x74);
+            self.v128_load(4, swiz_ptr);
+            self.simd(0x0E); // i8x16.swizzle -> 8 lanes of temp[0..8] before << 7
+            self.i32_const(7);
+            self.simd(0x8B); // i16x8.shl 7
+            self.i8x16_shuffle(merge);
+            if let Some(loc) = mut_loc {
+                self.local_set(loc);
+            } else {
+                self.v128_store(2, vpr_off);
+            }
+            self.op(0x05);
+            if let Some(loc) = mut_loc {
+                self.local_get(L_RSP);
+                self.local_get(loc);
+                self.v128_store(2, vpr_off);
+            }
+            self.call_helper_mem(instr);
+            if let Some(loc) = mut_loc {
+                self.local_get(L_RSP);
+                self.v128_load(2, vpr_off);
+                self.local_set(loc);
+            }
+            self.op(0x0B);
+            if mut_loc.is_none() {
+                self.vcache_invalidate(vt);
+            }
+        } else if lop == 11 && (e & 1) == 0 {
+            // Inline SIMD LTV (any even e) when (da & !7) <= 4080:
+            // 1 v128.load + SHUF_BSWAP16 + optional 64-bit half-swap + 8 v128.store16_lane!
+            let vt0 = vt & !7;
+            self.vcache_flush_all();
+            self.emit_dmem_addr(rs, byte_off);
+            self.local_get(L_T0);
+            self.i32_const(!7i32);
+            self.op(0x71);
+            self.local_tee(L_T1); // aligned = da & !7
+            self.i32_const(4080);
+            self.op(0x4D);
+            self.op(0x04);
+            self.op(0x40);
+            self.local_get(L_DMEM);
+            self.local_get(L_T1);
+            self.op(0x6A);
+            self.v128_load(0, 0);
+            self.local_tee(L_VS);
+            self.local_get(L_VS);
+            self.i8x16_shuffle(SHUF_BSWAP16);
+            self.local_set(L_VS);
+            // If (da & 8) != 0, rotate L_VS by 8 bytes (4 halfword lanes).
+            self.local_get(L_T0);
+            self.i32_const(8);
+            self.op(0x71);
+            self.op(0x04);
+            self.op(0x40);
+            self.local_get(L_VS);
+            self.local_get(L_VS);
+            self.i8x16_shuffle([8, 9, 10, 11, 12, 13, 14, 15, 0, 1, 2, 3, 4, 5, 6, 7]);
+            self.local_set(L_VS);
+            self.op(0x0B);
+            for k in 0..8usize {
+                let lane = ((e >> 1) + k) & 7;
+                let dst_v = vt0 + lane;
+                self.local_get(L_RSP);
+                self.local_get(L_VS);
+                self.simd(0x59); // v128.store16_lane
+                self.memarg(1, Rsp::OFF_VPR + (dst_v as u32) * 16 + (k as u32) * 2);
+                self.op(lane as u8);
+            }
+            self.op(0x05);
+            self.call_helper_mem(instr);
+            self.op(0x0B);
+            for v in vt0..vt0 + 8 {
+                self.vcache_invalidate(v);
+            }
         } else if lop == 0 {
             // LBV: single byte into vbyte(vt, e)
             self.vcache_flush_one(vt);
@@ -1674,11 +2135,12 @@ impl WasmBuf {
             self.vcache_invalidate(vt);
         } else {
             self.vcache_flush_all();
-            self.call_helper(instr);
-            self.vcache_clear();
+            self.call_helper_mem(instr);
+            self.vcache_invalidate_nonpinned();
         }
     }
 
+    #[inline(never)]
     fn emit_swc2(&mut self, instr: u32) {
         let rs = ((instr >> 21) & 31) as usize;
         let vt = ((instr >> 16) & 31) as usize;
@@ -1737,13 +2199,55 @@ impl WasmBuf {
             self.v128_store(0, 0);
             self.op(0x05);
             self.vcache_spill_cold_one(vt);
-            self.call_helper(instr);
+            self.call_helper_mem(instr);
             self.op(0x0B);
             self.op(0x0B);
-        } else if sop == 5 && e == 0 {
-            // SRV (e == 0): 100% inline SIMD for all 4096 DMEM addresses (aligned = no-op).
+        } else if sop == 4 && e > 0 {
+            // Inline SIMD SQV for any e != 0 when da <= 4080.
+            let mask_ptr = crate::rsp::lqv_mask_table_ptr();
+            let mut rot = [0u8; 16];
+            for j in 0..16 {
+                rot[j] = ((e + j) & 15) as u8;
+            }
+            self.emit_dmem_addr(rs, byte_off);
+            self.local_get(L_T0);
+            self.i32_const(4080);
+            self.op(0x4D);
+            self.op(0x04);
+            self.op(0x40);
+            self.local_get(L_DMEM);
+            self.local_get(L_T0);
+            self.op(0x6A);
+            self.local_tee(L_T2);
+            self.load_vpr_noalloc(vt);
+            self.local_tee(L_VS);
+            self.local_get(L_VS);
+            self.i8x16_shuffle(SHUF_BSWAP16);
+            self.local_tee(L_VS);
+            self.local_get(L_VS);
+            self.i8x16_shuffle(rot);
+            self.local_get(L_T2);
+            self.v128_load(0, 0);
+            self.local_get(L_T0);
+            self.i32_const(15);
+            self.op(0x71);
+            self.i32_const(4);
+            self.op(0x74);
+            self.v128_load(4, mask_ptr);
+            self.simd(0x52); // v128.bitselect(rot_vpr_be, old_dmem, mask)
+            self.v128_store(0, 0);
+            self.op(0x05);
+            self.vcache_spill_cold_one(vt);
+            self.call_helper_mem(instr);
+            self.op(0x0B);
+        } else if sop == 5 {
+            // SRV (any e): 100% inline SIMD for all 4096 DMEM addresses (aligned = no-op).
             let mask_ptr = crate::rsp::lqv_mask_table_ptr();
             let swiz_ptr = crate::rsp::srv_swiz_table_ptr();
+            let mut shuf = [0u8; 16];
+            for j in 0..16 {
+                shuf[j] = (((e + j) & 15) ^ 1) as u8;
+            }
             self.emit_dmem_addr(rs, byte_off);
             self.local_get(L_T0);
             self.i32_const(15);
@@ -1761,11 +2265,11 @@ impl WasmBuf {
             self.op(0x71);
             self.op(0x6A);
             self.local_tee(L_T0); // dmem + (da & !15)
-            // vpr_be swizzled so bytes (16-m)..16 sit in lanes 0..m
+            // vpr_be rotated by e, then swizzled so bytes (e+16-m)..(e+16) sit in lanes 0..m
             self.load_vpr_noalloc(vt);
             self.local_tee(L_VS);
             self.local_get(L_VS);
-            self.i8x16_shuffle(SHUF_BSWAP16);
+            self.i8x16_shuffle(shuf);
             self.local_get(L_T2);
             self.v128_load(4, swiz_ptr);
             self.simd(0x0E); // i8x16.swizzle
@@ -1780,15 +2284,10 @@ impl WasmBuf {
             self.simd(0x52); // v128.bitselect(swizzled_vpr, old_dmem, mask)
             self.v128_store(0, 0);
             self.op(0x0B);
-        } else if sop == 3 && (e & 1) == 0 && e <= 8 {
-            // SDV fast path when da <= 4088 (uses SHUF_BSWAP16 -> single ARM64 REV16)
-            let lane_byte = (e as u32).min(8);
-            let cached = if lane_byte == 0 || lane_byte == 8 {
-                self.vcache_find(vt)
-            } else {
-                self.vcache_flush_one(vt);
-                None
-            };
+        } else if sop == 3 && (e == 0 || e == 8) {
+            // SDV fast path for e=0 or e=8 when da <= 4088 (uses SHUF_BSWAP16 -> single ARM64 REV16).
+            let lane_byte = e as u32;
+            let cached = self.vcache_find(vt);
             self.emit_dmem_addr(rs, byte_off);
             self.local_get(L_T0);
             self.i32_const(4088);
@@ -1815,7 +2314,33 @@ impl WasmBuf {
             }
             self.op(0x05);
             self.vcache_spill_cold_one(vt);
-            self.call_helper(instr);
+            self.call_helper_mem(instr);
+            self.op(0x0B);
+        } else if sop == 3 && e < 8 {
+            // SDV inline SIMD for e=1..=7 (both odd and even 2/4/6) when da <= 4088:
+            // reads through load_vpr_noalloc so pinned mutable VPRs stay coherent, and
+            // combines bswap16 + e-byte offset into a single i8x16.shuffle.
+            let mut shuf = [0u8; 16];
+            for j in 0..8 {
+                shuf[j] = ((e + j) ^ 1) as u8;
+            }
+            self.emit_dmem_addr(rs, byte_off);
+            self.local_get(L_T0);
+            self.i32_const(4088);
+            self.op(0x4D);
+            self.op(0x04);
+            self.op(0x40);
+            self.local_get(L_DMEM);
+            self.local_get(L_T0);
+            self.op(0x6A);
+            self.load_vpr_noalloc(vt);
+            self.local_tee(L_VS);
+            self.local_get(L_VS);
+            self.i8x16_shuffle(shuf);
+            self.v128_store64_lane0(0, 0);
+            self.op(0x05);
+            self.vcache_spill_cold_one(vt);
+            self.call_helper_mem(instr);
             self.op(0x0B);
         } else if sop == 2 && (e & 1) == 0 && e <= 12 {
             // SLV fast path when da <= 4092
@@ -1858,7 +2383,36 @@ impl WasmBuf {
             self.i32_store(0, 0);
             self.op(0x05);
             self.vcache_spill_cold_one(vt);
-            self.call_helper(instr);
+            self.call_helper_mem(instr);
+            self.op(0x0B);
+        } else if sop == 2 && (e & 1) == 1 && e <= 12 {
+            // Odd-element SLV inline SIMD when da <= 4092.
+            let mut shuf = [0u8; 16];
+            for j in 0..4 {
+                shuf[j] = (e + j) as u8;
+            }
+            self.emit_dmem_addr(rs, byte_off);
+            self.local_get(L_T0);
+            self.i32_const(4092);
+            self.op(0x4D);
+            self.op(0x04);
+            self.op(0x40);
+            self.local_get(L_DMEM);
+            self.local_get(L_T0);
+            self.op(0x6A);
+            self.load_vpr_noalloc(vt);
+            self.local_tee(L_VS);
+            self.local_get(L_VS);
+            self.i8x16_shuffle(SHUF_BSWAP16);
+            self.local_tee(L_VS);
+            self.local_get(L_VS);
+            self.i8x16_shuffle(shuf);
+            self.simd(0x5A); // v128.store32_lane
+            self.memarg(0, 0);
+            self.op(0);
+            self.op(0x05);
+            self.vcache_spill_cold_one(vt);
+            self.call_helper_mem(instr);
             self.op(0x0B);
         } else if sop == 1 && (e & 1) == 0 && e <= 14 {
             // SSV fast path when da <= 4094
@@ -1892,7 +2446,32 @@ impl WasmBuf {
             self.i32_store16(0, 0);
             self.op(0x05);
             self.vcache_spill_cold_one(vt);
-            self.call_helper(instr);
+            self.call_helper_mem(instr);
+            self.op(0x0B);
+        } else if sop == 1 && (e & 1) == 1 && e <= 14 {
+            // Odd-element SSV inline when da <= 4094.
+            let vpr_off = Rsp::OFF_VPR + (vt as u32) * 16;
+            self.vcache_flush_one(vt);
+            self.emit_dmem_addr(rs, byte_off);
+            self.local_get(L_T0);
+            self.i32_const(4094);
+            self.op(0x4D);
+            self.op(0x04);
+            self.op(0x40);
+            self.local_get(L_DMEM);
+            self.local_get(L_T0);
+            self.op(0x6A);
+            self.local_get(L_RSP);
+            self.i32_load8_u(vpr_off + ((e ^ 1) as u32));
+            self.local_get(L_RSP);
+            self.i32_load8_u(vpr_off + (((e + 1) ^ 1) as u32));
+            self.i32_const(8);
+            self.op(0x74);
+            self.op(0x72);
+            self.i32_store16(0, 0);
+            self.op(0x05);
+            self.vcache_spill_cold_one(vt);
+            self.call_helper_mem(instr);
             self.op(0x0B);
         } else if (sop == 6 || sop == 7) && e == 0 {
             // SPV (>> 8) / SUV (>> 7) fast path when da <= 4088.
@@ -1919,7 +2498,263 @@ impl WasmBuf {
             self.v128_store64_lane0(0, 0);
             self.op(0x05);
             self.vcache_spill_cold_one(vt);
-            self.call_helper(instr);
+            self.call_helper_mem(instr);
+            self.op(0x0B);
+        } else if (sop == 6 || sop == 7) && e != 0 {
+            // Inline SIMD SPV / SUV for ANY e != 0 when da <= 4088.
+            let mut shuf = [0u8; 16];
+            let mut sel_mask = [0u8; 16];
+            for k in 0..8 {
+                let src = (e + k) & 7;
+                shuf[k * 2] = (src * 2) as u8;
+                shuf[k * 2 + 1] = (src * 2 + 1) as u8;
+                let use_sh8 = (((e + k) & 15) < 8) == (sop == 6);
+                if use_sh8 {
+                    sel_mask[k * 2] = 0xFF;
+                    sel_mask[k * 2 + 1] = 0xFF;
+                }
+            }
+            self.emit_dmem_addr(rs, byte_off);
+            self.local_get(L_T0);
+            self.i32_const(4088);
+            self.op(0x4D);
+            self.op(0x04);
+            self.op(0x40);
+            self.local_get(L_DMEM);
+            self.local_get(L_T0);
+            self.op(0x6A);
+            self.load_vpr_noalloc(vt);
+            self.local_tee(L_VS);
+            self.local_get(L_VS);
+            self.i8x16_shuffle(shuf);
+            self.local_tee(L_VS);
+            self.i32_const(8);
+            self.simd(0x8C); // i16x8.shr_s 8
+            self.local_get(L_VS);
+            self.i32_const(7);
+            self.simd(0x8C); // i16x8.shr_s 7
+            self.v128_const(sel_mask);
+            self.simd(0x52); // v128.bitselect(sh8, sh7, mask)
+            self.i16x8_splat_const(0x00FF);
+            self.simd(0x4E);
+            self.local_tee(L_VS);
+            self.local_get(L_VS);
+            self.simd(0x66); // i8x16.narrow_i16x8_u
+            self.v128_store64_lane0(0, 0);
+            self.op(0x05);
+            self.vcache_spill_cold_one(vt);
+            self.call_helper_mem(instr);
+            self.op(0x0B);
+        } else if sop == 8 {
+            // Inline SIMD SHV (any e, any da & 7) when (da & !7) <= 4080.
+            let swiz_ptr = crate::rsp::shv_swiz_table_ptr();
+            let mut shuf = [0u8; 16];
+            for i in 0..8 {
+                let b0 = ((e + i * 2) & 15) ^ 1;
+                let b1 = ((e + i * 2 + 1) & 15) ^ 1;
+                shuf[i * 2] = b1 as u8;
+                shuf[i * 2 + 1] = b0 as u8;
+            }
+            self.emit_dmem_addr(rs, byte_off);
+            self.local_get(L_T0);
+            self.i32_const(!7i32);
+            self.op(0x71);
+            self.local_tee(L_T1); // aligned = da & !7
+            self.i32_const(4080);
+            self.op(0x4D);
+            self.op(0x04);
+            self.op(0x40);
+            self.local_get(L_DMEM);
+            self.local_get(L_T1);
+            self.op(0x6A);
+            self.local_tee(L_T1); // dmem + aligned
+            // Build 8 shifted bytes in odd lanes of L_VS: ((b0 << 8 | b1) << 1) >> 8
+            self.load_vpr_noalloc(vt);
+            self.local_tee(L_VS);
+            self.local_get(L_VS);
+            self.i8x16_shuffle(shuf);
+            self.i32_const(1);
+            self.simd(0x8B); // i16x8.shl 1
+            self.local_get(L_T0);
+            self.i32_const(7);
+            self.op(0x71);
+            self.local_tee(L_T2); // idx = da & 7
+            self.i32_const(4);
+            self.op(0x74);
+            self.v128_load(4, swiz_ptr);
+            self.simd(0x0E); // i8x16.swizzle -> scattered bytes
+            self.local_get(L_T1);
+            self.v128_load(0, 0); // old dmem[aligned..+16]
+            // Mask: 0x00FF per lane if idx even, 0xFF00 per lane if idx odd
+            self.i16x8_splat_const(0x00FF);
+            self.local_get(L_T2);
+            self.i32_const(1);
+            self.op(0x71);
+            self.i32_const(3);
+            self.op(0x74); // (idx & 1) << 3 -> 0 or 8
+            self.simd(0x8B); // i16x8.shl
+            self.simd(0x52); // v128.bitselect(scattered, old_dmem, mask)
+            self.v128_store(0, 0);
+            self.op(0x05);
+            self.vcache_spill_cold_one(vt);
+            self.call_helper_mem(instr);
+            self.op(0x0B);
+        } else if sop == 9 {
+            // Inline SFV (any e) when (da & !7) <= 4080.
+            let lanes: Option<[u8; 4]> = match e {
+                0 | 15 => Some([0, 1, 2, 3]),
+                1 => Some([6, 7, 4, 5]),
+                4 => Some([1, 2, 3, 0]),
+                5 => Some([7, 4, 5, 6]),
+                8 => Some([4, 5, 6, 7]),
+                11 => Some([3, 0, 1, 2]),
+                12 => Some([5, 6, 7, 4]),
+                _ => None,
+            };
+            self.emit_dmem_addr(rs, byte_off);
+            self.local_get(L_T0);
+            self.i32_const(!7i32);
+            self.op(0x71);
+            self.local_tee(L_T1); // aligned = da & !7
+            self.i32_const(4080);
+            self.op(0x4D);
+            self.op(0x04);
+            self.op(0x40);
+            if lanes.is_some() {
+                self.load_vpr_noalloc(vt);
+                self.i32_const(7);
+                self.simd(0x8C); // i16x8.shr_s 7
+                self.local_set(L_VS);
+            }
+            // L_T2 = da & 7; L_T1 = dmem + aligned
+            self.local_get(L_T0);
+            self.i32_const(7);
+            self.op(0x71);
+            self.local_set(L_T2);
+            self.local_get(L_DMEM);
+            self.local_get(L_T1);
+            self.op(0x6A);
+            self.local_set(L_T1);
+            for (k, step) in [0i32, 4, 8, 12].into_iter().enumerate() {
+                self.local_get(L_T1);
+                self.local_get(L_T2);
+                if step != 0 {
+                    self.i32_const(step);
+                    self.op(0x6A);
+                    self.i32_const(15);
+                    self.op(0x71);
+                }
+                self.op(0x6A);
+                if let Some(l) = lanes {
+                    self.local_get(L_VS);
+                    self.simd(0x19); // i16x8.extract_lane_u
+                    self.op(l[k]);
+                } else {
+                    self.i32_const(0);
+                }
+                self.i32_store8(0);
+            }
+            self.op(0x05);
+            self.vcache_spill_cold_one(vt);
+            self.call_helper_mem(instr);
+            self.op(0x0B);
+        } else if sop == 10 {
+            // Inline SIMD SWV (any e, any da & 7) when (da & !7) <= 4080.
+            let rot_ptr = crate::rsp::rot_right_table_ptr();
+            let mut shuf = [0u8; 16];
+            for k in 0..16 {
+                shuf[k] = (((e + k) & 15) ^ 1) as u8;
+            }
+            self.emit_dmem_addr(rs, byte_off);
+            self.local_get(L_T0);
+            self.i32_const(!7i32);
+            self.op(0x71);
+            self.local_tee(L_T1);
+            self.i32_const(4080);
+            self.op(0x4D);
+            self.op(0x04);
+            self.op(0x40);
+            self.local_get(L_DMEM);
+            self.local_get(L_T1);
+            self.op(0x6A);
+            self.load_vpr_noalloc(vt);
+            self.local_tee(L_VS);
+            self.local_get(L_VS);
+            self.i8x16_shuffle(shuf);
+            self.local_get(L_T0);
+            self.i32_const(7);
+            self.op(0x71);
+            self.i32_const(4);
+            self.op(0x74);
+            self.v128_load(4, rot_ptr);
+            self.simd(0x0E); // i8x16.swizzle -> right-rotate by da & 7
+            self.v128_store(0, 0);
+            self.op(0x05);
+            self.vcache_spill_cold_one(vt);
+            self.call_helper_mem(instr);
+            self.op(0x0B);
+        } else if sop == 11 {
+            // Inline SIMD STV (any e, ANY da & 7!) when (da & !7) <= 4080.
+            let rot_ptr = crate::rsp::rot_right_table_ptr();
+            let e_even = e & !1;
+            let vt0 = vt & !7;
+            self.vcache_flush_all();
+            self.emit_dmem_addr(rs, byte_off);
+            self.local_get(L_T0);
+            self.i32_const(!7i32);
+            self.op(0x71);
+            self.local_tee(L_T1); // aligned = da & !7
+            self.i32_const(4080);
+            self.op(0x4D); // le_u
+            self.op(0x04);
+            self.op(0x40);
+            self.v128_const([0; 16]);
+            self.local_set(L_VS);
+            for k in 0..8usize {
+                let lane = (8 - (e_even >> 1) + k) & 7;
+                let src_v = vt0 + k;
+                if let Some(loc) = self.vcache_mut_find(src_v) {
+                    self.local_get(L_VS);
+                    self.local_get(loc);
+                    self.simd(0x19); // i16x8.extract_lane_u
+                    self.op(lane as u8);
+                    self.simd(0x1A); // i16x8.replace_lane
+                    self.op(lane as u8);
+                } else {
+                    self.local_get(L_RSP);
+                    self.local_get(L_VS);
+                    self.simd(0x55); // v128.load16_lane
+                    self.memarg(1, Rsp::OFF_VPR + (src_v as u32) * 16 + (lane as u32) * 2);
+                    self.op(lane as u8);
+                }
+                self.local_set(L_VS);
+            }
+            self.local_get(L_DMEM);
+            self.local_get(L_T1);
+            self.op(0x6A);
+            self.local_get(L_VS);
+            self.local_get(L_VS);
+            self.i8x16_shuffle(SHUF_BSWAP16);
+            self.local_set(L_VS);
+            // If (da & 7) != 0, right-rotate by da & 7 via ROT_RIGHT_TABLE.
+            self.local_get(L_T0);
+            self.i32_const(7);
+            self.op(0x71);
+            self.local_tee(L_T2);
+            self.op(0x04);
+            self.op(0x7B); // if (result v128)
+            self.local_get(L_VS);
+            self.local_get(L_T2);
+            self.i32_const(4);
+            self.op(0x74);
+            self.v128_load(4, rot_ptr);
+            self.simd(0x0E); // i8x16.swizzle
+            self.op(0x05);
+            self.local_get(L_VS);
+            self.op(0x0B);
+            self.v128_store(0, 0);
+            self.op(0x05);
+            self.call_helper_mem(instr);
             self.op(0x0B);
         } else if sop == 0 {
             // SBV: single byte from vbyte(vt, e)
@@ -1933,10 +2768,12 @@ impl WasmBuf {
             self.i32_store8(0);
         } else {
             self.vcache_flush_all();
-            self.call_helper(instr);
+            self.call_helper_mem(instr);
         }
     }
 
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
     fn emit_vector_op(
         &mut self,
         instr: u32,
@@ -1945,13 +2782,14 @@ impl WasmBuf {
         dead_acchm: bool,
         vco_zero: bool,
         accl_zero: bool,
+        dead_vco_vce: bool,
+        dead_vcc: bool,
     ) {
         let funct = instr & 63;
         let e = ((instr >> 21) & 15) as usize;
         let vt = ((instr >> 16) & 31) as usize;
         let vs = ((instr >> 11) & 31) as usize;
         let vd = ((instr >> 6) & 31) as usize;
-        let vd_off = Rsp::OFF_VPR + (vd as u32) * 16;
 
         match funct {
             0x37 | 0x3F => {} // VNOP / VNULL
@@ -2000,22 +2838,14 @@ impl WasmBuf {
                         self.i32_load16_u(1, Rsp::OFF_VPR + (vt as u32) * 16 + (se as u32) * 2);
                     }
                     self.local_set(L_T0);
-                    self.vcache_flush_one(vd);
-                    self.local_get(L_RSP);
-                    self.local_get(L_T0);
-                    self.i32_store16(1, vd_off + (de as u32) * 2);
                 } else {
                     self.load_vte(vt, e);
                     self.local_tee(L_ACCL);
                     self.simd(0x19); // i16x8.extract_lane_u
                     self.op(de as u8);
                     self.local_set(L_T0);
-                    self.vcache_flush_one(vd);
-                    self.local_get(L_RSP);
-                    self.local_get(L_T0);
-                    self.i32_store16(1, vd_off + (de as u32) * 2);
                 }
-                self.vcache_invalidate(vd);
+                self.store_vpr_lane(vd, de, L_T0);
             }
             0x32 | 0x36 => {
                 // VRCPH / VRSQH: store high 16-bit input, read high 16-bit output, set div_dp = 1
@@ -2042,164 +2872,233 @@ impl WasmBuf {
                 self.local_get(L_T0);
                 self.i32_store(2, Rsp::OFF_DIV_IN);
 
-                self.vcache_flush_one(vd);
-                self.local_get(L_RSP);
                 self.local_get(L_RSP);
                 self.i32_load(2, Rsp::OFF_DIV_OUT);
                 self.i32_const(16);
                 self.op(0x76); // shr_u 16
-                self.i32_store16(1, vd_off + (de as u32) * 2);
+                self.local_set(L_T1);
+                self.store_vpr_lane(vd, de, L_T1);
 
-                self.local_get(L_RSP);
-                self.i32_const(1);
-                self.i32_store8(Rsp::OFF_DIV_DP);
-                self.vcache_invalidate(vd);
+                if self.div_dp_state != Some(true) {
+                    self.local_get(L_RSP);
+                    self.i32_const(1);
+                    self.i32_store8(Rsp::OFF_DIV_DP);
+                    self.div_dp_state = Some(true);
+                }
             }
             0x24 => {
-                // VCL: full inline +simd128 (zero helper call, zero acc_lo spill)
+                // VCL: full inline +simd128 with 3 fast tiers:
+                // 1) vco_zero == true -> 6-op u16x8.min + high-byte VCC store!
+                // 2) cached VCH->VCL flags in L_F_* -> zero flag loads/mask expansions!
+                // 3) general fallback via 256x16 static mask LUT + algebraic le_calc!
                 self.load_vpr(vs);
                 self.local_set(L_VS);
                 self.load_vte(vt, e);
                 self.local_set(L_VT);
 
-                self.local_get(L_RSP);
-                self.i32_load16_u(1, Rsp::OFF_VCO);
-                self.local_set(L_T0);
-                self.local_get(L_RSP);
-                self.i32_load16_u(1, Rsp::OFF_VCC);
-                self.local_set(L_T1);
-
-                // L_VM0 = sign = mask(vco & 0xFF)
-                self.local_get(L_T0);
-                self.i32_const(0xFF);
-                self.op(0x71);
-                self.emit_mask_from_u8_tos();
-                self.local_set(L_VM0);
-
-                // L_VP0 = ne = mask(vco >> 8)
-                self.local_get(L_T0);
-                self.i32_const(8);
-                self.op(0x76);
-                self.emit_mask_from_u8_tos();
-                self.local_set(L_VP0);
-
-                // L_VP1 = sum = i16x8.add(vs, vt)
-                self.local_get(L_VS);
-                self.local_get(L_VT);
-                self.simd(0x8E);
-                self.local_set(L_VP1);
-
-                // le_calc = bitselect(or(zero_sum, no_carry), and(zero_sum, no_carry), mask(vce))
-                self.local_get(L_VP1);
-                self.i16x8_splat_const(0);
-                self.simd(0x2D); // zero_sum
-                self.local_get(L_VP1);
-                self.local_get(L_VS);
-                self.simd(0x36); // i16x8.ge_u = no_carry
-                self.simd(0x50); // or
-                self.local_get(L_VP1);
-                self.i16x8_splat_const(0);
-                self.simd(0x2D); // zero_sum
-                self.local_get(L_VP1);
-                self.local_get(L_VS);
-                self.simd(0x36); // no_carry
-                self.simd(0x4E); // and
-                self.local_get(L_RSP);
-                self.i32_load8_u(Rsp::OFF_VCE);
-                self.emit_mask_from_u8_tos();
-                self.simd(0x52); // bitselect -> le_calc
-
-                // new_cc_lo = bitselect(le_calc, mask(vcc & 0xFF), andnot(sign, ne)) -> L_VP1
-                self.local_get(L_T1);
-                self.i32_const(0xFF);
-                self.op(0x71);
-                self.emit_mask_from_u8_tos();
-                self.local_get(L_VM0);
-                self.local_get(L_VP0);
-                self.simd(0x4F); // andnot(sign, ne)
-                self.simd(0x52);
-                self.local_set(L_VP1);
-
-                // new_cc_hi = bitselect(ge_u(vs, vt), mask(vcc >> 8), andnot(not(sign), ne)) -> L_VP0
-                self.local_get(L_VS);
-                self.local_get(L_VT);
-                self.simd(0x36); // i16x8.ge_u
-                self.local_get(L_T1);
-                self.i32_const(8);
-                self.op(0x76);
-                self.emit_mask_from_u8_tos();
-                self.local_get(L_VM0);
-                self.simd(0x4D); // not(sign)
-                self.local_get(L_VP0);
-                self.simd(0x4F); // andnot
-                self.simd(0x52);
-                self.local_set(L_VP0);
-
-                // vcc = bitmask(new_cc_lo) | (bitmask(new_cc_hi) << 8)
-                self.local_get(L_RSP);
-                self.local_get(L_VP1);
-                self.simd(0x84);
-                self.local_get(L_VP0);
-                self.simd(0x84);
-                self.i32_const(8);
-                self.op(0x74);
-                self.op(0x72);
-                self.i32_store16(1, Rsp::OFF_VCC);
-
-                // vco = 0, vce = 0
-                self.local_get(L_RSP);
-                self.i32_const(0);
-                self.i32_store16(1, Rsp::OFF_VCO);
-                self.local_get(L_RSP);
-                self.i32_const(0);
-                self.i32_store8(Rsp::OFF_VCE);
-
-                if !dead_vd || !dead_accl {
-                    // out = bitselect(bitselect(neg(vt), vs, new_cc_lo), bitselect(vt, vs, new_cc_hi), sign)
-                    self.local_get(L_VT);
-                    self.simd(0x81); // i16x8.neg
+                if vco_zero {
+                    // sign = 0, ne = 0 -> new_cc_hi = ge_u(vs, vt), new_cc_lo unchanged,
+                    // out = bitselect(vt, vs, ge_u(vs, vt)) == u16x8.min(vs, vt).
                     self.local_get(L_VS);
-                    self.local_get(L_VP1);
-                    self.simd(0x52);
                     self.local_get(L_VT);
-                    self.local_get(L_VS);
-                    self.local_get(L_VP0);
-                    self.simd(0x52);
-                    self.local_get(L_VM0);
-                    self.simd(0x52);
-                    if !dead_accl {
-                        self.local_set(L_ACCL);
-                        if !dead_vd {
-                            self.local_get(L_RSP);
-                            self.local_get(L_ACCL);
-                            self.store_vpr_tos(vd);
+                    self.simd(0x36); // i16x8.ge_u
+                    self.local_set(L_F_VCC_HI);
+                    self.vcc_hi_cached = true;
+                    self.vch_co_ce_cached = false;
+
+                    if !dead_vcc {
+                        self.local_get(L_RSP);
+                        self.local_get(L_F_VCC_HI);
+                        self.simd(0x84); // i16x8.bitmask
+                        self.i32_store8(Rsp::OFF_VCC + 1);
+                    }
+                    // vco is already 0; clear vce = 0
+                    self.local_get(L_RSP);
+                    self.i32_const(0);
+                    self.i32_store8(Rsp::OFF_VCE);
+
+                    if !dead_vd || !dead_accl {
+                        self.local_get(L_VS);
+                        self.local_get(L_VT);
+                        self.simd(0x97); // i16x8.min_u
+                        if !dead_accl {
+                            self.local_set(L_ACCL);
+                            if !dead_vd {
+                                self.local_get(L_RSP);
+                                self.local_get(L_ACCL);
+                                self.store_vpr_tos(vd);
+                            } else {
+                                self.vcache_invalidate(vd);
+                            }
                         } else {
-                            self.vcache_invalidate(vd);
+                            self.local_set(L_VM0);
+                            self.local_get(L_RSP);
+                            self.local_get(L_VM0);
+                            self.store_vpr_tos(vd);
                         }
                     } else {
-                        self.local_set(L_VM0);
-                        self.local_get(L_RSP);
-                        self.local_get(L_VM0);
-                        self.store_vpr_tos(vd);
+                        self.vcache_invalidate(vd);
                     }
                 } else {
-                    self.vcache_invalidate(vd);
+                    let cached_all = self.vch_co_ce_cached && self.vcc_lo_cached && self.vcc_hi_cached;
+                    if !cached_all {
+                        self.local_get(L_RSP);
+                        self.i32_load16_u(1, Rsp::OFF_VCO);
+                        self.local_set(L_T0);
+                        self.local_get(L_RSP);
+                        self.i32_load16_u(1, Rsp::OFF_VCC);
+                        self.local_set(L_T1);
+
+                        self.local_get(L_T0);
+                        self.i32_const(0xFF);
+                        self.op(0x71);
+                        self.emit_mask_from_u8_tos();
+                        self.local_set(L_F_VCO_LO);
+
+                        self.local_get(L_T0);
+                        self.i32_const(8);
+                        self.op(0x76);
+                        self.emit_mask_from_u8_tos();
+                        self.local_set(L_F_VCO_HI);
+
+                        self.local_get(L_RSP);
+                        self.i32_load8_u(Rsp::OFF_VCE);
+                        self.emit_mask_from_u8_tos();
+                        self.local_set(L_F_VCE);
+
+                        if !self.vcc_lo_cached {
+                            self.local_get(L_T1);
+                            self.i32_const(0xFF);
+                            self.op(0x71);
+                            self.emit_mask_from_u8_tos();
+                            self.local_set(L_F_VCC_LO);
+                        }
+                        if !self.vcc_hi_cached {
+                            self.local_get(L_T1);
+                            self.i32_const(8);
+                            self.op(0x76);
+                            self.emit_mask_from_u8_tos();
+                            self.local_set(L_F_VCC_HI);
+                        }
+                    }
+
+                    // L_VP1 = sum = i16x8.add(vs, vt)
+                    self.local_get(L_VS);
+                    self.local_get(L_VT);
+                    self.simd(0x8E);
+                    self.local_set(L_VP1);
+
+                    // L_VP0 = zero_sum = eq(sum, 0), L_VM0 = no_carry = ge_u(sum, vs)
+                    self.local_get(L_VP1);
+                    self.i16x8_splat_const(0);
+                    self.simd(0x2D);
+                    self.local_set(L_VP0);
+
+                    self.local_get(L_VP1);
+                    self.local_get(L_VS);
+                    self.simd(0x36); // i16x8.ge_u = no_carry
+                    self.local_set(L_VM0);
+
+                    // le_calc = bitselect(vce, zero_sum, xor(zero_sum, no_carry))
+                    self.local_get(L_F_VCE);
+                    self.local_get(L_VP0);
+                    self.local_get(L_VP0);
+                    self.local_get(L_VM0);
+                    self.simd(0x51); // xor
+                    self.simd(0x52); // bitselect -> le_calc
+
+                    // new_cc_lo = bitselect(le_calc, cc_lo, andnot(sign, ne)) -> L_F_VCC_LO
+                    self.local_get(L_F_VCC_LO);
+                    self.local_get(L_F_VCO_LO);
+                    self.local_get(L_F_VCO_HI);
+                    self.simd(0x4F); // andnot(sign, ne)
+                    self.simd(0x52);
+                    self.local_set(L_F_VCC_LO);
+
+                    // new_cc_hi = bitselect(ge_u(vs, vt), cc_hi, not(or(sign, ne))) -> L_F_VCC_HI
+                    self.local_get(L_VS);
+                    self.local_get(L_VT);
+                    self.simd(0x36); // i16x8.ge_u
+                    self.local_get(L_F_VCC_HI);
+                    self.local_get(L_F_VCO_LO);
+                    self.local_get(L_F_VCO_HI);
+                    self.simd(0x50); // or(sign, ne)
+                    self.simd(0x4D); // not(or(sign, ne)) == !sign & !ne
+                    self.simd(0x52);
+                    self.local_set(L_F_VCC_HI);
+
+                    self.vcc_lo_cached = true;
+                    self.vcc_hi_cached = true;
+                    self.vch_co_ce_cached = false;
+
+                    if !dead_vcc {
+                        self.local_get(L_RSP);
+                        self.local_get(L_F_VCC_LO);
+                        self.simd(0x84);
+                        self.local_get(L_F_VCC_HI);
+                        self.simd(0x84);
+                        self.i32_const(8);
+                        self.op(0x74);
+                        self.op(0x72);
+                        self.i32_store16(1, Rsp::OFF_VCC);
+                    }
+
+                    // vco = 0, vce = 0
+                    self.local_get(L_RSP);
+                    self.i32_const(0);
+                    self.i32_store16(1, Rsp::OFF_VCO);
+                    self.local_get(L_RSP);
+                    self.i32_const(0);
+                    self.i32_store8(Rsp::OFF_VCE);
+
+                    if !dead_vd || !dead_accl {
+                        // out = bitselect(bitselect(neg(vt), vs, new_cc_lo), bitselect(vt, vs, new_cc_hi), sign)
+                        self.local_get(L_VT);
+                        self.simd(0x81); // i16x8.neg
+                        self.local_get(L_VS);
+                        self.local_get(L_F_VCC_LO);
+                        self.simd(0x52);
+                        self.local_get(L_VT);
+                        self.local_get(L_VS);
+                        self.local_get(L_F_VCC_HI);
+                        self.simd(0x52);
+                        self.local_get(L_F_VCO_LO);
+                        self.simd(0x52);
+                        if !dead_accl {
+                            self.local_set(L_ACCL);
+                            if !dead_vd {
+                                self.local_get(L_RSP);
+                                self.local_get(L_ACCL);
+                                self.store_vpr_tos(vd);
+                            } else {
+                                self.vcache_invalidate(vd);
+                            }
+                        } else {
+                            self.local_set(L_VM0);
+                            self.local_get(L_RSP);
+                            self.local_get(L_VM0);
+                            self.store_vpr_tos(vd);
+                        }
+                    } else {
+                        self.vcache_invalidate(vd);
+                    }
                 }
             }
             0x25 => {
-                // VCH: full inline +simd128 (zero helper call, zero acc_lo spill)
+                // VCH: full inline +simd128; caches all 5 flag masks in L_F_* for VCL/VMRG
+                // and elides bitmask + memory stores when a following VCL consumes them in-block.
                 self.load_vpr(vs);
                 self.local_set(L_VS);
                 self.load_vte(vt, e);
                 self.local_set(L_VT);
 
-                // L_VM0 = sign = lt_s(xor(vs, vt), 0)
+                // L_F_VCO_LO = sign = lt_s(xor(vs, vt), 0)
                 self.local_get(L_VS);
                 self.local_get(L_VT);
                 self.simd(0x51); // xor
                 self.i16x8_splat_const(0);
                 self.simd(0x2F); // lt_s
-                self.local_set(L_VM0);
+                self.local_set(L_F_VCO_LO);
 
                 // L_VP0 = r_add = add(vs, vt), L_VP1 = r_sub = sub(vs, vt)
                 self.local_get(L_VS);
@@ -2211,38 +3110,45 @@ impl WasmBuf {
                 self.simd(0x91);
                 self.local_set(L_VP1);
 
-                // vce = bitmask(and(sign, eq(r_add, -1)))
-                self.local_get(L_RSP);
-                self.local_get(L_VM0);
+                // L_VM0 = eq_m1 = eq(r_add, -1)  (algebraically identical to vs == !vt)
                 self.local_get(L_VP0);
                 self.i16x8_splat_const(-1);
-                self.simd(0x2D); // eq
-                self.simd(0x4E); // and
-                self.simd(0x84); // bitmask
-                self.i32_store8(Rsp::OFF_VCE);
+                self.simd(0x2D);
+                self.local_set(L_VM0);
 
-                // vco = bitmask(sign) | (bitmask(and(bitselect(ne(r_add,0), ne(r_sub,0), sign), ne(vs, not(vt)))) << 8)
-                self.local_get(L_RSP);
+                // L_F_VCE = and(sign, eq_m1)
+                self.local_get(L_F_VCO_LO);
                 self.local_get(L_VM0);
-                self.simd(0x84);
+                self.simd(0x4E);
+                self.local_set(L_F_VCE);
+
+                // L_F_VCO_HI = ne = andnot(ne(bitselect(r_add, r_sub, sign), 0), eq_m1)
                 self.local_get(L_VP0);
-                self.i16x8_splat_const(0);
-                self.simd(0x2E); // ne(r_add, 0)
                 self.local_get(L_VP1);
+                self.local_get(L_F_VCO_LO);
+                self.simd(0x52); // bitselect(r_add, r_sub, sign)
                 self.i16x8_splat_const(0);
-                self.simd(0x2E); // ne(r_sub, 0)
+                self.simd(0x2E); // ne(..., 0)
                 self.local_get(L_VM0);
-                self.simd(0x52); // bitselect
-                self.local_get(L_VS);
-                self.local_get(L_VT);
-                self.simd(0x4D); // not(vt)
-                self.simd(0x2E); // ne(vs, not(vt))
-                self.simd(0x4E); // and
-                self.simd(0x84); // bitmask
-                self.i32_const(8);
-                self.op(0x74);
-                self.op(0x72);
-                self.i32_store16(1, Rsp::OFF_VCO);
+                self.simd(0x4F); // andnot(..., eq_m1)
+                self.local_set(L_F_VCO_HI);
+
+                if !dead_vco_vce {
+                    self.local_get(L_RSP);
+                    self.local_get(L_F_VCE);
+                    self.simd(0x84);
+                    self.i32_store8(Rsp::OFF_VCE);
+
+                    self.local_get(L_RSP);
+                    self.local_get(L_F_VCO_LO);
+                    self.simd(0x84);
+                    self.local_get(L_F_VCO_HI);
+                    self.simd(0x84);
+                    self.i32_const(8);
+                    self.op(0x74);
+                    self.op(0x72);
+                    self.i32_store16(1, Rsp::OFF_VCO);
+                }
 
                 // L_VP0 = le_s = le_s(r_add, 0), L_VP1 = ge_u = ge_s(r_sub, 0)
                 self.local_get(L_VP0);
@@ -2265,7 +3171,7 @@ impl WasmBuf {
                     self.local_get(L_VS);
                     self.local_get(L_VP1);
                     self.simd(0x52);
-                    self.local_get(L_VM0);
+                    self.local_get(L_F_VCO_LO);
                     self.simd(0x52);
                     if !dead_accl {
                         self.local_set(L_ACCL);
@@ -2286,30 +3192,43 @@ impl WasmBuf {
                     self.vcache_invalidate(vd);
                 }
 
-                // L_VT = t_neg = lt_s(vt, 0); vcc = bitmask(bitselect(le_s, t_neg, sign)) | (bitmask(bitselect(t_neg, ge_u, sign)) << 8)
+                // L_VT = t_neg = lt_s(vt, 0)
                 self.local_get(L_VT);
                 self.i16x8_splat_const(0);
                 self.simd(0x2F);
                 self.local_set(L_VT);
 
-                self.local_get(L_RSP);
+                // L_F_VCC_LO = bitselect(le_s, t_neg, sign), L_F_VCC_HI = bitselect(t_neg, ge_u, sign)
                 self.local_get(L_VP0);
                 self.local_get(L_VT);
-                self.local_get(L_VM0);
+                self.local_get(L_F_VCO_LO);
                 self.simd(0x52);
-                self.simd(0x84);
+                self.local_set(L_F_VCC_LO);
+
                 self.local_get(L_VT);
                 self.local_get(L_VP1);
-                self.local_get(L_VM0);
+                self.local_get(L_F_VCO_LO);
                 self.simd(0x52);
-                self.simd(0x84);
-                self.i32_const(8);
-                self.op(0x74);
-                self.op(0x72);
-                self.i32_store16(1, Rsp::OFF_VCC);
+                self.local_set(L_F_VCC_HI);
+
+                self.vch_co_ce_cached = true;
+                self.vcc_lo_cached = true;
+                self.vcc_hi_cached = true;
+
+                if !dead_vcc {
+                    self.local_get(L_RSP);
+                    self.local_get(L_F_VCC_LO);
+                    self.simd(0x84);
+                    self.local_get(L_F_VCC_HI);
+                    self.simd(0x84);
+                    self.i32_const(8);
+                    self.op(0x74);
+                    self.op(0x72);
+                    self.i32_store16(1, Rsp::OFF_VCC);
+                }
             }
             0x26 => {
-                // VCR: full inline +simd128 (zero helper call, zero acc_lo spill)
+                // VCR: full inline +simd128; caches L_F_VCC_LO/HI for VMRG.
                 self.load_vpr(vs);
                 self.local_set(L_VS);
                 self.load_vte(vt, e);
@@ -2376,36 +3295,51 @@ impl WasmBuf {
                 self.simd(0x2F);
                 self.local_set(L_VT);
 
-                self.local_get(L_RSP);
                 self.local_get(L_VP0);
                 self.local_get(L_VT);
                 self.local_get(L_VM0);
                 self.simd(0x52);
-                self.simd(0x84);
+                self.local_set(L_F_VCC_LO);
+
                 self.local_get(L_VT);
                 self.local_get(L_VP1);
                 self.local_get(L_VM0);
                 self.simd(0x52);
-                self.simd(0x84);
-                self.i32_const(8);
-                self.op(0x74);
-                self.op(0x72);
-                self.i32_store16(1, Rsp::OFF_VCC);
+                self.local_set(L_F_VCC_HI);
 
-                self.local_get(L_RSP);
-                self.i32_const(0);
-                self.i32_store16(1, Rsp::OFF_VCO);
+                self.vcc_lo_cached = true;
+                self.vcc_hi_cached = true;
+                self.vch_co_ce_cached = false;
+
+                if !dead_vcc {
+                    self.local_get(L_RSP);
+                    self.local_get(L_F_VCC_LO);
+                    self.simd(0x84);
+                    self.local_get(L_F_VCC_HI);
+                    self.simd(0x84);
+                    self.i32_const(8);
+                    self.op(0x74);
+                    self.op(0x72);
+                    self.i32_store16(1, Rsp::OFF_VCC);
+                }
+
+                if !vco_zero {
+                    self.local_get(L_RSP);
+                    self.i32_const(0);
+                    self.i32_store16(1, Rsp::OFF_VCO);
+                }
                 self.local_get(L_RSP);
                 self.i32_const(0);
                 self.i32_store8(Rsp::OFF_VCE);
             }
             0x30 | 0x31 | 0x34 | 0x35 => {
-                // VRCP / VRCPL / VRSQ / VRSQL: full inline integer + ROM lookup (zero helper call,
-                // zero L_ACCL spill/reload, 100% bit-exact with `rsp_div_calc`).
+                // VRCP / VRCPL / VRSQ / VRSQL: full inline integer + ROM lookup with
+                // static div_dp specialization and i16x8.replace_lane VPR cache preservation.
                 let de = vs & 7;
                 let se = e & 7;
                 let sqrt = funct >= 0x34;
                 let is_low = funct == 0x31 || funct == 0x35;
+                let known_dp = if is_low { self.div_dp_state } else { Some(false) };
                 let lane_off = Rsp::OFF_VPR + (vt as u32) * 16 + (se as u32) * 2;
                 let rom_ptr = if sqrt {
                     crate::rsp::rsq_rom_ptr()
@@ -2419,57 +3353,79 @@ impl WasmBuf {
                     self.local_set(L_ACCL);
                 }
 
-                // 2. Compute `div_in` into L_T0 (and `dp` into L_T2 when `is_low`).
+                // 2. Compute `div_in` into L_T0 (and `dp` into L_T2 only when dynamic).
                 let cached_vt = self.vcache_find(vt);
-                if is_low {
-                    self.local_get(L_RSP);
-                    self.i32_load8_u(Rsp::OFF_DIV_DP);
-                    self.local_tee(L_T2);
-                    self.op(0x04);
-                    self.op(0x7F); // if (result i32)
-                    self.local_get(L_RSP);
-                    self.i32_load(2, Rsp::OFF_DIV_IN);
-                    self.i32_const(!0xFFFFi32);
-                    self.op(0x71); // and
-                    if let Some(loc) = cached_vt {
-                        self.local_get(loc);
-                        self.simd(0x19); // i16x8.extract_lane_u
-                        self.op(se as u8);
-                    } else {
+                match known_dp {
+                    Some(true) => {
                         self.local_get(L_RSP);
-                        self.i32_load16_u(1, lane_off);
+                        self.i32_load(2, Rsp::OFF_DIV_IN);
+                        self.i32_const(!0xFFFFi32);
+                        self.op(0x71); // and
+                        if let Some(loc) = cached_vt {
+                            self.local_get(loc);
+                            self.simd(0x19); // i16x8.extract_lane_u
+                            self.op(se as u8);
+                        } else {
+                            self.local_get(L_RSP);
+                            self.i32_load16_u(1, lane_off);
+                        }
+                        self.op(0x72); // or
+                        self.local_set(L_T0);
                     }
-                    self.op(0x72); // or
-                    self.op(0x05); // else
-                    if let Some(loc) = cached_vt {
-                        self.local_get(loc);
-                        self.simd(0x18); // i16x8.extract_lane_s
-                        self.op(se as u8);
-                    } else {
+                    Some(false) => {
+                        if let Some(loc) = cached_vt {
+                            self.local_get(loc);
+                            self.simd(0x18); // i16x8.extract_lane_s
+                            self.op(se as u8);
+                        } else {
+                            self.local_get(L_RSP);
+                            self.i32_load16_s(1, lane_off);
+                        }
+                        self.local_set(L_T0);
+                    }
+                    None => {
                         self.local_get(L_RSP);
-                        self.i32_load16_s(1, lane_off);
-                    }
-                    self.op(0x0B); // end
-                    self.local_set(L_T0);
-                } else {
-                    if let Some(loc) = cached_vt {
-                        self.local_get(loc);
-                        self.simd(0x18); // i16x8.extract_lane_s
-                        self.op(se as u8);
-                    } else {
+                        self.i32_load8_u(Rsp::OFF_DIV_DP);
+                        self.local_tee(L_T2);
+                        self.op(0x04);
+                        self.op(0x7F); // if (result i32)
                         self.local_get(L_RSP);
-                        self.i32_load16_s(1, lane_off);
+                        self.i32_load(2, Rsp::OFF_DIV_IN);
+                        self.i32_const(!0xFFFFi32);
+                        self.op(0x71); // and
+                        if let Some(loc) = cached_vt {
+                            self.local_get(loc);
+                            self.simd(0x19); // i16x8.extract_lane_u
+                            self.op(se as u8);
+                        } else {
+                            self.local_get(L_RSP);
+                            self.i32_load16_u(1, lane_off);
+                        }
+                        self.op(0x72); // or
+                        self.op(0x05); // else
+                        if let Some(loc) = cached_vt {
+                            self.local_get(loc);
+                            self.simd(0x18); // i16x8.extract_lane_s
+                            self.op(se as u8);
+                        } else {
+                            self.local_get(L_RSP);
+                            self.i32_load16_s(1, lane_off);
+                        }
+                        self.op(0x0B); // end
+                        self.local_set(L_T0);
                     }
-                    self.local_set(L_T0);
                 }
 
-                // Store `div_in` and clear `div_dp = 0`.
+                // Store `div_in` and clear `div_dp = 0` (skipping redundant store when already 0).
                 self.local_get(L_RSP);
                 self.local_get(L_T0);
                 self.i32_store(2, Rsp::OFF_DIV_IN);
-                self.local_get(L_RSP);
-                self.i32_const(0);
-                self.i32_store8(Rsp::OFF_DIV_DP);
+                if self.div_dp_state != Some(false) {
+                    self.local_get(L_RSP);
+                    self.i32_const(0);
+                    self.i32_store8(Rsp::OFF_DIV_DP);
+                    self.div_dp_state = Some(false);
+                }
 
                 // 3. Compute `div_out` into L_T1 matching `rsp_div_calc(div_in, sqrt, dp)`.
                 self.local_get(L_T0);
@@ -2486,36 +3442,59 @@ impl WasmBuf {
                 self.i32_const(-0x0001_0000);
                 self.op(0x05); // else
                 // Compute `data` into L_T1.
-                if is_low {
-                    self.local_get(L_T0);
-                    self.i32_const(0);
-                    self.op(0x48); // lt_s
-                    self.op(0x04);
-                    self.op(0x7F); // if div_in < 0
-                    self.local_get(L_T0);
-                    self.i32_const(-1);
-                    self.op(0x73); // !div_in
-                    self.i32_const(0);
-                    self.local_get(L_T0);
-                    self.op(0x6B); // -div_in
-                    self.local_get(L_T2); // dp
-                    self.local_get(L_T0);
-                    self.i32_const(-32768);
-                    self.op(0x48); // div_in < -32768
-                    self.op(0x71); // dp && div_in < -32768
-                    self.op(0x1B); // select(!div_in, -div_in, cond)
-                    self.op(0x05);
-                    self.local_get(L_T0);
-                    self.op(0x0B);
-                } else {
-                    self.i32_const(0);
-                    self.local_get(L_T0);
-                    self.op(0x6B); // -div_in
-                    self.local_get(L_T0);
-                    self.local_get(L_T0);
-                    self.i32_const(0);
-                    self.op(0x48); // div_in < 0
-                    self.op(0x1B); // select(-div_in, div_in, div_in < 0)
+                match known_dp {
+                    Some(true) => {
+                        self.local_get(L_T0);
+                        self.i32_const(0);
+                        self.op(0x48); // lt_s
+                        self.op(0x04);
+                        self.op(0x7F); // if div_in < 0
+                        self.local_get(L_T0);
+                        self.i32_const(-1);
+                        self.op(0x73); // !div_in
+                        self.i32_const(0);
+                        self.local_get(L_T0);
+                        self.op(0x6B); // -div_in
+                        self.local_get(L_T0);
+                        self.i32_const(-32768);
+                        self.op(0x48); // div_in < -32768
+                        self.op(0x1B); // select(!div_in, -div_in, div_in < -32768)
+                        self.op(0x05);
+                        self.local_get(L_T0);
+                        self.op(0x0B);
+                    }
+                    Some(false) => {
+                        self.i32_const(0);
+                        self.local_get(L_T0);
+                        self.op(0x6B); // -div_in
+                        self.local_get(L_T0);
+                        self.local_get(L_T0);
+                        self.i32_const(0);
+                        self.op(0x48); // div_in < 0
+                        self.op(0x1B); // select(-div_in, div_in, div_in < 0)
+                    }
+                    None => {
+                        self.local_get(L_T0);
+                        self.i32_const(0);
+                        self.op(0x48); // lt_s
+                        self.op(0x04);
+                        self.op(0x7F); // if div_in < 0
+                        self.local_get(L_T0);
+                        self.i32_const(-1);
+                        self.op(0x73); // !div_in
+                        self.i32_const(0);
+                        self.local_get(L_T0);
+                        self.op(0x6B); // -div_in
+                        self.local_get(L_T2); // dp
+                        self.local_get(L_T0);
+                        self.i32_const(-32768);
+                        self.op(0x48); // div_in < -32768
+                        self.op(0x71); // dp && div_in < -32768
+                        self.op(0x1B); // select(!div_in, -div_in, cond)
+                        self.op(0x05);
+                        self.local_get(L_T0);
+                        self.op(0x0B);
+                    }
                 }
                 self.local_tee(L_T1); // data
                 self.op(0x67); // i32.clz -> shift
@@ -2571,11 +3550,7 @@ impl WasmBuf {
                 self.local_get(L_RSP);
                 self.local_get(L_T1);
                 self.i32_store(2, Rsp::OFF_DIV_OUT);
-                self.vcache_flush_one(vd);
-                self.local_get(L_RSP);
-                self.local_get(L_T1);
-                self.i32_store16(1, vd_off + (de as u32) * 2);
-                self.vcache_invalidate(vd);
+                self.store_vpr_lane(vd, de, L_T1);
             }
             0x00 | 0x01 | 0x04 | 0x05 | 0x06 | 0x07 | 0x08 | 0x09 | 0x0C | 0x0D | 0x0E | 0x0F => {
                 self.emit_vmul(
@@ -2585,6 +3560,7 @@ impl WasmBuf {
             0x10 | 0x11 => {
                 // VADD / VSUB: 2-op SIMD fast path when VCO == 0 (statically or dynamically),
                 // full carry-aware 32-bit fallback only when VCO != 0.
+                self.vch_co_ce_cached = false;
                 let is_add = funct == 0x10;
                 if vco_zero {
                     if dead_vd && dead_accl {
@@ -2747,6 +3723,7 @@ impl WasmBuf {
             }
             0x14 => {
                 // VADDC
+                self.vch_co_ce_cached = false;
                 self.load_vpr(vs);
                 self.local_set(L_VS);
                 self.load_vte(vt, e);
@@ -2773,6 +3750,7 @@ impl WasmBuf {
             }
             0x15 => {
                 // VSUBC
+                self.vch_co_ce_cached = false;
                 self.load_vpr(vs);
                 self.local_set(L_VS);
                 self.load_vte(vt, e);
@@ -2808,90 +3786,128 @@ impl WasmBuf {
                 }
             }
             0x20..=0x23 => {
-                // VLT / VEQ / VNE / VGE
-                if !vco_zero {
+                // VLT / VEQ / VNE / VGE — 100% inline Wasm SIMD128 for BOTH vco == 0 and vco != 0!
+                self.load_vpr(vs);
+                self.local_set(L_VS);
+                self.load_vte(vt, e);
+                self.local_set(L_VT);
+                if vco_zero {
+                    self.local_get(L_VS);
+                    self.local_get(L_VT);
+                    self.simd(match funct {
+                        0x20 => 0x2F, // i16x8.lt_s
+                        0x21 => 0x2D, // i16x8.eq
+                        0x22 => 0x2E, // i16x8.ne
+                        _ => 0x35,    // i16x8.ge_s
+                    });
+                    self.local_tee(L_F_VCC_LO);
+                } else {
+                    // Load vco (lo=sign, hi=ne), clear vco = 0
                     self.local_get(L_RSP);
                     self.i32_load16_u(1, Rsp::OFF_VCO);
-                    self.op(0x45); // vco == 0
-                    self.op(0x04);
-                    self.op(0x40);
+                    self.local_set(L_T0);
+                    self.local_get(L_RSP);
+                    self.i32_const(0);
+                    self.i32_store16(1, Rsp::OFF_VCO);
+                    // ne mask -> L_VP0
+                    self.local_get(L_T0);
+                    self.i32_const(8);
+                    self.op(0x76); // shr_u 8
+                    self.emit_mask_from_u8_tos();
+                    self.local_set(L_VP0);
+                    match funct {
+                        0x20 => {
+                            // VLT: ((sign & ne) & eq) | (vs <s vt)
+                            self.local_get(L_T0);
+                            self.i32_const(0xFF);
+                            self.op(0x71);
+                            self.emit_mask_from_u8_tos();
+                            self.local_get(L_VP0);
+                            self.simd(0x4E); // sign & ne
+                            self.local_get(L_VS);
+                            self.local_get(L_VT);
+                            self.simd(0x2D); // eq
+                            self.simd(0x4E); // (sign & ne) & eq
+                            self.local_get(L_VS);
+                            self.local_get(L_VT);
+                            self.simd(0x2F); // lt_s
+                            self.simd(0x50); // or
+                        }
+                        0x21 => {
+                            // VEQ: eq & !ne
+                            self.local_get(L_VS);
+                            self.local_get(L_VT);
+                            self.simd(0x2D); // eq
+                            self.local_get(L_VP0);
+                            self.simd(0x4F); // v128.andnot(eq, ne)
+                        }
+                        0x22 => {
+                            // VNE: ne | (vs != vt)
+                            self.local_get(L_VP0);
+                            self.local_get(L_VS);
+                            self.local_get(L_VT);
+                            self.simd(0x2E); // ne
+                            self.simd(0x50); // or
+                        }
+                        _ => {
+                            // VGE: (eq & !(sign & ne)) | (vs >s vt)
+                            self.local_get(L_VS);
+                            self.local_get(L_VT);
+                            self.simd(0x2D); // eq
+                            self.local_get(L_T0);
+                            self.i32_const(0xFF);
+                            self.op(0x71);
+                            self.emit_mask_from_u8_tos();
+                            self.local_get(L_VP0);
+                            self.simd(0x4E); // sign & ne
+                            self.simd(0x4F); // v128.andnot(eq, sign & ne)
+                            self.local_get(L_VS);
+                            self.local_get(L_VT);
+                            self.simd(0x31); // i16x8.gt_s
+                            self.simd(0x50); // or
+                        }
+                    }
+                    self.local_tee(L_F_VCC_LO);
                 }
-                // Fast path (vco == 0)
-                if vco_zero {
-                    self.load_vpr(vs);
-                    self.local_set(L_VS);
-                    self.load_vte(vt, e);
-                    self.local_set(L_VT);
+                self.vcc_lo_cached = true;
+                self.vcc_hi_cached = false;
+                self.vch_co_ce_cached = false;
+                if !dead_vcc {
+                    self.simd(0x84); // i16x8.bitmask -> cc
+                    self.local_set(L_T0);
+                    self.local_get(L_RSP);
+                    self.local_get(L_T0);
+                    self.i32_store16(1, Rsp::OFF_VCC);
                 } else {
-                    self.load_vpr_noalloc(vs);
-                    self.local_set(L_VS);
-                    self.load_vte_noalloc(vt, e);
-                    self.local_set(L_VT);
+                    self.op(0x1A); // drop L_F_VCC_LO
                 }
-                self.local_get(L_VS);
-                self.local_get(L_VT);
-                self.simd(match funct {
-                    0x20 => 0x2F, // i16x8.lt_s
-                    0x21 => 0x2D, // i16x8.eq
-                    0x22 => 0x2E, // i16x8.ne
-                    _ => 0x35,    // i16x8.ge_s
-                });
-                self.local_tee(L_VM0);
-                self.simd(0x84); // i16x8.bitmask -> cc
-                self.local_set(L_T0);
-                self.local_get(L_RSP);
-                self.local_get(L_T0);
-                self.i32_store16(1, Rsp::OFF_VCC);
                 if !dead_vd || !dead_accl {
                     self.local_get(L_VS);
                     self.local_get(L_VT);
-                    self.local_get(L_VM0);
+                    self.local_get(L_F_VCC_LO);
                     self.simd(0x52); // bitselect
                     if !dead_accl {
                         self.local_set(L_ACCL);
                         if !dead_vd {
                             self.local_get(L_RSP);
                             self.local_get(L_ACCL);
-                            if vco_zero {
-                                self.store_vpr_tos(vd);
-                            } else {
-                                self.v128_store(2, vd_off);
-                            }
-                        } else if vco_zero {
+                            self.store_vpr_tos(vd);
+                        } else {
                             self.vcache_invalidate(vd);
                         }
                     } else {
                         self.local_set(L_VM0);
                         self.local_get(L_RSP);
                         self.local_get(L_VM0);
-                        if vco_zero {
-                            self.store_vpr_tos(vd);
-                        } else {
-                            self.v128_store(2, vd_off);
-                        }
+                        self.store_vpr_tos(vd);
                     }
-                } else if vco_zero {
-                    self.vcache_invalidate(vd);
-                }
-                if !vco_zero {
-                    self.op(0x05);
-                    // Rare vco != 0 path: delegate to helper
-                    self.vcache_spill_cold_one(vs);
-                    if vt != vs {
-                        self.vcache_spill_cold_one(vt);
-                    }
-                    self.call_helper(instr);
-                    if !dead_accl {
-                        self.local_get(L_RSP);
-                        self.v128_load(2, Rsp::OFF_ACC_LO);
-                        self.local_set(L_ACCL);
-                    }
-                    self.op(0x0B);
+                } else {
                     self.vcache_invalidate(vd);
                 }
             }
             0x27 => {
-                // VMRG
+                // VMRG: 1-op SIMD bitselect when L_F_VCC_LO is cached from VLT..VGE/VCH/VCL/VCR!
+                self.vch_co_ce_cached = false;
                 if !vco_zero {
                     self.local_get(L_RSP);
                     self.i32_const(0);
@@ -2907,11 +3923,15 @@ impl WasmBuf {
                 self.local_set(L_VT);
                 self.local_get(L_VS);
                 self.local_get(L_VT);
-                self.local_get(L_RSP);
-                self.i32_load16_u(1, Rsp::OFF_VCC);
-                self.i32_const(0xFF);
-                self.op(0x71);
-                self.emit_mask_from_u8_tos();
+                if self.vcc_lo_cached {
+                    self.local_get(L_F_VCC_LO);
+                } else {
+                    self.local_get(L_RSP);
+                    self.i32_load8_u(Rsp::OFF_VCC);
+                    self.emit_mask_from_u8_tos();
+                    self.local_tee(L_F_VCC_LO);
+                    self.vcc_lo_cached = true;
+                }
                 self.simd(0x52); // bitselect
                 if !dead_accl {
                     self.local_set(L_ACCL);
@@ -3012,6 +4032,7 @@ impl WasmBuf {
     /// Exact 48-bit SIMD multiply / MAC operating directly on Wasm locals `$acc0`, `$acc1`, `$accl`.
     /// When `dead_vd` is true, `vpr[vd]` is overwritten later in the same basic block before any read.
     /// When `dead_accl` is true, `L_ACCL` is overwritten later in the same block before any read.
+    #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     fn emit_vmul(
         &mut self,
@@ -3657,6 +4678,22 @@ impl WasmBuf {
     }
 }
 
+/// Tiny shared insertion sort for <= 32 register pinning candidates
+/// (descending by score, ascending by reg index), avoiding `slice::sort_unstable_by` Wasm bloat.
+fn sort_reg_cands(cands: &mut [(u16, u8, bool)]) {
+    for i in 1..cands.len() {
+        let key = cands[i];
+        let mut j = i;
+        while j > 0
+            && (cands[j - 1].0 < key.0 || (cands[j - 1].0 == key.0 && cands[j - 1].1 > key.1))
+        {
+            cands[j] = cands[j - 1];
+            j -= 1;
+        }
+        cands[j] = key;
+    }
+}
+
 fn push_section(out: &mut Vec<u8>, id: u8, body: &[u8]) {
     out.push(id);
     let mut len = body.len() as u32;
@@ -3757,11 +4794,11 @@ pub(crate) fn emit_wasm(cache: &ImemCache, out: &mut Vec<u8>) {
 
     // Section 10: Code section
     let mut w = WasmBuf::new(n * 192 + 512);
-    // Local declarations: 2 groups (4+GC_SLOTS x i32, 8+VC_SLOTS x v128)
+    // Local declarations: 2 groups (5+GC_SLOTS x i32, 13+VC_SLOTS x v128)
     w.uleb(2);
-    w.uleb(4 + GC_SLOTS as u32);
+    w.uleb(5 + GC_SLOTS as u32);
     w.op(0x7F);
-    w.uleb(8 + VC_SLOTS as u32);
+    w.uleb(13 + VC_SLOTS as u32);
     w.op(0x7B);
 
     if n == 0 {
@@ -3779,7 +4816,7 @@ pub(crate) fn emit_wasm(cache: &ImemCache, out: &mut Vec<u8>) {
         w.v128_load(2, Rsp::OFF_ACC_LO);
         w.local_set(L_ACCL);
 
-        // block $exit_delay (custom next_pc already in L_T2)
+        // block $exit_delay (custom next_pc already in L_BR_TMP)
         w.op(0x02);
         w.op(0x40);
         // block $exit (sequential next_pc = (L_PC + 1) & 1023)
@@ -3952,15 +4989,9 @@ pub(crate) fn emit_wasm(cache: &ImemCache, out: &mut Vec<u8>) {
                                 let vt = ((instr >> 16) & 31) as usize;
                                 match funct {
                                     0x00 | 0x01 | 0x04..=0x09 | 0x0C..=0x11 | 0x13..=0x15
-                                    | 0x24..=0x2D => {
+                                    | 0x20..=0x2D => {
                                         vpr_written |= 1u32 << vd;
                                         vpr_writes[vd] += 1;
-                                        vpr_reads[vs] += 1;
-                                        vpr_reads[vt] += 1;
-                                    }
-                                    0x20..=0x23 => {
-                                        vpr_written |= 1u32 << vd;
-                                        vpr_mut_blocked |= 1u32 << vd;
                                         vpr_reads[vs] += 1;
                                         vpr_reads[vt] += 1;
                                     }
@@ -3970,10 +5001,10 @@ pub(crate) fn emit_wasm(cache: &ImemCache, out: &mut Vec<u8>) {
                                     }
                                     0x30..=0x36 => {
                                         vpr_written |= 1u32 << vd;
-                                        vpr_mut_blocked |= (1u32 << vd) | (1u32 << vt);
+                                        vpr_writes[vd] += 1;
                                         vpr_reads[vt] += 1;
                                     }
-                                    0x37 => {}
+                                    0x37 | 0x3F => {}
                                     _ => {
                                         vpr_written = u32::MAX;
                                         vpr_mut_blocked = u32::MAX;
@@ -4011,7 +5042,8 @@ pub(crate) fn emit_wasm(cache: &ImemCache, out: &mut Vec<u8>) {
                                 vpr_written |= 1u32 << vt;
                                 vpr_writes[vt] += 1;
                                 let mut_ok = ((rd == 4 || rd == 6 || rd == 7) && e == 0)
-                                    || (rd == 3 && (e == 0 || e == 8));
+                                    || (rd == 3 && (e == 0 || e == 8))
+                                    || rd == 9;
                                 if !mut_ok {
                                     vpr_mut_blocked |= 1u32 << vt;
                                 }
@@ -4025,9 +5057,9 @@ pub(crate) fn emit_wasm(cache: &ImemCache, out: &mut Vec<u8>) {
                                 vpr_mut_blocked = u32::MAX;
                             } else {
                                 vpr_reads[vt] += 1;
-                                let mut_ok = ((rd == 4 || rd == 5 || rd == 6 || rd == 7) && e == 0)
-                                    || (rd == 3 && (e == 0 || e == 8))
-                                    || (rd == 2 && (e & 3) == 0 && e <= 12)
+                                let mut_ok = matches!(rd, 4..=10)
+                                    || (rd == 3 && e <= 8)
+                                    || (rd == 2 && e <= 12 && ((e & 1) == 1 || (e & 3) == 0))
                                     || (rd == 1 && (e & 1) == 0 && e <= 14);
                                 if !mut_ok {
                                     vpr_mut_blocked |= 1u32 << vt;
@@ -4054,7 +5086,7 @@ pub(crate) fn emit_wasm(cache: &ImemCache, out: &mut Vec<u8>) {
                         nv += 1;
                     }
                 }
-                v_cands[..nv].sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                sort_reg_cands(&mut v_cands[..nv]);
                 let has_unpinned_hot_vpr = (0..32).any(|v| {
                     (vpr_reads[v] > 0)
                         && !v_cands[..nv.min(VC_SLOTS)].iter().any(|&(_, rv, _)| rv as usize == v)
@@ -4087,7 +5119,7 @@ pub(crate) fn emit_wasm(cache: &ImemCache, out: &mut Vec<u8>) {
                         ng += 1;
                     }
                 }
-                g_cands[..ng].sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                sort_reg_cands(&mut g_cands[..ng]);
                 let n_gpin = ng.min(GC_SLOTS);
                 for i in 0..n_gpin {
                     let (_, r_u8, is_mut) = g_cands[i];
@@ -4146,6 +5178,8 @@ pub(crate) fn emit_wasm(cache: &ImemCache, out: &mut Vec<u8>) {
                 let mut dead_vd_arr = [false; 36];
                 let mut dead_accl_arr = [false; 36];
                 let mut dead_acchm_arr = [false; 36];
+                let mut dead_vco_vce_arr = [false; 36];
+                let mut dead_vcc_arr = [false; 36];
                 let mut read_later_arr = [0u32; 36];
                 let mut gpr_read_later_arr = [0u32; 36];
                 let mut vpr_overwritten_later_arr = [0u32; 36];
@@ -4169,6 +5203,8 @@ pub(crate) fn emit_wasm(cache: &ImemCache, out: &mut Vec<u8>) {
                 let mut overwritten_vpr = 0u32;
                 let mut dead_accl = false;
                 let mut dead_acchm = false;
+                let mut dead_vcc_mem = false;
+                let mut next_is_vcl_consuming_vch = false;
                 for i in (0..n_inst).rev() {
                     read_later_arr[i] = live_read_vpr;
                     let instr = if i < blk.body.len() {
@@ -4238,7 +5274,44 @@ pub(crate) fn emit_wasm(cache: &ImemCache, out: &mut Vec<u8>) {
                                         live_read_vpr |= (1u32 << vs) | (1u32 << vt);
                                         overwritten_vpr |= 1u32 << vd;
                                     }
-                                    0x10 | 0x11 | 0x13 | 0x20..=0x23 | 0x27 | 0x28..=0x2D => {
+                                    0x10 | 0x11 => {
+                                        dead_vd_arr[i] = (dead_vpr & (1u32 << vd)) != 0;
+                                        dead_accl_arr[i] = dead_accl;
+                                        dead_accl = true;
+                                        next_is_vcl_consuming_vch = false;
+                                        dead_vpr |= 1u32 << vd;
+                                        dead_vpr &= !((1u32 << vs) | (1u32 << vt));
+                                        live_read_vpr &= !(1u32 << vd);
+                                        live_read_vpr |= (1u32 << vs) | (1u32 << vt);
+                                        overwritten_vpr |= 1u32 << vd;
+                                    }
+                                    0x20..=0x23 => {
+                                        dead_vd_arr[i] = (dead_vpr & (1u32 << vd)) != 0;
+                                        dead_accl_arr[i] = dead_accl;
+                                        dead_vcc_arr[i] = dead_vcc_mem;
+                                        dead_accl = true;
+                                        dead_vcc_mem = true;
+                                        next_is_vcl_consuming_vch = false;
+                                        dead_vpr |= 1u32 << vd;
+                                        dead_vpr &= !((1u32 << vs) | (1u32 << vt));
+                                        live_read_vpr &= !(1u32 << vd);
+                                        live_read_vpr |= (1u32 << vs) | (1u32 << vt);
+                                        overwritten_vpr |= 1u32 << vd;
+                                    }
+                                    0x27 => {
+                                        dead_vd_arr[i] = (dead_vpr & (1u32 << vd)) != 0;
+                                        dead_accl_arr[i] = dead_accl;
+                                        dead_accl = true;
+                                        // VMRG consumes L_F_VCC_LO when preceded by a VCC writer
+                                        // in the same block, so leave `dead_vcc_mem` intact!
+                                        next_is_vcl_consuming_vch = false;
+                                        dead_vpr |= 1u32 << vd;
+                                        dead_vpr &= !((1u32 << vs) | (1u32 << vt));
+                                        live_read_vpr &= !(1u32 << vd);
+                                        live_read_vpr |= (1u32 << vs) | (1u32 << vt);
+                                        overwritten_vpr |= 1u32 << vd;
+                                    }
+                                    0x13 | 0x28..=0x2D => {
                                         dead_vd_arr[i] = (dead_vpr & (1u32 << vd)) != 0;
                                         dead_accl_arr[i] = dead_accl;
                                         dead_accl = true;
@@ -4270,11 +5343,55 @@ pub(crate) fn emit_wasm(cache: &ImemCache, out: &mut Vec<u8>) {
                                         live_read_vpr |= (1u32 << vs) | (1u32 << vt);
                                         overwritten_vpr |= 1u32 << vd;
                                     }
-                                    0x14 | 0x15 | 0x24..=0x26 => {
-                                        // VADDC/VSUBC/VCL/VCH/VCR: overwrite accl without reading it
+                                    0x14 | 0x15 => {
+                                        // VADDC/VSUBC: overwrite accl + vco without reading them
                                         dead_vd_arr[i] = (dead_vpr & (1u32 << vd)) != 0;
                                         dead_accl_arr[i] = dead_accl;
                                         dead_accl = true;
+                                        next_is_vcl_consuming_vch = false;
+                                        dead_vpr |= 1u32 << vd;
+                                        dead_vpr &= !((1u32 << vs) | (1u32 << vt));
+                                        live_read_vpr &= !(1u32 << vd);
+                                        live_read_vpr |= (1u32 << vs) | (1u32 << vt);
+                                        overwritten_vpr |= 1u32 << vd;
+                                    }
+                                    0x24 => {
+                                        // VCL: consumes L_F_* (when preceded by VCH) and overwrites VCO/VCE/VCC
+                                        dead_vd_arr[i] = (dead_vpr & (1u32 << vd)) != 0;
+                                        dead_accl_arr[i] = dead_accl;
+                                        dead_vcc_arr[i] = dead_vcc_mem;
+                                        dead_accl = true;
+                                        dead_vcc_mem = false;
+                                        next_is_vcl_consuming_vch = true;
+                                        dead_vpr |= 1u32 << vd;
+                                        dead_vpr &= !((1u32 << vs) | (1u32 << vt));
+                                        live_read_vpr &= !(1u32 << vd);
+                                        live_read_vpr |= (1u32 << vs) | (1u32 << vt);
+                                        overwritten_vpr |= 1u32 << vd;
+                                    }
+                                    0x25 => {
+                                        // VCH: overwrites VCO/VCC/VCE; skip memory stores when VCL follows in-block
+                                        dead_vd_arr[i] = (dead_vpr & (1u32 << vd)) != 0;
+                                        dead_accl_arr[i] = dead_accl;
+                                        dead_vco_vce_arr[i] = next_is_vcl_consuming_vch;
+                                        dead_vcc_arr[i] = dead_vcc_mem || next_is_vcl_consuming_vch;
+                                        dead_accl = true;
+                                        dead_vcc_mem = true;
+                                        next_is_vcl_consuming_vch = false;
+                                        dead_vpr |= 1u32 << vd;
+                                        dead_vpr &= !((1u32 << vs) | (1u32 << vt));
+                                        live_read_vpr &= !(1u32 << vd);
+                                        live_read_vpr |= (1u32 << vs) | (1u32 << vt);
+                                        overwritten_vpr |= 1u32 << vd;
+                                    }
+                                    0x26 => {
+                                        // VCR: overwrites VCO/VCC/VCE without reading them
+                                        dead_vd_arr[i] = (dead_vpr & (1u32 << vd)) != 0;
+                                        dead_accl_arr[i] = dead_accl;
+                                        dead_vcc_arr[i] = dead_vcc_mem;
+                                        dead_accl = true;
+                                        dead_vcc_mem = true;
+                                        next_is_vcl_consuming_vch = false;
                                         dead_vpr |= 1u32 << vd;
                                         dead_vpr &= !((1u32 << vs) | (1u32 << vt));
                                         live_read_vpr &= !(1u32 << vd);
@@ -4296,10 +5413,12 @@ pub(crate) fn emit_wasm(cache: &ImemCache, out: &mut Vec<u8>) {
                                         dead_vpr &= !((1u32 << vd) | (1u32 << vs) | (1u32 << vt));
                                         live_read_vpr |= 1u32 << vt;
                                     }
-                                    0x37 => {}
+                                    0x37 | 0x3F => {}
                                     _ => {
                                         dead_accl = false;
                                         dead_acchm = false;
+                                        dead_vcc_mem = false;
+                                        next_is_vcl_consuming_vch = false;
                                         dead_vpr &= !((1u32 << vd) | (1u32 << vs) | (1u32 << vt));
                                         live_read_vpr |= (1u32 << vs) | (1u32 << vt);
                                         overwritten_vpr = 0;
@@ -4313,8 +5432,17 @@ pub(crate) fn emit_wasm(cache: &ImemCache, out: &mut Vec<u8>) {
                                     if mv == 0 {
                                         live_read_vpr |= 1u32 << rd;
                                     }
+                                } else {
+                                    dead_vcc_mem = false;
+                                    next_is_vcl_consuming_vch = false;
                                 }
                             }
+                        }
+                        0x10 => {
+                            // COP0 helper calls clear cached flag masks, so conservatively
+                            // disable dead-flag-store elision across COP0 instructions.
+                            dead_vcc_mem = false;
+                            next_is_vcl_consuming_vch = false;
                         }
                         0x32 => {
                             let rd = (instr >> 11) & 31;
@@ -4389,6 +5517,8 @@ pub(crate) fn emit_wasm(cache: &ImemCache, out: &mut Vec<u8>) {
                         dead_acchm_arr[i],
                         vco_zero,
                         accl_zero,
+                        dead_vco_vce_arr[i],
+                        dead_vcc_arr[i],
                     );
                     update_flags(instr, &mut vco_zero, &mut accl_zero);
                 }
@@ -4447,7 +5577,7 @@ pub(crate) fn emit_wasm(cache: &ImemCache, out: &mut Vec<u8>) {
                                 w.op(0x76);
                                 w.i32_const(1023);
                                 w.op(0x71);
-                                w.local_set(L_T2);
+                                w.local_set(L_BR_TMP);
                                 if funct == 0x09 && rd != 0 {
                                     w.store_gpr(rd, |b| b.i32_const(link));
                                 }
@@ -4459,7 +5589,7 @@ pub(crate) fn emit_wasm(cache: &ImemCache, out: &mut Vec<u8>) {
                                     w.store_gpr(31, |b| b.i32_const(link));
                                 }
                                 w.i32_const(target_pc as i32);
-                                w.local_set(L_T2);
+                                w.local_set(L_BR_TMP);
                             }
                             _ => {
                                 let target_pc = ((d as i32)
@@ -4468,7 +5598,7 @@ pub(crate) fn emit_wasm(cache: &ImemCache, out: &mut Vec<u8>) {
                                     & 1023;
                                 if bop == 4 && rs == rt {
                                     w.i32_const(target_pc as i32);
-                                    w.local_set(L_T2);
+                                    w.local_set(L_BR_TMP);
                                 } else {
                                     w.i32_const(target_pc as i32);
                                     w.i32_const(fall_pc as i32);
@@ -4514,7 +5644,7 @@ pub(crate) fn emit_wasm(cache: &ImemCache, out: &mut Vec<u8>) {
                                         }
                                     }
                                     w.op(0x1B); // select(target_pc, fall_pc, cond)
-                                    w.local_set(L_T2);
+                                    w.local_set(L_BR_TMP);
                                     if bop == 1 && (rt & 0x10) != 0 {
                                         w.store_gpr(31, |b| b.i32_const(link));
                                     }
@@ -4542,21 +5672,21 @@ pub(crate) fn emit_wasm(cache: &ImemCache, out: &mut Vec<u8>) {
                             0 => {
                                 // JR / JALR
                                 let funct = branch_word & 63;
-                                // Compute dynamic target BEFORE link write or delay slot!
+                                // Compute dynamic target into dedicated L_BR_TMP BEFORE link write or delay slot!
                                 w.load_gpr(rs);
                                 w.i32_const(2);
                                 w.op(0x76);
                                 w.i32_const(1023);
                                 w.op(0x71);
-                                w.local_set(L_T2);
+                                w.local_set(L_BR_TMP);
                                 if funct == 0x09 && rd != 0 {
                                     w.store_gpr(rd, |b| b.i32_const(link));
                                 }
                                 w.gpr_read_later = 0;
-                                w.emit_instr(delay_word, false, false, false, vco_zero, accl_zero);
+                                w.emit_instr(delay_word, false, false, false, vco_zero, accl_zero, false, false);
                                 w.vcache_flush_all();
-                                // Look up next block from L_T2
-                                w.local_get(L_T2);
+                                // Look up next block from L_BR_TMP
+                                w.local_get(L_BR_TMP);
                                 w.i32_const(1);
                                 w.op(0x74);
                                 w.local_get(L_LUT);
@@ -4567,7 +5697,7 @@ pub(crate) fn emit_wasm(cache: &ImemCache, out: &mut Vec<u8>) {
                                 w.op(0x4F); // ge_u -> exit
                                 w.op(0x04);
                                 w.op(0x40);
-                                w.local_get(L_T2);
+                                w.local_get(L_BR_TMP);
                                 w.local_set(L_PC);
                                 w.br(exit_d + 1);
                                 w.op(0x0B);
@@ -4580,7 +5710,7 @@ pub(crate) fn emit_wasm(cache: &ImemCache, out: &mut Vec<u8>) {
                                     w.store_gpr(31, |b| b.i32_const(link));
                                 }
                                 w.gpr_read_later = 0;
-                                w.emit_instr(delay_word, false, false, false, vco_zero, accl_zero);
+                                w.emit_instr(delay_word, false, false, false, vco_zero, accl_zero, false, false);
                                 w.vcache_flush_all();
                                 let tb = blk_of(target_pc);
                                 if tb >= 0 {
@@ -4598,7 +5728,7 @@ pub(crate) fn emit_wasm(cache: &ImemCache, out: &mut Vec<u8>) {
                                 if bop == 4 && rs == rt {
                                     // Unconditional `BEQ $r, $r, target` (`B target`): zero condition test!
                                     w.gpr_read_later = 0;
-                                    w.emit_instr(delay_word, false, false, false, vco_zero, accl_zero);
+                                    w.emit_instr(delay_word, false, false, false, vco_zero, accl_zero, false, false);
                                     w.vcache_flush_all();
                                     let tb = blk_of(target_pc);
                                     if self_loop {
@@ -4611,13 +5741,13 @@ pub(crate) fn emit_wasm(cache: &ImemCache, out: &mut Vec<u8>) {
                                         w.br(exit_d);
                                     }
                                 } else {
-                                // Evaluate condition into L_T2 BEFORE link write or delay slot!
+                                // Evaluate condition into dedicated L_BR_TMP BEFORE link write or delay slot!
                                 match bop {
                                     1 => {
                                         w.load_gpr(rs);
                                         w.i32_const(0);
                                         w.op(if rt & 1 != 0 { 0x4E } else { 0x48 }); // ge_s / lt_s
-                                        w.local_set(L_T2);
+                                        w.local_set(L_BR_TMP);
                                         if rt & 0x10 != 0 {
                                             w.store_gpr(31, |b| b.i32_const(link));
                                         }
@@ -4634,7 +5764,7 @@ pub(crate) fn emit_wasm(cache: &ImemCache, out: &mut Vec<u8>) {
                                             w.load_gpr(rt);
                                             w.op(0x46); // eq
                                         }
-                                        w.local_set(L_T2);
+                                        w.local_set(L_BR_TMP);
                                     }
                                     5 => {
                                         if rs == 0 {
@@ -4646,30 +5776,30 @@ pub(crate) fn emit_wasm(cache: &ImemCache, out: &mut Vec<u8>) {
                                             w.load_gpr(rt);
                                             w.op(0x47); // ne
                                         }
-                                        w.local_set(L_T2);
+                                        w.local_set(L_BR_TMP);
                                     }
                                     6 => {
                                         w.load_gpr(rs);
                                         w.i32_const(0);
                                         w.op(0x4C); // le_s
-                                        w.local_set(L_T2);
+                                        w.local_set(L_BR_TMP);
                                     }
                                     _ => {
                                         w.load_gpr(rs);
                                         w.i32_const(0);
                                         w.op(0x4A); // gt_s
-                                        w.local_set(L_T2);
+                                        w.local_set(L_BR_TMP);
                                     }
                                 }
                                 w.gpr_read_later = 0;
-                                w.emit_instr(delay_word, false, false, false, vco_zero, accl_zero);
+                                w.emit_instr(delay_word, false, false, false, vco_zero, accl_zero, false, false);
                                 w.vcache_flush_all();
 
                                 let tb = blk_of(target_pc);
                                 let fb = blk_of(fall_pc);
                                 if self_loop {
                                     // Direct tight loop back to start of this block!
-                                    w.local_get(L_T2);
+                                    w.local_get(L_BR_TMP);
                                     w.br_if(0);
                                     w.vcache_flush_mut();
                                     w.gcache_flush_mut();
@@ -4682,7 +5812,7 @@ pub(crate) fn emit_wasm(cache: &ImemCache, out: &mut Vec<u8>) {
                                     }
                                 } else if tb > k as i32 {
                                     // Direct native forward conditional branch — zero br_table!
-                                    w.local_get(L_T2);
+                                    w.local_get(L_BR_TMP);
                                     w.br_if((tb as usize - k - 1) as u32);
                                     if fb >= 0 {
                                         emit_jump_blk(&mut w, fb, 0);
@@ -4693,7 +5823,7 @@ pub(crate) fn emit_wasm(cache: &ImemCache, out: &mut Vec<u8>) {
                                     }
                                 } else if fb > k as i32 {
                                     // Taken goes backward (or exits), fallthrough goes directly forward!
-                                    w.local_get(L_T2);
+                                    w.local_get(L_BR_TMP);
                                     w.op(0x04);
                                     w.op(0x40);
                                     if tb >= 0 {
@@ -4710,12 +5840,12 @@ pub(crate) fn emit_wasm(cache: &ImemCache, out: &mut Vec<u8>) {
                                 } else if tb >= 0 && fb >= 0 {
                                     w.i32_const(tb);
                                     w.i32_const(fb);
-                                    w.local_get(L_T2);
+                                    w.local_get(L_BR_TMP);
                                     w.op(0x1B); // select
                                     w.local_set(L_BLK);
                                     w.br(dispatch_d);
                                 } else {
-                                    w.local_get(L_T2);
+                                    w.local_get(L_BR_TMP);
                                     w.op(0x04);
                                     w.op(0x40);
                                     if tb >= 0 {
@@ -4759,9 +5889,9 @@ pub(crate) fn emit_wasm(cache: &ImemCache, out: &mut Vec<u8>) {
         w.op(0x6A);
         w.i32_const(1023);
         w.op(0x71);
-        w.local_set(L_T2);
+        w.local_set(L_BR_TMP);
 
-        w.op(0x0B); // end block $exit_delay -> L_PC and L_T2 (next_pc) ready
+        w.op(0x0B); // end block $exit_delay -> L_PC and L_BR_TMP (next_pc) ready
 
         // Store accumulator and updated (pc, next_pc) back into Rsp
         w.local_get(L_RSP);
@@ -4781,7 +5911,7 @@ pub(crate) fn emit_wasm(cache: &ImemCache, out: &mut Vec<u8>) {
         w.i32_store16(1, Rsp::OFF_PC);
 
         w.local_get(L_RSP);
-        w.local_get(L_T2);
+        w.local_get(L_BR_TMP);
         w.i32_const(2);
         w.op(0x74);
         w.i32_store16(1, Rsp::OFF_NEXT_PC);
@@ -5012,6 +6142,142 @@ mod tests {
             (0x09 << 26) | (2 << 21) | (2 << 16) | 16, // ADDIU r2, r2, 16
             0x0000_000D,                    // BREAK
         ];
+        for (i, w) in prog.iter().enumerate() {
+            rsp.imem[i * 4..i * 4 + 4].copy_from_slice(&w.to_be_bytes());
+        }
+        let cache = rsp.jit_active_cache();
+        let mut wasm = Vec::new();
+        emit_wasm(&cache, &mut wasm);
+        assert_eq!(&wasm[0..8], &[0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00]);
+        assert!(wasm.len() > 256);
+    }
+
+    #[test]
+    fn emits_inline_transpose_packed_and_vco_compare_ops() {
+        let mut rsp = Rsp::new();
+        let lwc2 = |op: u32, base: u32, vt: u32, e: u32, off: i32| {
+            (0x32 << 26) | (base << 21) | (vt << 16) | (op << 11) | (e << 7) | ((off as u32) & 0x7F)
+        };
+        let swc2 = |op: u32, base: u32, vt: u32, e: u32, off: i32| {
+            (0x3A << 26) | (base << 21) | (vt << 16) | (op << 11) | (e << 7) | ((off as u32) & 0x7F)
+        };
+        let vop = |funct: u32, vd: u32, vs: u32, vt: u32, e: u32| {
+            (0x12 << 26) | (1 << 25) | (e << 21) | (vt << 16) | (vs << 11) | (vd << 6) | funct
+        };
+        let prog: [u32; 16] = [
+            lwc2(11, 1, 8, 2, 0),   // LTV
+            swc2(11, 1, 8, 2, 1),   // STV
+            lwc2(8, 1, 16, 3, 0),   // LHV
+            lwc2(9, 1, 17, 0, 0),   // LFV e=0
+            swc2(9, 1, 17, 0, 1),   // SFV e=0
+            lwc2(4, 1, 18, 4, 0),   // LQV e=4
+            swc2(4, 1, 18, 4, 1),   // SQV e=4
+            lwc2(6, 1, 19, 2, 0),   // LPV e=2
+            swc2(6, 1, 19, 2, 1),   // SPV e=2
+            lwc2(3, 1, 20, 1, 0),   // LDV odd e=1
+            swc2(3, 1, 20, 1, 1),   // SDV odd e=1
+            vop(0x20, 21, 16, 17, 0), // VLT (vco unknown)
+            vop(0x21, 22, 16, 17, 0), // VEQ (vco unknown)
+            vop(0x22, 23, 16, 17, 0), // VNE (vco unknown)
+            vop(0x23, 24, 16, 17, 0), // VGE (vco unknown)
+            0x0000_000D,              // BREAK
+        ];
+        for (i, w) in prog.iter().enumerate() {
+            rsp.imem[i * 4..i * 4 + 4].copy_from_slice(&w.to_be_bytes());
+        }
+        let cache = rsp.jit_active_cache();
+        let mut wasm = Vec::new();
+        emit_wasm(&cache, &mut wasm);
+        assert_eq!(&wasm[0..8], &[0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00]);
+        assert!(wasm.len() > 512);
+    }
+
+    #[test]
+    fn emits_vch_vcl_vmrg_flag_cache_and_extended_lwc2_swc2_and_sorts_cands() {
+        let mut cands = [
+            (3u16, 5u8, true),
+            (7, 2, false),
+            (7, 1, true),
+            (1, 9, false),
+            (3, 4, false),
+        ];
+        let mut expected = cands;
+        sort_reg_cands(&mut cands);
+        expected.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        assert_eq!(cands, expected);
+
+        let mut rsp = Rsp::new();
+        let lwc2 = |op: u32, base: u32, vt: u32, e: u32, off: i32| {
+            (0x32 << 26) | (base << 21) | (vt << 16) | (op << 11) | (e << 7) | ((off as u32) & 0x7F)
+        };
+        let swc2 = |op: u32, base: u32, vt: u32, e: u32, off: i32| {
+            (0x3A << 26) | (base << 21) | (vt << 16) | (op << 11) | (e << 7) | ((off as u32) & 0x7F)
+        };
+        let vop = |funct: u32, vd: u32, vs: u32, vt: u32, e: u32| {
+            (0x12 << 26) | (1 << 25) | (e << 21) | (vt << 16) | (vs << 11) | (vd << 6) | funct
+        };
+        let prog: [u32; 16] = [
+            lwc2(9, 1, 2, 4, 0),      // LFV e=4
+            lwc2(5, 1, 3, 5, 0),      // LRV e=5
+            swc2(5, 1, 3, 5, 1),      // SRV e=5
+            swc2(8, 1, 2, 3, 1),      // SHV e=3
+            swc2(10, 1, 2, 7, 1),     // SWV e=7
+            swc2(11, 1, 8, 4, 1),     // STV unaligned
+            vop(0x25, 4, 2, 3, 0),    // VCH -> caches L_F_* + dead flag store elision
+            vop(0x24, 5, 2, 3, 0),    // VCL consumes L_F_*
+            vop(0x24, 6, 4, 5, 0),    // VCL vco_zero fast path
+            vop(0x26, 7, 5, 6, 0),    // VCR
+            vop(0x27, 8, 6, 7, 0),    // VMRG consumes L_F_VCC_LO
+            vop(0x20, 9, 7, 8, 0),    // VLT
+            vop(0x27, 10, 8, 9, 0),   // VMRG consumes L_F_VCC_LO
+            vop(0x32, 11, 0, 9, 0),   // VRCPH (sets div_dp = true)
+            vop(0x31, 12, 1, 10, 1),  // VRCPL (known_dp = Some(true))
+            0x0000_000D,              // BREAK
+        ];
+        for (i, w) in prog.iter().enumerate() {
+            rsp.imem[i * 4..i * 4 + 4].copy_from_slice(&w.to_be_bytes());
+        }
+        let cache = rsp.jit_active_cache();
+        let mut wasm = Vec::new();
+        emit_wasm(&cache, &mut wasm);
+        assert_eq!(&wasm[0..8], &[0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00]);
+        assert!(wasm.len() > 256);
+    }
+
+    #[test]
+    fn static_mask8_table_delay_slot_br_tmp_and_pinned_sdv_emit_valid_wasm() {
+        // Verify static MASK8_TABLE pointer is stable and contents match every 8-bit mask.
+        let p0 = crate::rsp::mask8_table_ptr();
+        let p1 = crate::rsp::mask8_table_ptr();
+        assert_eq!(p0, p1);
+        assert_ne!(p0, 0);
+
+        let mut rsp = Rsp::new();
+        let lwc2 = |op: u32, base: u32, vt: u32, e: u32, off: i32| {
+            (0x32 << 26) | (base << 21) | (vt << 16) | (op << 11) | (e << 7) | ((off as u32) & 0x7F)
+        };
+        let swc2 = |op: u32, base: u32, vt: u32, e: u32, off: i32| {
+            (0x3A << 26) | (base << 21) | (vt << 16) | (op << 11) | (e << 7) | ((off as u32) & 0x7F)
+        };
+        let vop = |funct: u32, vd: u32, vs: u32, vt: u32, e: u32| {
+            (0x12 << 26) | (1 << 25) | (e << 21) | (vt << 16) | (vs << 11) | (vd << 6) | funct
+        };
+        let mut prog = vec![
+            // Tight self-loop mutating pinned v2 and storing SDV e=0..8
+            lwc2(4, 1, 1, 0, 0),                           // 0: LQV v1, 0(r1)
+            vop(0x2C, 2, 2, 1, 0),                         // 1: VXOR v2, v2, v1
+            vop(0x10, 2, 2, 1, 0),                         // 2: VADD v2, v2, v1
+        ];
+        for e in 0..=8u32 {
+            prog.push(swc2(3, 2, 2, e, e as i32));         // 3..=11: SDV v2[e]
+        }
+        prog.push((0x09 << 26) | (3 << 21) | (3 << 16) | 0xFFFF); // 12: ADDIU r3, r3, -1
+        prog.push((0x05 << 26) | (3 << 21) | (0 << 16) | 0xFFF2); // 13: BNE r3, r0, -14 (target 0)
+        prog.push(swc2(8, 2, 2, 3, 1));                           // 14: delay slot SHV (uses L_T2, must not clobber L_BR_TMP)
+        // JR with unaligned STV in delay slot
+        prog.push((4 << 21) | 8);                                 // 15: JR r4
+        prog.push(swc2(11, 2, 8, 4, 2));                          // 16: delay slot STV
+        prog.push(0x0000_000D);                                   // 17: BREAK
         for (i, w) in prog.iter().enumerate() {
             rsp.imem[i * 4..i * 4 + 4].copy_from_slice(&w.to_be_bytes());
         }

@@ -125,6 +125,7 @@ impl AiState {
         full | busy | en
     }
 
+    #[inline(never)]
     pub fn to_bytes(&self) -> [u8; STATE_BYTES] {
         let words = [
             self.dram_addr,
@@ -139,12 +140,11 @@ impl AiState {
             self.phase,
         ];
         let mut out = [0u8; STATE_BYTES];
-        for (dst, w) in out.chunks_exact_mut(4).zip(words) {
-            dst.copy_from_slice(&w.to_be_bytes());
-        }
+        crate::checkpoint::write_be_u32s(&mut out, &words);
         out
     }
 
+    #[inline(never)]
     pub fn from_bytes(bytes: &[u8], ram_len: usize) -> Option<Self> {
         if bytes.len() != STATE_BYTES {
             return None;

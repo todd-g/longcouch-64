@@ -649,7 +649,74 @@ impl Fpu {
                 return true;
             }
         } else if fmt_bits == 17 {
-            if funct == 32 {
+            if funct <= 3 {
+                let fs = ((word >> 11) & 31) as usize;
+                let ft = ((word >> 16) & 31) as usize;
+                let x = self.read_f64(fs, fr);
+                let y = self.read_f64(ft, fr);
+                let ex = ((x >> 52) & 0x7FF) as u32;
+                let ey = ((y >> 52) & 0x7FF) as u32;
+                if ex.wrapping_sub(1) < 2046 && ey.wrapping_sub(1) < 2046 {
+                    let fd = ((word >> 6) & 31) as usize;
+                    let rm = self.fcsr & FCSR_RM;
+                    let res = if funct == 2 {
+                        mul_d_fast(x, y, rm)
+                    } else if funct <= 1 {
+                        add_d_fast(x, y ^ (u64::from(funct) << 63), rm)
+                    } else {
+                        div_d_fast(x, y, rm)
+                    };
+                    if let Some((bits, inexact)) = res {
+                        return self.commit_fast_d_burst(fd, fr, bits, inexact);
+                    }
+                    return self.exec_op_burst_slow(word, fr);
+                }
+                if ex != 0x7FF && ey != 0x7FF {
+                    let xz = (x & 0x7FFF_FFFF_FFFF_FFFF) == 0;
+                    let yz = (y & 0x7FFF_FFFF_FFFF_FFFF) == 0;
+                    if (ex != 0 || xz) && (ey != 0 || yz) {
+                        let fd = ((word >> 6) & 31) as usize;
+                        let exact = match funct {
+                            0 | 1 => {
+                                let yy = if funct == 1 {
+                                    y ^ 0x8000_0000_0000_0000
+                                } else {
+                                    y
+                                };
+                                if xz && yz {
+                                    if (x ^ yy) >> 63 == 0 {
+                                        Some(x)
+                                    } else {
+                                        Some(if (self.fcsr & FCSR_RM) == 3 {
+                                            0x8000_0000_0000_0000
+                                        } else {
+                                            0
+                                        })
+                                    }
+                                } else if xz {
+                                    Some(yy)
+                                } else {
+                                    Some(x)
+                                }
+                            }
+                            2 => Some((x ^ y) & 0x8000_0000_0000_0000),
+                            _ => {
+                                if !yz {
+                                    Some((x ^ y) & 0x8000_0000_0000_0000)
+                                } else {
+                                    None
+                                }
+                            }
+                        };
+                        if let Some(res) = exact {
+                            self.fcsr &= !CAUSE_MASK;
+                            self.write_f64(fd, res, fr);
+                            return true;
+                        }
+                    }
+                }
+                return self.exec_op_burst_slow(word, fr);
+            } else if funct == 32 {
                 let fs = ((word >> 11) & 31) as usize;
                 let x = self.read_f64(fs, fr);
                 let ex = ((x >> 52) & 0x7FF) as u32;
@@ -1157,24 +1224,22 @@ impl Fpu {
 
     // ---- Checkpoint ----
 
+    #[inline(never)]
     pub fn to_bytes(&self) -> [u8; STATE_BYTES] {
         let mut out = [0u8; STATE_BYTES];
-        for (chunk, reg) in out.chunks_exact_mut(8).zip(self.fpr.iter()) {
-            chunk.copy_from_slice(&reg.to_be_bytes());
-        }
+        crate::checkpoint::write_be_u64s(&mut out[..32 * 8], &self.fpr);
         out[32 * 8..].copy_from_slice(&self.fcsr.to_be_bytes());
         out
     }
 
     /// Rejects a wrong length and FCSR bits the VR4300 does not have.
+    #[inline(never)]
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
         if bytes.len() != STATE_BYTES {
             return None;
         }
         let mut fpu = Fpu::new();
-        for (reg, chunk) in fpu.fpr.iter_mut().zip(bytes.chunks_exact(8)) {
-            *reg = u64::from_be_bytes(chunk.try_into().ok()?);
-        }
+        crate::checkpoint::read_be_u64s(&bytes[..32 * 8], &mut fpu.fpr);
         fpu.fcsr = u32::from_be_bytes(bytes[32 * 8..].try_into().ok()?);
         if fpu.fcsr & !FCSR_WRITABLE != 0 {
             return None;
@@ -1183,10 +1248,9 @@ impl Fpu {
     }
 
     /// FNV-1a 64 over `to_bytes`, starting from `seed`.
+    #[inline(never)]
     pub fn hash_into(&self, seed: u64) -> u64 {
-        self.to_bytes().iter().fold(seed, |h, &b| {
-            (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01B3)
-        })
+        crate::fnv(seed, &self.to_bytes())
     }
 }
 
@@ -1931,6 +1995,147 @@ fn round_pack_d(neg: bool, sig: u64, e: i32, sticky: bool, rm: u32) -> Packed {
         overflow: false,
         tiny: false,
     }
+}
+
+/// Pure 64-bit integer double-precision fast add for normal operands (ZERO host FP).
+/// Uses 59-bit (`<< 6`) sticky-jammed alignment matching `add_s_fast`.
+/// Returns `Some((bits, inexact))` for normal non-tiny/non-overflow results, or `None`.
+#[inline]
+fn add_d_fast(mut x: u64, mut y: u64, rm: u32) -> Option<(u64, bool)> {
+    let mut ea = ((x >> 52) & 0x7FF) as i32;
+    let mut eb = ((y >> 52) & 0x7FF) as i32;
+    if ea < eb {
+        std::mem::swap(&mut x, &mut y);
+        std::mem::swap(&mut ea, &mut eb);
+    }
+    let d = (ea - eb) as u32;
+    let ma = ((x & 0xF_FFFF_FFFF_FFFF) | (1u64 << 52)) << 6;
+    let mb = ((y & 0xF_FFFF_FFFF_FFFF) | (1u64 << 52)) << 6;
+    let mb_al = if d == 0 {
+        mb
+    } else if d < 59 {
+        let sticky = u64::from((mb << (64 - d)) != 0);
+        (mb >> d) | sticky
+    } else {
+        1u64
+    };
+    let (sign, biased, norm) = if ((x ^ y) as i64) >= 0 {
+        let sum = ma + mb_al;
+        let carry = (sum >> 59) as u32;
+        let biased = ea + carry as i32;
+        if biased > 2045 {
+            return None;
+        }
+        let norm = (sum >> carry) | (sum & u64::from(carry));
+        (x & 0x8000_0000_0000_0000, biased, norm)
+    } else {
+        let (sign, diff) = if ma == mb_al {
+            return Some((if rm == 3 { 0x8000_0000_0000_0000 } else { 0 }, false));
+        } else if ma > mb_al {
+            (x & 0x8000_0000_0000_0000, ma - mb_al)
+        } else {
+            (y & 0x8000_0000_0000_0000, mb_al - ma)
+        };
+        let lz = diff.leading_zeros() as i32 - 5;
+        let biased = ea - lz;
+        if (biased - 1) as u32 > 2044 {
+            return None;
+        }
+        (sign, biased, diff << (lz as u32))
+    };
+    let k = norm >> 6;
+    let rem = (norm as u32) & 0x3F;
+    let inexact = rem != 0;
+    let up = if rm == 0 {
+        rem + ((k as u32) & 1) > 0x20
+    } else {
+        inexact && ((rm == 2 && sign == 0) || (rm == 3 && sign != 0))
+    };
+    let bits = sign | ((((biased - 1) as u64) << 52) + k + u64::from(up));
+    Some((bits, inexact))
+}
+
+/// Pure 64-bit integer double-precision fast multiply for normal operands (ZERO host FP).
+/// Uses 2x2 32-bit partial products matching the Wasm JIT `FN_FPU_MUL_D` helper.
+#[inline]
+fn mul_d_fast(x: u64, y: u64, rm: u32) -> Option<(u64, bool)> {
+    let ma = (x & 0xF_FFFF_FFFF_FFFF) | (1u64 << 52);
+    let mb = (y & 0xF_FFFF_FFFF_FFFF) | (1u64 << 52);
+    let ex = ((x >> 52) & 0x7FF) as i32;
+    let ey = ((y >> 52) & 0x7FF) as i32;
+    let a_lo = ma & 0xFFFF_FFFF;
+    let a_hi = ma >> 32;
+    let b_lo = mb & 0xFFFF_FFFF;
+    let b_hi = mb >> 32;
+    let p0 = a_lo * b_lo;
+    let p1 = a_lo * b_hi;
+    let p2 = a_hi * b_lo;
+    let p3 = a_hi * b_hi;
+    let mid = (p0 >> 32) + (p1 & 0xFFFF_FFFF) + (p2 & 0xFFFF_FFFF);
+    let prod_lo = (p0 & 0xFFFF_FFFF) | (mid << 32);
+    let prod_hi = p3 + (p1 >> 32) + (p2 >> 32) + (mid >> 32);
+    let top106 = (prod_hi >> 41) as u32;
+    let biased = ex + ey - 1023 + top106 as i32;
+    if (biased - 1) as u32 > 2044 {
+        return None;
+    }
+    let sh = 52 + top106;
+    let rsh = 12 - top106;
+    let k = (prod_hi << rsh) | (prod_lo >> sh);
+    let rem_s = prod_lo << rsh;
+    let inexact = rem_s != 0;
+    let sign = (x ^ y) & 0x8000_0000_0000_0000;
+    let up = if rm == 0 {
+        rem_s > 0x8000_0000_0000_0000
+            || (rem_s == 0x8000_0000_0000_0000 && (k & 1) != 0)
+    } else {
+        inexact && ((rm == 2 && sign == 0) || (rm == 3 && sign != 0))
+    };
+    let bits = sign | ((((biased - 1) as u64) << 52) + k + u64::from(up));
+    Some((bits, inexact))
+}
+
+/// Pure 64-bit integer double-precision fast divide for normal operands (ZERO host FP,
+/// zero `u128` libcalls). Computes the exact 54-bit quotient + sticky remainder in two
+/// 64-bit divisions (`27 + 26 = 53` quotient bits after the leading `1`).
+#[inline]
+fn div_d_fast(x: u64, y: u64, rm: u32) -> Option<(u64, bool)> {
+    let ma = (x & 0xF_FFFF_FFFF_FFFF) | (1u64 << 52);
+    let mb = (y & 0xF_FFFF_FFFF_FFFF) | (1u64 << 52);
+    let lt = u32::from(ma < mb);
+    let ex = ((x >> 52) & 0x7FF) as i32;
+    let ey = ((y >> 52) & 0x7FF) as i32;
+    let biased = ex - ey + 1023 - lt as i32;
+    if (biased - 1) as u32 > 2044 {
+        return None;
+    }
+    let mut r = (ma << lt) - mb;
+    let mb_hi = (mb >> 21) + 1;
+    let mut q_hi = (r << 6) / mb_hi;
+    r = (r << 27).wrapping_sub(q_hi.wrapping_mul(mb));
+    if r >= mb {
+        r -= mb;
+        q_hi += 1;
+    }
+    let mut q_lo = (r << 5) / mb_hi;
+    r = (r << 26).wrapping_sub(q_lo.wrapping_mul(mb));
+    if r >= mb {
+        r -= mb;
+        q_lo += 1;
+    }
+    let q = (1u64 << 53) | (q_hi << 26) | q_lo;
+    let k = q >> 1;
+    let half = (q & 1) != 0;
+    let sticky = r != 0;
+    let inexact = half | sticky;
+    let sign = (x ^ y) & 0x8000_0000_0000_0000;
+    let up = if rm == 0 {
+        half & (sticky | ((k & 1) != 0))
+    } else {
+        inexact && ((rm == 2 && sign == 0) || (rm == 3 && sign != 0))
+    };
+    let bits = sign | ((((biased - 1) as u64) << 52) + k + u64::from(up));
+    Some((bits, inexact))
 }
 
 #[inline]
@@ -3731,6 +3936,122 @@ mod tests {
                                 assert!(!ok_burst, "burst failed to bail on inexact trap v={v} rm={rm}");
                             }
                         }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn double_fast_paths_match_exec_op_slow_exhaustively() {
+        let edge_vals: &[u64] = &[
+            0x0000_0000_0000_0000, // +0
+            0x8000_0000_0000_0000, // -0
+            0x0000_0000_0000_0001, // smallest subnorm
+            0x000F_FFFF_FFFF_FFFF, // largest subnorm
+            0x0010_0000_0000_0000, // smallest normal
+            0x0010_0000_0000_0001,
+            0x3FF0_0000_0000_0000, // 1.0
+            0xBFF0_0000_0000_0000, // -1.0
+            0x3FF0_0000_0000_0001, // 1 + 2^-52
+            0x3FEF_FFFF_FFFF_FFFF, // 1 - 2^-53
+            0x3FE0_0000_0000_0000, // 0.5
+            0x3FD5_5555_5555_5555, // 1/3
+            0x3FF8_0000_0000_0000, // 1.5
+            0x4330_0000_0000_0000, // 2^52
+            0x4330_0000_0000_0001, // 2^52 + 1
+            0x3CA0_0000_0000_0000, // 2^-53
+            0x3C90_0000_0000_0000, // 2^-54
+            0x3C80_0000_0000_0001, // 2^-55 + eps
+            0x7FEF_FFFF_FFFF_FFFF, // max normal
+            0xFFEF_FFFF_FFFF_FFFF, // -max normal
+            0x7FD0_0000_0000_0000, // near-overflow boundary
+            0x7FF0_0000_0000_0000, // +Inf
+            0xFFF0_0000_0000_0000, // -Inf
+            QNAN_D,                // qNaN
+            0x7FF8_0000_0000_0001, // sNaN
+        ];
+        // Test all edge_vals pairs across ADD.D, SUB.D, MUL.D, DIV.D and all 4 rounding modes + FS/enables!
+        for &funct in &[ADD, SUB, MUL, DIV] {
+            let word = enc(D, 4, 2, 6, funct);
+            for rm in 0u32..4 {
+                for extra in [0u32, FCSR_FS, EXC_INEXACT << ENABLES_SHIFT] {
+                    let fcsr = rm | extra;
+                    for &a in edge_vals {
+                        for &b in edge_vals {
+                            let mut fast = Fpu::new();
+                            let mut slow = Fpu::new();
+                            fast.ctc1(31, fcsr);
+                            slow.ctc1(31, fcsr);
+                            fast.write_f64(2, a, true);
+                            fast.write_f64(4, b, true);
+                            slow.write_f64(2, a, true);
+                            slow.write_f64(4, b, true);
+
+                            let ok = fast.exec_op_burst(word, true);
+                            let slow_res = slow.exec_op_slow(word, true);
+                            match slow_res {
+                                Ok(()) => {
+                                    assert!(ok, "burst bailed unexpectedly funct={funct} rm={rm} a={a:#x} b={b:#x}");
+                                    assert_eq!(
+                                        fast.read_f64(6, true),
+                                        slow.read_f64(6, true),
+                                        "bits mismatch funct={funct} rm={rm} fcsr={fcsr:#x} a={a:#x} b={b:#x}"
+                                    );
+                                    assert_eq!(
+                                        fast.fcsr, slow.fcsr,
+                                        "fcsr mismatch funct={funct} rm={rm} fcsr={fcsr:#x} a={a:#x} b={b:#x}"
+                                    );
+                                }
+                                Err(_) => {
+                                    assert!(!ok, "burst failed to bail on trap funct={funct} rm={rm} a={a:#x} b={b:#x}");
+                                    assert_eq!(fast.fcsr, fcsr, "burst mutated fcsr on trap");
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Randomized stress across exponent differences (0..70), boundary significands, and all 4 rounding modes!
+        let mut rng = Rng(0xDEAD_BEEF_CAFE_BABEu64);
+        for &funct in &[ADD, SUB, MUL, DIV] {
+            let word = enc(D, 4, 2, 6, funct);
+            for rm in 0u32..4 {
+                for _ in 0..4000 {
+                    let a = rng.f64_in(-20, 20);
+                    let b = if (rng.next() & 3) == 0 {
+                        // Force close exponents (including d=0,1,2,52,53,58,59,60) and boundary mantissas!
+                        let ea = ((a >> 52) & 0x7FF) as i32 - 1023;
+                        let delta = ((rng.next() % 130) as i32) - 65;
+                        let eb = (ea + delta).clamp(-1022, 1023);
+                        let sign = rng.next() >> 63;
+                        let frac = match rng.next() & 7 {
+                            0 => 0,
+                            1 => 0xF_FFFF_FFFF_FFFF,
+                            2 => 1,
+                            _ => rng.next() & 0xF_FFFF_FFFF_FFFF,
+                        };
+                        (sign << 63) | (((eb + 1023) as u64) << 52) | frac
+                    } else {
+                        rng.f64_in(-20, 20)
+                    };
+                    let mut fast = Fpu::new();
+                    let mut slow = Fpu::new();
+                    fast.ctc1(31, rm);
+                    slow.ctc1(31, rm);
+                    fast.write_f64(2, a, true);
+                    fast.write_f64(4, b, true);
+                    slow.write_f64(2, a, true);
+                    slow.write_f64(4, b, true);
+
+                    let ok = fast.exec_op_burst(word, true);
+                    let slow_res = slow.exec_op_slow(word, true);
+                    assert_eq!(ok, slow_res.is_ok(), "ok mismatch funct={funct} rm={rm} a={a:#x} b={b:#x}");
+                    if ok {
+                        assert_eq!(fast.read_f64(6, true), slow.read_f64(6, true), "bits funct={funct} rm={rm} a={a:#x} b={b:#x}");
+                        assert_eq!(fast.fcsr, slow.fcsr, "fcsr funct={funct} rm={rm} a={a:#x} b={b:#x}");
                     }
                 }
             }

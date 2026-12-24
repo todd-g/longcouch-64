@@ -40,7 +40,61 @@ mod tmem;
 
 pub use parallel::{RdpHostQueue, RdpWorker, MAX_BATCH_ROWS, STRIP_ROWS, STRIP_SHIFT};
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+
+fn zero_tmem() -> &'static Arc<[u16; 2048]> {
+    static ZERO: OnceLock<Arc<[u16; 2048]>> = OnceLock::new();
+    ZERO.get_or_init(|| Arc::new([0u16; 2048]))
+}
+
+#[inline]
+fn all_ff(slice: &[u8]) -> bool {
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        use core::arch::wasm32::*;
+        let (chunks, rem) = slice.as_chunks::<64>();
+        for c in chunks {
+            let p = c.as_ptr();
+            // SAFETY: `c` is 64 contiguous readable bytes; Wasm `v128.load` accepts any alignment.
+            unsafe {
+                let a = v128_load(p.cast::<v128>());
+                let b = v128_load(p.add(16).cast::<v128>());
+                let c2 = v128_load(p.add(32).cast::<v128>());
+                let d = v128_load(p.add(48).cast::<v128>());
+                let combined = v128_and(v128_and(a, b), v128_and(c2, d));
+                if !u8x16_all_true(u8x16_eq(combined, u8x16_splat(0xff))) {
+                    return false;
+                }
+            }
+        }
+        rem.iter().all(|&b| b == 0xff)
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    {
+        let (blocks, rem) = slice.as_chunks::<64>();
+        for block in blocks {
+            let (words, _) = block.as_chunks::<8>();
+            let w = u64::from_ne_bytes(words[0])
+                & u64::from_ne_bytes(words[1])
+                & u64::from_ne_bytes(words[2])
+                & u64::from_ne_bytes(words[3])
+                & u64::from_ne_bytes(words[4])
+                & u64::from_ne_bytes(words[5])
+                & u64::from_ne_bytes(words[6])
+                & u64::from_ne_bytes(words[7]);
+            if w != u64::MAX {
+                return false;
+            }
+        }
+        let (words, tail) = rem.as_chunks::<8>();
+        for w in words {
+            if u64::from_ne_bytes(*w) != u64::MAX {
+                return false;
+            }
+        }
+        tail.iter().all(|&b| b == 0xff)
+    }
+}
 
 /// DPC registers (physical addresses).
 pub const START: u32 = 0x0410_0000;
@@ -381,6 +435,14 @@ impl Hidden {
         }
     }
 
+    /// Copy `src` into `self`, reusing `pages` and `hashes` Vec allocations.
+    pub(crate) fn restore_from(&mut self, src: &Hidden) {
+        self.pages.clear();
+        self.pages.extend(src.pages.iter().cloned());
+        self.hashes.clear();
+        self.hashes.extend(src.hashes.iter().cloned());
+    }
+
     /// Copy `src.len()` unpacked hidden-bit bytes (values `0..=3`) into `Hidden` starting at `base_word`,
     /// keeping untouched default pages (`None`, all 3s) sparse.
     pub(crate) fn copy_in(&mut self, base_word: usize, src: &[u8]) {
@@ -459,6 +521,8 @@ pub(crate) struct RdpScratch {
     pub(crate) cache_flags: u8,
     /// Bitmask of decoded `Ctx::tiles[0..8]` entries currently in sync with `RdpState`.
     pub(crate) tiles_valid: u8,
+    /// True when `Ctx::tlut_rgba16` and `Ctx::tlut_pal_uniform` match `RdpState::tmem[0x400..0x800]`.
+    pub(crate) tlut_valid: bool,
 }
 
 impl RdpScratch {
@@ -474,9 +538,15 @@ impl RdpScratch {
     }
 
     #[inline(always)]
+    pub(crate) fn invalidate_tmem(&mut self) {
+        self.tlut_valid = false;
+    }
+
+    #[inline(always)]
     pub(crate) fn invalidate_all(&mut self) {
         self.cache_flags = 0;
         self.tiles_valid = 0;
+        self.tlut_valid = false;
     }
 }
 
@@ -525,7 +595,8 @@ pub struct RdpState {
     /// Primitives drawn since power-on; seeds the noise hash (LLP 0004 D5).
     pub(crate) prims: u32,
     /// TMEM in parallel-rdp's layout: 2048 16-bit words, entry `p` holding logical word `p ^ 1`.
-    pub(crate) tmem: Box<[u16; 2048]>,
+    /// Copy-on-write `Arc` makes rollback snapshots O(1) when TMEM is unmodified.
+    pub(crate) tmem: Arc<[u16; 2048]>,
     pub(crate) hidden: Hidden,
     pub(crate) scratch: RdpScratch,
 }
@@ -575,10 +646,36 @@ impl RdpState {
             tiles: [0; 8],
             tile_sizes: [0; 8],
             prims: 0,
-            tmem: Box::new([0; 2048]),
+            tmem: Arc::clone(zero_tmem()),
             hidden: Hidden::default(),
             scratch: RdpScratch::default(),
         }
+    }
+
+    /// Restore all architectural RDP state from `src` in-place while keeping `self.scratch`
+    /// heap buffers (`SpanScratch`, `CtxCache`, `cmd_buf`) allocated across rollbacks.
+    pub(crate) fn restore_from(&mut self, src: &RdpState) {
+        self.other_modes = src.other_modes;
+        self.combine = src.combine;
+        self.scissor = src.scissor;
+        self.prim = src.prim;
+        self.env = src.env;
+        self.fog = src.fog;
+        self.blend = src.blend;
+        self.fill = src.fill;
+        self.prim_depth = src.prim_depth;
+        self.mask_image = src.mask_image;
+        self.convert = src.convert;
+        self.key_gb = src.key_gb;
+        self.key_r = src.key_r;
+        self.tex_image = src.tex_image;
+        self.color_image = src.color_image;
+        self.tiles = src.tiles;
+        self.tile_sizes = src.tile_sizes;
+        self.prims = src.prims;
+        self.tmem = Arc::clone(&src.tmem);
+        self.hidden.restore_from(&src.hidden);
+        self.scratch.invalidate_all();
     }
 
     /// A partial command held between deliveries is well formed: shorter than its command, a
@@ -786,64 +883,56 @@ impl RdpState {
         Ok(())
     }
 
-    /// The saved form: [`STATE_BYTES`] bytes.
-    pub fn to_bytes(&self) -> Vec<u8> {
-        let mut b = Vec::with_capacity(STATE_BYTES);
-        self.write_fixed(&mut b);
-        let mut packed = vec![0xffu8; HIDDEN_BYTES];
+    /// Write [`STATE_BYTES`] directly into `out` with zero temporary heap allocations.
+    #[inline(never)]
+    pub fn write_bytes(&self, out: &mut [u8]) {
+        assert_eq!(out.len(), STATE_BYTES);
+        self.write_fixed_slice(&mut out[..FIXED_BYTES]);
+        let packed = &mut out[FIXED_BYTES..];
+        packed.fill(0xff);
         for (i, page) in self.hidden.pages.iter().enumerate() {
             if let Some(p) = page {
-                for (k, q) in p.chunks_exact(4).enumerate() {
-                    packed[i * HPAGE / 4 + k] = q[0] << 6 | q[1] << 4 | q[2] << 2 | q[3];
+                let dst = &mut packed[i * (HPAGE / 4)..(i + 1) * (HPAGE / 4)];
+                for (out_b, q) in dst.iter_mut().zip(p.chunks_exact(4)) {
+                    *out_b = q[0] << 6 | q[1] << 4 | q[2] << 2 | q[3];
                 }
             }
         }
-        b.extend_from_slice(&packed);
+    }
+
+    /// The saved form: [`STATE_BYTES`] bytes.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut b = vec![0u8; STATE_BYTES];
+        self.write_bytes(&mut b);
         b
     }
 
-    fn write_fixed(&self, b: &mut Vec<u8>) {
-        b.push(VERSION);
-        b.extend_from_slice(&[0; 7]);
-        for v in [
-            self.other_modes,
-            self.combine,
-            self.scissor,
-            self.prim,
-        ] {
-            b.extend_from_slice(&v.to_be_bytes());
-        }
-        for v in [
-            self.env,
-            self.fog,
-            self.blend,
-            self.fill,
-            self.prim_depth,
-            self.mask_image,
-        ] {
-            b.extend_from_slice(&v.to_be_bytes());
-        }
-        for v in [
-            self.convert,
-            self.key_gb,
-            self.key_r,
-            self.tex_image,
-            self.color_image,
-        ] {
-            b.extend_from_slice(&v.to_be_bytes());
-        }
-        for v in self.tiles.iter().chain(self.tile_sizes.iter()) {
-            b.extend_from_slice(&v.to_be_bytes());
-        }
-        b.extend_from_slice(&self.prims.to_be_bytes());
-        b.extend_from_slice(&[0; 4]);
-        debug_assert_eq!(b.len(), FIXED_BYTES - 4096);
-        for v in self.tmem.iter() {
-            b.extend_from_slice(&v.to_be_bytes());
-        }
+    #[inline(never)]
+    fn write_fixed_slice(&self, out: &mut [u8]) {
+        debug_assert_eq!(out.len(), FIXED_BYTES);
+        out[0] = VERSION;
+        out[1..8].fill(0);
+        crate::checkpoint::write_be_u64s(
+            &mut out[8..40],
+            &[self.other_modes, self.combine, self.scissor, self.prim],
+        );
+        crate::checkpoint::write_be_u32s(
+            &mut out[40..64],
+            &[self.env, self.fog, self.blend, self.fill, self.prim_depth, self.mask_image],
+        );
+        crate::checkpoint::write_be_u64s(
+            &mut out[64..104],
+            &[self.convert, self.key_gb, self.key_r, self.tex_image, self.color_image],
+        );
+        crate::checkpoint::write_be_u64s(&mut out[104..168], &self.tiles);
+        crate::checkpoint::write_be_u64s(&mut out[168..232], &self.tile_sizes);
+        out[232..236].copy_from_slice(&self.prims.to_be_bytes());
+        out[236..240].fill(0);
+        crate::checkpoint::write_be_u16s(&mut out[240..FIXED_BYTES], &self.tmem[..]);
     }
 
     /// Decode [`RdpState::to_bytes`]; `None` unless it is exactly that form.
+    #[inline(never)]
     pub fn from_bytes(bytes: &[u8], ram_len: usize) -> Option<Self> {
         if bytes.len() != STATE_BYTES || bytes[0] != VERSION || bytes[1..8] != [0; 7] || ram_len > crate::EXPANDED_RDRAM_SIZE {
             return None;
@@ -866,26 +955,50 @@ impl RdpState {
         s.key_r = u64_at(80);
         s.tex_image = u64_at(88);
         s.color_image = u64_at(96);
-        for i in 0..8 {
-            s.tiles[i] = u64_at(104 + 8 * i);
-            s.tile_sizes[i] = u64_at(168 + 8 * i);
-        }
+        crate::checkpoint::read_be_u64s(&bytes[104..168], &mut s.tiles);
+        crate::checkpoint::read_be_u64s(&bytes[168..232], &mut s.tile_sizes);
         s.prims = u32_at(232);
         if u32_at(236) != 0 || s.mask_image >> 24 != 0 || s.tile_sizes.iter().any(|&v| v >> 48 != 0) {
             return None;
         }
-        for (i, v) in s.tmem.iter_mut().enumerate() {
-            *v = u16::from_be_bytes([bytes[240 + 2 * i], bytes[241 + 2 * i]]);
+        let tmem_bytes = &bytes[240..FIXED_BYTES];
+        if !crate::memory_digest::blank(tmem_bytes.try_into().unwrap()) {
+            let tm = Arc::make_mut(&mut s.tmem);
+            crate::checkpoint::read_be_u16s(tmem_bytes, &mut tm[..]);
         }
         let hidden = &bytes[FIXED_BYTES..];
+        let active_bytes = ram_len / 8;
         // Words past the end of RDRAM keep their power-on value.
-        if hidden[ram_len / 8..].iter().any(|&p| p != 0xff) {
+        if !all_ff(&hidden[active_bytes..]) {
             return None;
         }
-        for (i, &p) in hidden.iter().enumerate() {
-            if p != 0xff {
-                for k in 0..4 {
-                    s.hidden.set(i * 4 + k, (p >> (6 - 2 * k)) & 3);
+        const PACKED_PAGE: usize = HPAGE / 4;
+        let mut chunks = hidden[..active_bytes].chunks_exact(PACKED_PAGE);
+        for (page, chunk) in (&mut chunks).enumerate() {
+            if !all_ff(chunk) {
+                let dst = s.hidden.page_mut(page);
+                for (k, &p) in chunk.iter().enumerate() {
+                    if p != 0xff {
+                        let base = k * 4;
+                        dst[base] = (p >> 6) & 3;
+                        dst[base + 1] = (p >> 4) & 3;
+                        dst[base + 2] = (p >> 2) & 3;
+                        dst[base + 3] = p & 3;
+                    }
+                }
+            }
+        }
+        let rem = chunks.remainder();
+        if !rem.is_empty() && !all_ff(rem) {
+            let page = active_bytes / PACKED_PAGE;
+            let dst = s.hidden.page_mut(page);
+            for (k, &p) in rem.iter().enumerate() {
+                if p != 0xff {
+                    let base = k * 4;
+                    dst[base] = (p >> 6) & 3;
+                    dst[base + 1] = (p >> 4) & 3;
+                    dst[base + 2] = (p >> 2) & 3;
+                    dst[base + 3] = p & 3;
                 }
             }
         }
@@ -893,9 +1006,10 @@ impl RdpState {
     }
 
     /// Fold the state into an FNV-1a hash. Equal states hash equal.
+    #[inline(never)]
     pub fn hash_into(&self, seed: u64) -> u64 {
-        let mut fixed = Vec::with_capacity(FIXED_BYTES);
-        self.write_fixed(&mut fixed);
+        let mut fixed = [0u8; FIXED_BYTES];
+        self.write_fixed_slice(&mut fixed);
         let mut h = crate::fnv(seed, &fixed);
         for i in 0..self.hidden.pages.len() {
             if let Some(p) = self.hidden.page(i) {
@@ -1686,7 +1800,7 @@ mod tests {
     #[test]
     fn state_round_trips_and_hashes() {
         let (mut s, _, _) = run_whole(&scene());
-        s.tmem[7] = 0x1234;
+        Arc::make_mut(&mut s.tmem)[7] = 0x1234;
         s.hidden.set(0x8_0001, 1);
         let b = s.to_bytes();
         assert_eq!(b.len(), STATE_BYTES);
@@ -1714,6 +1828,18 @@ mod tests {
         assert!(RdpState::from_bytes(&bad, RAM).is_none());
         assert!(RdpState::from_bytes(&bad, crate::EXPANDED_RDRAM_SIZE).is_some());
         assert!(RdpState::from_bytes(&b[1..], RAM).is_none());
+
+        // Non-4-KiB-multiple RDRAM size preserves hidden bits in the trailing partial page.
+        let partial_ram = 6144usize; // 3072 halfwords = 1 full HPAGE (2048) + 1024 trailing words
+        let mut sp = RdpState::new();
+        sp.hidden.set(HPAGE + 17, 1);
+        sp.hidden.set(HPAGE + 1023, 2);
+        let pb = sp.to_bytes();
+        let back_p = RdpState::from_bytes(&pb, partial_ram).unwrap();
+        assert_eq!(back_p, sp);
+        assert_eq!(back_p.hidden.get(HPAGE + 17), 1);
+        assert_eq!(back_p.hidden.get(HPAGE + 1023), 2);
+        assert_eq!(back_p.hidden.get(HPAGE + 1024), 3);
     }
 
     #[test]
@@ -1743,5 +1869,168 @@ mod tests {
         assert_eq!(h.get(7 + HPAGE + 13), 3);
         assert_eq!(h.get(HPAGE * 3 + 5), 1);
         assert!(!h.is_all_default(HPAGE * 3, 16));
+    }
+
+    #[test]
+    fn cached_tlut_invalidation_and_span_sampling_bit_exact() {
+        // Seed deterministic texture & two distinct palettes in RDRAM.
+        let mut ram = vec![0u8; RAM];
+        let tex_addr = 0x0010_0000usize;
+        let pal_a = 0x0011_0000usize;
+        let pal_b = 0x0012_0000usize;
+        let fb_addr = 0x0008_0000u32;
+        for i in 0..4096usize {
+            ram[tex_addr + i] = (i.wrapping_mul(37).wrapping_add(13) & 0xff) as u8;
+        }
+        for i in 0..256usize {
+            let ca = (((i * 3) & 31) << 11) | (((i * 5) & 31) << 6) | (((i * 7) & 31) << 1) | 1;
+            let cb = ((((255 - i) * 7) & 31) << 11)
+                | ((((255 - i) * 3) & 31) << 6)
+                | (((i * 11) & 31) << 1)
+                | 1;
+            ram[pal_a + i * 2..pal_a + i * 2 + 2].copy_from_slice(&(ca as u16).to_be_bytes());
+            ram[pal_b + i * 2..pal_b + i * 2 + 2].copy_from_slice(&(cb as u16).to_be_bytes());
+        }
+
+        let set_tile = |fmt: u32, size: u32, line: u32, tmem: u32, tile: u32, pal: u32, mt: u32, ms: u32| {
+            cmd(
+                0x3500_0000 | (fmt << 21) | (size << 19) | (line << 9) | tmem,
+                (tile << 24) | (pal << 20) | (mt << 14) | (ms << 4),
+            )
+        };
+        let load_tlut = |addr: u32, count: u32| -> [u64; 3] {
+            [
+                cmd(0x3d00_0000 | (2 << 19), addr),
+                set_tile(0, 0, 0, 0x100, 1, 0, 0, 0),
+                cmd(0x3000_0000, (1 << 24) | (((count - 1) << 2) << 12)),
+            ]
+        };
+        let draw_rect = |s0: u32, t0: u32, dsdx: u32, dtdy: u32| -> [u64; 2] {
+            [
+                cmd(0x2400_0000 | ((64 * 4) << 12) | (32 * 4), (4 * 4) << 12 | (4 * 4)),
+                ((u64::from((s0 << 16) | t0)) << 32) | u64::from((dsdx << 16) | dtdy),
+            ]
+        };
+
+        // 1. Run palette A, then reload palette B on the SAME RdpState (must invalidate TLUT cache).
+        let mut s_reused = RdpState::new();
+        let mut ram_reused = ram.clone();
+        let mut list = vec![
+            cmd(0x2d00_0000, ((320 * 4) << 12) | (240 * 4)),
+            cmd(0x3f00_0000 | (2 << 19) | 319, fb_addr),
+            cmd(0x3c_ff_ffff, 0xfffc_f279), // G_CC_DECALRGBA
+            cmd(0x2f00_a800, 0x0040_0000),  // 1-cycle bilerp + TLUT
+        ];
+        list.extend_from_slice(&load_tlut(pal_a as u32, 256));
+        list.push(cmd(0x3d00_0000 | (2 << 21) | (1 << 19) | 63, tex_addr as u32));
+        list.push(set_tile(2, 1, 8, 0, 0, 0, 5, 6));
+        list.push(cmd(0x3400_0000, ((63 << 2) << 12) | (31 << 2)));
+        list.push(cmd(0x3200_0000, ((63 << 2) << 12) | (31 << 2)));
+        list.extend_from_slice(&draw_rect(7, 13, 0x0390, 0x03b0));
+        // Overwrite upper TMEM with palette B and redraw the exact same rect.
+        list.extend_from_slice(&load_tlut(pal_b as u32, 256));
+        list.extend_from_slice(&draw_rect(7, 13, 0x0390, 0x03b0));
+        s_reused.run_list_slice(&mut ram_reused, &bytes(&list)).unwrap();
+
+        // Compare against a fresh RdpState that only ever loaded palette B.
+        let mut s_fresh = RdpState::new();
+        let mut ram_fresh = ram.clone();
+        let mut list_b = vec![
+            cmd(0x2d00_0000, ((320 * 4) << 12) | (240 * 4)),
+            cmd(0x3f00_0000 | (2 << 19) | 319, fb_addr),
+            cmd(0x3c_ff_ffff, 0xfffc_f279),
+            cmd(0x2f00_a800, 0x0040_0000),
+        ];
+        list_b.extend_from_slice(&load_tlut(pal_b as u32, 256));
+        list_b.push(cmd(0x3d00_0000 | (2 << 21) | (1 << 19) | 63, tex_addr as u32));
+        list_b.push(set_tile(2, 1, 8, 0, 0, 0, 5, 6));
+        list_b.push(cmd(0x3400_0000, ((63 << 2) << 12) | (31 << 2)));
+        list_b.push(cmd(0x3200_0000, ((63 << 2) << 12) | (31 << 2)));
+        list_b.extend_from_slice(&draw_rect(7, 13, 0x0390, 0x03b0));
+        s_fresh.run_list_slice(&mut ram_fresh, &bytes(&list_b)).unwrap();
+
+        let fb_off = fb_addr as usize;
+        assert_eq!(
+            &ram_reused[fb_off..fb_off + 320 * 40 * 2],
+            &ram_fresh[fb_off..fb_off + 320 * 40 * 2],
+            "reloaded TLUT must invalidate cached palette"
+        );
+
+        // 2. Verify `sample_span_rgba` matches `sample_texture` pixel-for-pixel across formats,
+        //    including uniform CI8, partial-bank uniform CI4, non-uniform TLUT, IA8, IA16, I8, RGBA32.
+        let mut tm = [0u16; 2048];
+        for i in 0..1024usize {
+            tm[i] = (i.wrapping_mul(0x9e37) ^ (i >> 3)) as u16;
+        }
+        // Bank 0 (entries 0..16): uniform; Bank 1 (entries 16..32): non-uniform; Banks 2..16: uniform.
+        for idx in 0..256usize {
+            let w = ((idx * 257) ^ 0x5a5a) as u16 | 1;
+            let base = 0x400 | (idx << 2);
+            tm[base] = w;
+            tm[base + 1] = if (16..32).contains(&idx) { w ^ 0x001e } else { w };
+            tm[base + 2] = w;
+            tm[base + 3] = w;
+        }
+        let mut ctx = raster::Ctx::default();
+        texture::refresh_tlut_rgba16(&tm, &mut ctx.tlut_rgba16, &mut ctx.tlut_pal_uniform);
+        assert_eq!(ctx.tlut_pal_uniform, 0xffff ^ (1 << 1));
+
+        let sts_const_t0: Vec<[i32; 2]> = (0..37).map(|k| [k * 23 - 100, 64]).collect();
+        let sts_const_tf: Vec<[i32; 2]> = (0..37).map(|k| [k * 19 + 5, 77]).collect();
+        let sts_diag: Vec<[i32; 2]> = (0..37).map(|k| [k * 29 - 50, k * 17 + 11]).collect();
+        let mut st_work = [[0i32; 2]; 37];
+        let mut got = [[0i32; 4]; 37];
+
+        for &(fmt, size, tlut, pal) in &[
+            (0u8, 2u8, false, 0u32), // RGBA16
+            (0, 3, false, 0),        // RGBA32
+            (3, 1, false, 0),        // IA8
+            (3, 2, false, 0),        // IA16
+            (4, 1, false, 0),        // I8
+            (2, 0, true, 0),         // CI4 bank 0 (uniform)
+            (2, 0, true, 1),         // CI4 bank 1 (non-uniform fallback)
+            (2, 1, true, 0),         // CI8 (non-uniform because bank 1 differs)
+        ] {
+            let raw = set_tile(u32::from(fmt), u32::from(size), 8, 0, 0, pal, 5, 5);
+            let tile = texture::Tile::new(raw, ((31 << 2) << 12) | ((31 << 2) << 36));
+            ctx.tlut = tlut;
+            ctx.tlut_type = false;
+            ctx.mid_texel = true;
+            for sample_quad in [false, true] {
+                ctx.sample_quad = sample_quad;
+                for sts in [&sts_const_t0, &sts_const_tf, &sts_diag] {
+                    texture::sample_span_rgba(&ctx, &tile, &tm, sts, &mut st_work, &mut got);
+                    for (k, &st) in sts.iter().enumerate() {
+                        let want = texture::sample_texture(&ctx, &tile, &tm, st, false, true, [0; 4]);
+                        assert_eq!(
+                            got[k], want,
+                            "mismatch fmt={fmt} size={size} tlut={tlut} pal={pal} quad={sample_quad} k={k}"
+                        );
+                    }
+                }
+            }
+        }
+        // Make all 16 banks uniform and verify CI8 uniform cached LUT path matches reference.
+        for idx in 16..32usize {
+            let base = 0x400 | (idx << 2);
+            tm[base + 1] = tm[base];
+        }
+        texture::refresh_tlut_rgba16(&tm, &mut ctx.tlut_rgba16, &mut ctx.tlut_pal_uniform);
+        assert_eq!(ctx.tlut_pal_uniform, 0xffff);
+        let tile_ci8 = texture::Tile::new(
+            set_tile(2, 1, 8, 0, 0, 0, 5, 5),
+            ((31 << 2) << 12) | ((31 << 2) << 36),
+        );
+        ctx.tlut = true;
+        for sample_quad in [false, true] {
+            ctx.sample_quad = sample_quad;
+            for sts in [&sts_const_t0, &sts_const_tf, &sts_diag] {
+                texture::sample_span_rgba(&ctx, &tile_ci8, &tm, sts, &mut st_work, &mut got);
+                for (k, &st) in sts.iter().enumerate() {
+                    let want = texture::sample_texture(&ctx, &tile_ci8, &tm, st, false, true, [0; 4]);
+                    assert_eq!(got[k], want, "CI8 uniform mismatch quad={sample_quad} k={k}");
+                }
+            }
+        }
     }
 }

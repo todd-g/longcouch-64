@@ -1,2 +1,9 @@
 [target.wasm32-unknown-unknown]
-rustflags = ["-C", "target-feature=+simd128", "-C", "link-arg=--export-table", "-C", "link-arg=--growable-table"]
+rustflags = [
+  "-C", "panic=abort",
+  "-C", "target-feature=+simd128,+bulk-memory,+nontrapping-fptoint,+sign-ext,+mutable-globals",
+  "-C", "link-arg=--export-table",
+  "-C", "link-arg=--growable-table",
+  "-C", "link-arg=--strip-debug",
+  "-C", "link-arg=--compress-relocations",
+]

@@ -394,6 +394,19 @@ pub unsafe extern "C" fn oc_latch_four(m: *mut Machine, a: u32, b: u32, c: u32, 
     i32::from(!unsafe { &mut *m }.latch_four(pads))
 }
 
+/// Why the machine is halted: field 0 kind, 1 program counter, 2 detail,
+/// 3 RSP fault (see `Machine::fault_words`). Zero for other fields.
+/// # Safety
+/// `m` must be a live handle.
+#[no_mangle]
+pub unsafe extern "C" fn oc_fault(m: *const Machine, field: u32) -> u64 {
+    unsafe { &*m }
+        .fault_words()
+        .get(field as usize)
+        .copied()
+        .unwrap_or(0)
+}
+
 /// RAM capacity in bytes, including any expansion.
 /// # Safety
 /// `m` must be a live handle.

@@ -23,7 +23,12 @@ import {
   type ParallelRdpHostExports,
   type RustRdpPool,
 } from './rust-rdp-pool.mts';
-import type { WebGl2RdpQualityTier, WebGl2RdpRenderer } from './rust-rdp-webgl2.mts';
+import {
+  isBuiltinWebGl2RdpRenderer,
+  type ViMeta,
+  type WebGl2RdpQualityTier,
+  type WebGl2RdpRenderer,
+} from './rust-rdp-webgl2.mts';
 
 const N64_SYSTEM = 'n64';
 const N64_TICK_RATE_HZ = 60;
@@ -31,6 +36,7 @@ const N64_PORTS = 4;
 const CHECKPOINT_VERSION = 1;
 const N64_AXIS_MAX = 83;
 const C_AXIS_THRESHOLD = 32;
+const MAX_ROLLBACK_MAX = 4096;
 
 /** Exports provided by cpu compiled to wasm32-unknown-unknown. */
 export interface RustN64WasmExports {
@@ -65,6 +71,7 @@ export interface RustN64WasmExports {
   oc_write_checkpoint_sized(m: number, ptr: number, len: number): number;
   oc_restore_checkpoint_sized(m: number, ptr: number, len: number): number;
   oc_unsupported?(m: number): bigint;
+  oc_fault?(m: number, field: number): bigint;
   readonly __indirect_function_table?: WebAssembly.Table;
   oc_rsp_jit_helper?(rsp: number, instr: number): void;
   oc_rsp_jit_pending_hash?(m: number): bigint;
@@ -267,6 +274,7 @@ function clampAxis(value: number): number {
  * Matches DEFAULT_N64_KEYMAP in web/static/shared.js and kn_write_controller.
  */
 export function padInputToN64Word(pad: PadInput): number {
+  if (pad === ZERO_INPUT) return 0;
   const b = pad.buttons | 0;
   let n64 = 0;
   if (b & (1 << 0)) n64 |= 0x8000; // A (JOYPAD_B)
@@ -288,10 +296,6 @@ export function padInputToN64Word(pad: PadInput): number {
   // LongCouch ly is +down/-up (RetroArch convention); N64 hardware stick Y is +up/-down.
   const y = clampAxis(-pad.ly);
   return ((n64 << 16) | ((x & 0xff) << 8) | (y & 0xff)) >>> 0;
-}
-
-function samePad(a: PadInput, b: PadInput): boolean {
-  return a.buttons === b.buttons && a.lx === b.lx && a.ly === b.ly && a.cx === b.cx && a.cy === b.cy;
 }
 
 function clonePad(p: PadInput): PadInput {
@@ -366,7 +370,9 @@ export async function openRustN64Machine(options: RustN64OpenOptions): Promise<R
   const build = options.build ?? 'n64-open-console-rust';
 
   if (!Number.isInteger(delay) || delay < 0) throw new RangeError('Invalid input delay');
-  if (!Number.isInteger(rollbackMax) || rollbackMax < 1) throw new RangeError('Invalid rollbackMax');
+  if (!Number.isInteger(rollbackMax) || rollbackMax < 1 || rollbackMax > MAX_ROLLBACK_MAX) {
+    throw new RangeError('Invalid rollbackMax');
+  }
   if (!Number.isInteger(hashInterval) || hashInterval < 1) throw new RangeError('Invalid hashInterval');
   if (!activeSlots.includes(localSlot)) throw new RangeError('localSlot must be in activeSlots');
 
@@ -488,17 +494,66 @@ export async function openRustN64Machine(options: RustN64OpenOptions): Promise<R
   let failedRollbacks = 0;
   let pendingRollback = -1;
 
-  // Per-slot confirmed inputs keyed by *applyFrame* (sourceFrame + delay).
-  const confirmedInputs = new Map<Slot, Map<number, PadInput>>();
-  const latestConfirmed = new Map<Slot, { frame: number; pad: PadInput }>();
-  for (const s of activeSlots) confirmedInputs.set(s, new Map());
+  // Per-slot confirmed inputs keyed by *applyFrame* (sourceFrame + delay),
+  // stored in fixed 4-slot arrays for O(1) indexing and zero wrapper-object churn.
+  // Frame-number arrays use Float64Array so high imported frames (>= 2^31) never truncate.
+  const confirmedBySlot: (Map<number, PadInput> | null)[] = [null, null, null, null];
+  const latestConfirmedFrame = new Float64Array(4).fill(-1);
+  const latestConfirmedPad: (PadInput | null)[] = [null, null, null, null];
+  const confirmedWatermark = new Float64Array(4).fill(delay);
+  for (const s of activeSlots) confirmedBySlot[s] = new Map();
+  const slotActive0 = confirmedBySlot[0] !== null;
+  const slotActive1 = confirmedBySlot[1] !== null;
+  const slotActive2 = confirmedBySlot[2] !== null;
+  const slotActive3 = confirmedBySlot[3] !== null;
 
-  // Inputs actually executed on each simulated frame, for misprediction checks.
-  const executedInputs = new Map<number, [PadInput, PadInput, PadInput, PadInput]>();
+  // Fixed-size zero-GC ring buffer of executed 4-slot inputs for misprediction detection
+  // (replaces per-frame 4-tuple allocations and Map churn). Capacity strictly exceeds the
+  // retention pruning threshold (rollbackMax + 32) so entries never silently wrap before pruning.
+  let execRingCap = 64;
+  while (execRingCap <= rollbackMax + 32) execRingCap <<= 1;
+  const execRingMask = execRingCap - 1;
+  const execFrameTags = new Float64Array(execRingCap).fill(-1);
+  const execPads = new Int32Array(execRingCap * 20);
+  let execCount = 0;
 
   // Bounded snapshot ring keyed by pre-step frame number.
   const snapRing = new Map<number, number>();
   let lastSnapFrame = -1;
+
+  // Hoisted Wasm export refs & cached memory views to minimize per-frame boundary & GC overhead.
+  const digestFn = exports.oc_sync_digest ?? exports.oc_digest;
+  const setSkipViFn = exports.oc_set_skip_vi ?? null;
+  const viMetaFn = exports.oc_vi_meta ?? null;
+  const audioFramesFn = exports.oc_audio_frames ?? null;
+  const audioRateFn = exports.oc_audio_rate ?? null;
+  const audioPtrFn = exports.oc_audio_ptr ?? null;
+  const reuseViMeta = gpuRenderer !== null && isBuiltinWebGl2RdpRenderer(gpuRenderer);
+  let lastSkipVi = -1;
+  let cachedWasmBuf: ArrayBuffer | null = null;
+  let cachedWasmU8: Uint8Array | null = null;
+  let cachedRamViewBuf: ArrayBuffer | null = null;
+  let cachedRamViewBase = -1;
+  let cachedRamView: DataView | null = null;
+  const reusableViMeta: ViMeta = {
+    origin: 0,
+    width: 0,
+    ctrl: 0,
+    hVideo: 0,
+    vVideo: 0,
+    xScale: 0,
+    yScale: 0,
+  };
+  const defaultGpuSurface = Object.freeze({ width: 640, height: 480 });
+
+  function getWasmU8(): Uint8Array {
+    const buf = exports.memory.buffer;
+    if (buf !== cachedWasmBuf) {
+      cachedWasmBuf = buf;
+      cachedWasmU8 = new Uint8Array(buf);
+    }
+    return cachedWasmU8!;
+  }
 
   function ensureOpen(): void {
     if (closed) throw new Error('Rust N64 machine is closed');
@@ -524,22 +579,40 @@ export async function openRustN64Machine(options: RustN64OpenOptions): Promise<R
 
     // Evict snapshots older than rollbackMax frames behind current head.
     const keepFrom = Math.max(0, Math.max(frame, f) - rollbackMax);
-    for (const [savedFrame, savedPtr] of snapRing) {
-      if (savedFrame < keepFrom) {
-        freeSnap(savedPtr);
-        snapRing.delete(savedFrame);
-        if (lastSnapFrame === savedFrame) lastSnapFrame = -1;
+    if (keepFrom > 0 && snapRing.size > rollbackMax + 1) {
+      const oldest = keepFrom - 1;
+      const oldPtr = snapRing.get(oldest);
+      if (oldPtr !== undefined) {
+        freeSnap(oldPtr);
+        snapRing.delete(oldest);
+        if (lastSnapFrame === oldest) lastSnapFrame = -1;
+      }
+      if (snapRing.size > rollbackMax + 1) {
+        for (const [savedFrame, savedPtr] of snapRing) {
+          if (savedFrame < keepFrom) {
+            freeSnap(savedPtr);
+            snapRing.delete(savedFrame);
+            if (lastSnapFrame === savedFrame) lastSnapFrame = -1;
+          }
+        }
       }
     }
   }
 
   function resolvePad(slot: Slot, targetFrame: number): PadInput {
-    const slotMap = confirmedInputs.get(slot);
-    const exact = slotMap?.get(targetFrame);
-    if (exact) return exact;
+    if (typeof slot !== 'number' || (slot | 0) !== slot || slot < 0 || slot > 3) return ZERO_INPUT;
+    const slotMap = confirmedBySlot[slot];
+    if (!slotMap) return ZERO_INPUT;
+    const exact = slotMap.get(targetFrame);
+    if (exact !== undefined) return exact;
     if (targetFrame < delay) return ZERO_INPUT;
-    // Predict remote input by repeating the newest confirmed sample <= targetFrame.
-    if (slotMap && slotMap.size > 0) {
+    // O(1) prediction fast path when newest confirmed input precedes targetFrame.
+    const latestF = latestConfirmedFrame[slot];
+    if (latestF >= 0 && latestF < targetFrame) {
+      return latestConfirmedPad[slot] ?? ZERO_INPUT;
+    }
+    // Predict remote input by repeating the newest confirmed sample < targetFrame.
+    if (slotMap.size > 0) {
       let bestFrame = -1;
       let bestPad: PadInput = ZERO_INPUT;
       for (const [k, v] of slotMap) {
@@ -554,24 +627,54 @@ export async function openRustN64Machine(options: RustN64OpenOptions): Promise<R
   }
 
   function feedConfirmed(slot: Slot, sourceFrame: number, pad: PadInput): void {
-    const slotMap = confirmedInputs.get(slot);
+    if (typeof slot !== 'number' || (slot | 0) !== slot || slot < 0 || slot > 3) return;
+    const slotMap = confirmedBySlot[slot];
     if (!slotMap) return;
     const applyFrame = sourceFrame + delay;
-    const copy = clonePad(pad);
-    slotMap.set(applyFrame, copy);
-    const latest = latestConfirmed.get(slot);
-    if (!latest || applyFrame >= latest.frame) {
-      latestConfirmed.set(slot, { frame: applyFrame, pad: copy });
+    const b = pad.buttons | 0;
+    const lx = pad.lx | 0;
+    const ly = pad.ly | 0;
+    const cx = pad.cx | 0;
+    const cy = pad.cy | 0;
+    const prevPad = latestConfirmedPad[slot];
+    let stored: PadInput;
+    if ((b | lx | ly | cx | cy) === 0) {
+      stored = ZERO_INPUT;
+    } else if (
+      prevPad !== null &&
+      prevPad.buttons === b &&
+      prevPad.lx === lx &&
+      prevPad.ly === ly &&
+      prevPad.cx === cx &&
+      prevPad.cy === cy
+    ) {
+      stored = prevPad;
+    } else {
+      stored = { buttons: b, lx, ly, cx, cy };
     }
-    if (applyFrame < frame) {
-      const used = executedInputs.get(applyFrame);
-      if (used && !samePad(used[slot], copy)) {
-        pendingRollback = pendingRollback >= 0 ? Math.min(pendingRollback, applyFrame) : applyFrame;
+    slotMap.set(applyFrame, stored);
+    if (applyFrame >= latestConfirmedFrame[slot]) {
+      latestConfirmedFrame[slot] = applyFrame;
+      latestConfirmedPad[slot] = stored;
+    }
+    if (applyFrame < frame && applyFrame >= 0 && Number.isSafeInteger(applyFrame)) {
+      const idx = applyFrame & execRingMask;
+      if (execFrameTags[idx] === applyFrame) {
+        const base = idx * 20 + slot * 5;
+        if (
+          execPads[base] !== b ||
+          execPads[base + 1] !== lx ||
+          execPads[base + 2] !== ly ||
+          execPads[base + 3] !== cx ||
+          execPads[base + 4] !== cy
+        ) {
+          pendingRollback = pendingRollback >= 0 ? Math.min(pendingRollback, applyFrame) : applyFrame;
+        }
       }
     }
     // Prune very old input history well past the rollback window.
-    const minKeep = Math.max(0, frame - rollbackMax - delay - 8);
     if (slotMap.size > rollbackMax + delay + 32) {
+      const minKeep = Math.max(0, frame - rollbackMax - delay - 8);
       for (const k of slotMap.keys()) {
         if (k < minKeep) slotMap.delete(k);
       }
@@ -579,13 +682,18 @@ export async function openRustN64Machine(options: RustN64OpenOptions): Promise<R
   }
 
   function isLiveStateConfirmed(): boolean {
-    if (remoteSlots.length === 0 || frame === 0) return true;
-    for (const slot of remoteSlots) {
-      const slotMap = confirmedInputs.get(slot);
+    const nRem = remoteSlots.length;
+    if (nRem === 0 || frame === 0) return true;
+    const start = Math.max(delay, frame - rollbackMax);
+    for (let i = 0; i < nRem; i++) {
+      const slot = remoteSlots[i];
+      const slotMap = confirmedBySlot[slot];
       if (!slotMap) return false;
-      for (let f = Math.max(delay, frame - rollbackMax); f < frame; f++) {
-        if (!slotMap.has(f)) return false;
-      }
+      let w = confirmedWatermark[slot];
+      if (w < start) w = start;
+      while (w < frame && slotMap.has(w)) w++;
+      confirmedWatermark[slot] = w;
+      if (w < frame) return false;
     }
     return true;
   }
@@ -606,20 +714,44 @@ export async function openRustN64Machine(options: RustN64OpenOptions): Promise<R
     typeof exports.oc_rsp_jit_attach !== 'function' ||
     typeof exports.oc_rsp_jit_helper !== 'function';
   const MAX_RSP_JIT_MODULES = 96;
+  const rspTable = exports.__indirect_function_table;
+  const rspPendingHash = exports.oc_rsp_jit_pending_hash;
+  const rspEmit = exports.oc_rsp_jit_emit;
+  const rspBufPtr = exports.oc_rsp_jit_buf_ptr;
+  const rspAttach = exports.oc_rsp_jit_attach;
+  const rspHelper = exports.oc_rsp_jit_helper;
 
   function attachPendingRspJit(): void {
     if (rspJitDisabled || closed) return;
-    const tr0 = traceEnabled ? perfNow() : 0;
-    const table = exports.__indirect_function_table!;
-    const pendingHash = exports.oc_rsp_jit_pending_hash!;
-    const emit = exports.oc_rsp_jit_emit!;
-    const bufPtr = exports.oc_rsp_jit_buf_ptr!;
-    const attach = exports.oc_rsp_jit_attach!;
-    const helper = exports.oc_rsp_jit_helper!;
+    if (!traceEnabled) {
+      const h0 = rspPendingHash!(handle);
+      if (h0 === 0n) return;
+      attachPendingRspJitSlow(h0);
+      return;
+    }
+    const tr0 = perfNow();
     try {
+      const h0 = rspPendingHash!(handle);
+      if (h0 !== 0n) attachPendingRspJitSlow(h0);
+    } finally {
+      trJitMs += perfNow() - tr0;
+    }
+  }
+
+  function attachPendingRspJitSlow(firstHash: bigint): void {
+    const table = rspTable!;
+    const pendingHash = rspPendingHash!;
+    const emit = rspEmit!;
+    const bufPtr = rspBufPtr!;
+    const attach = rspAttach!;
+    const helper = rspHelper!;
+    try {
+      let hash = firstHash;
       for (let tries = 0; tries < 8; tries++) {
-        const hash = pendingHash(handle);
-        if (hash === 0n) break;
+        if (tries > 0) {
+          hash = pendingHash(handle);
+          if (hash === 0n) break;
+        }
         let idx = rspJitCache.get(hash);
         if (idx === undefined) {
           let mod = rspJitReady.get(hash) ?? sharedRspJitModules!.get(hash);
@@ -689,8 +821,6 @@ export async function openRustN64Machine(options: RustN64OpenOptions): Promise<R
     } catch {
       // Gracefully fall back to the bit-identical Rust interpreter (e.g. strict CSP or missing SIMD).
       rspJitDisabled = true;
-    } finally {
-      if (traceEnabled) trJitMs += perfNow() - tr0;
     }
   }
 
@@ -715,23 +845,39 @@ export async function openRustN64Machine(options: RustN64OpenOptions): Promise<R
     typeof exports.oc_cpu_jit_misc !== 'function' ||
     typeof exports.oc_cpu_jit_rsp_refill !== 'function';
   const MAX_CPU_JIT_MODULES = 16;
+  const cpuPendingHash = exports.oc_cpu_jit_pending_hash;
+  const cpuEmit = exports.oc_cpu_jit_emit;
+  const cpuBufPtr = exports.oc_cpu_jit_buf_ptr;
+  const cpuAttach = exports.oc_cpu_jit_attach;
+  const cpuFpuHelper = exports.oc_cpu_jit_fpu;
+  const cpuMuldivHelper = exports.oc_cpu_jit_muldiv;
+  const cpuStoreHelper = exports.oc_cpu_jit_store_slow;
+  const cpuMiscHelper = exports.oc_cpu_jit_misc;
+  const cpuRspRefillHelper = exports.oc_cpu_jit_rsp_refill;
 
   function attachPendingCpuJit(): void {
     if (cpuJitDisabled || closed) return;
-    const tr0 = traceEnabled ? perfNow() : 0;
-    const table = exports.__indirect_function_table!;
-    const pendingHash = exports.oc_cpu_jit_pending_hash!;
-    const emit = exports.oc_cpu_jit_emit!;
-    const bufPtr = exports.oc_cpu_jit_buf_ptr!;
-    const attach = exports.oc_cpu_jit_attach!;
-    const fpuHelper = exports.oc_cpu_jit_fpu!;
-    const muldivHelper = exports.oc_cpu_jit_muldiv!;
-    const storeHelper = exports.oc_cpu_jit_store_slow!;
-    const miscHelper = exports.oc_cpu_jit_misc!;
-    const rspRefillHelper = exports.oc_cpu_jit_rsp_refill!;
-    try {
-      const hash = pendingHash(handle);
+    if (!traceEnabled) {
+      const hash = cpuPendingHash!(handle);
       if (hash === 0n) return;
+      attachPendingCpuJitSlow(hash);
+      return;
+    }
+    const tr0 = perfNow();
+    try {
+      const hash = cpuPendingHash!(handle);
+      if (hash !== 0n) attachPendingCpuJitSlow(hash);
+    } finally {
+      trJitMs += perfNow() - tr0;
+    }
+  }
+
+  function attachPendingCpuJitSlow(hash: bigint): void {
+    const table = rspTable!;
+    const emit = cpuEmit!;
+    const bufPtr = cpuBufPtr!;
+    const attach = cpuAttach!;
+    try {
       let idx = cpuJitCache.get(hash);
       if (idx === undefined) {
         let mod = cpuJitReady.get(hash) ?? sharedCpuJitModules!.get(hash);
@@ -774,11 +920,11 @@ export async function openRustN64Machine(options: RustN64OpenOptions): Promise<R
         const inst = new WebAssembly.Instance(mod, {
           e: {
             m: exports.memory,
-            f: fpuHelper,
-            d: muldivHelper,
-            s: storeHelper,
-            x: miscHelper,
-            r: rspRefillHelper,
+            f: cpuFpuHelper!,
+            d: cpuMuldivHelper!,
+            s: cpuStoreHelper!,
+            x: cpuMiscHelper!,
+            r: cpuRspRefillHelper!,
           },
         });
         const run = inst.exports.run;
@@ -803,8 +949,6 @@ export async function openRustN64Machine(options: RustN64OpenOptions): Promise<R
       attach(handle, idx);
     } catch {
       cpuJitDisabled = true;
-    } finally {
-      if (traceEnabled) trJitMs += perfNow() - tr0;
     }
   }
 
@@ -1040,13 +1184,13 @@ export async function openRustN64Machine(options: RustN64OpenOptions): Promise<R
         return steps;
       }
       if (status === 2) {
-        const cBase = parExports.oc_rdp_batch_meta(handle, 0) >>> 0;
-        const zBase = parExports.oc_rdp_batch_meta(handle, 1) >>> 0;
-        const hasZ = parExports.oc_rdp_batch_meta(handle, 2) !== 0;
-        const fbW = parExports.oc_rdp_batch_meta(handle, 3) >>> 0;
-        const batchRows = parExports.oc_rdp_batch_meta(handle, 4) >>> 0;
         const isReadback = parExports.oc_rdp_batch_meta(handle, 6) !== 0;
         if (isReadback) {
+          const cBase = parExports.oc_rdp_batch_meta(handle, 0) >>> 0;
+          const zBase = parExports.oc_rdp_batch_meta(handle, 1) >>> 0;
+          const hasZ = parExports.oc_rdp_batch_meta(handle, 2) !== 0;
+          const fbW = parExports.oc_rdp_batch_meta(handle, 3) >>> 0;
+          const batchRows = parExports.oc_rdp_batch_meta(handle, 4) >>> 0;
           // Execute the display-target batch on the GPU BEFORE `oc_rdp_replay_on_host` consumes
           // the queue, so if subsequent HUD draws target `cBase` they composite onto complete 3D
           // geometry instead of a stale FBO. Still invalidate `cBase` so if a CPU write follows
@@ -1055,7 +1199,7 @@ export async function openRustN64Machine(options: RustN64OpenOptions): Promise<R
             const ptr = parExports.oc_rdp_queue_ptr(handle) >>> 0;
             const len = parExports.oc_rdp_queue_len(handle) >>> 0;
             if (len > 0) {
-              const bytes = new Uint8Array(exports.memory.buffer, ptr, len);
+              const bytes = getWasmU8().subarray(ptr, ptr + len);
               const tG0 = perfNow();
               gpuRenderer.executeBatch(bytes, cBase, zBase, hasZ, fbW, batchRows);
               const dtG = perfNow() - tG0;
@@ -1085,10 +1229,15 @@ export async function openRustN64Machine(options: RustN64OpenOptions): Promise<R
           if (rrc !== 0) return -1n;
         } else {
           if (!skipGpu) {
-            const ptr = parExports.oc_rdp_queue_ptr(handle) >>> 0;
             const len = parExports.oc_rdp_queue_len(handle) >>> 0;
             if (len > 0) {
-              const bytes = new Uint8Array(exports.memory.buffer, ptr, len);
+              const cBase = parExports.oc_rdp_batch_meta(handle, 0) >>> 0;
+              const zBase = parExports.oc_rdp_batch_meta(handle, 1) >>> 0;
+              const hasZ = parExports.oc_rdp_batch_meta(handle, 2) !== 0;
+              const fbW = parExports.oc_rdp_batch_meta(handle, 3) >>> 0;
+              const batchRows = parExports.oc_rdp_batch_meta(handle, 4) >>> 0;
+              const ptr = parExports.oc_rdp_queue_ptr(handle) >>> 0;
+              const bytes = getWasmU8().subarray(ptr, ptr + len);
               const tG0 = perfNow();
               gpuRenderer.executeBatch(bytes, cBase, zBase, hasZ, fbW, batchRows);
               const dtG = perfNow() - tG0;
@@ -1110,23 +1259,62 @@ export async function openRustN64Machine(options: RustN64OpenOptions): Promise<R
     }
   }
 
+  // The first halt's message, repeated for every later step until input latches again (after a restore).
+  let haltMessage: string | null = null;
+  const FAULT_KINDS = ['none', 'unimplemented', 'unmapped', 'unaligned', 'overflow', 'budget', 'rsp', 'halted'];
+  const RSP_FAULT_KINDS = ['none', 'unimplemented', 'bad-register-write', 'dma-out-of-range'];
+
+  /** Why the core is halted, from `oc_fault`: `fault=unmapped pc=0x… addr=0x…`. */
+  function describeFault(): string {
+    const read = exports.oc_fault;
+    if (!read) return 'fault=unreported';
+    const hex = (v: bigint): string => `0x${BigInt.asUintN(64, v).toString(16)}`;
+    const kind = Number(read(handle, 0));
+    const pc = read(handle, 1);
+    const detail = read(handle, 2);
+    const rsp = BigInt.asUintN(64, read(handle, 3));
+    const name = FAULT_KINDS[kind] ?? `kind-${kind}`;
+    let text = `fault=${name}`;
+    // No core fault: the host side gave up (frame begin or host RDP replay refused).
+    if (kind === 0) text += ' host-step-refused';
+    else if (kind === 1) text += ` pc=${hex(pc)} word=${hex(detail)}`;
+    else if (kind === 2 || kind === 3) text += ` pc=${hex(pc)} addr=${hex(detail)}`;
+    else if (kind === 5) text += ` pc=${hex(pc)} steps=${detail}`;
+    else text += ` pc=${hex(pc)}`;
+    if (rsp !== 0n) {
+      const rk = Number(rsp >> 56n);
+      text +=
+        ` rsp=${RSP_FAULT_KINDS[rk] ?? `kind-${rk}`}` +
+        ` rsp_pc=0x${((rsp >> 32n) & 0xffffn).toString(16)}` +
+        ` rsp_reg=${(rsp >> 48n) & 0xffn}` +
+        ` rsp_word=0x${(rsp & 0xffffffffn).toString(16)}`;
+    }
+    return text;
+  }
+
   function executeSingleFrame(targetFrame: number, replay: boolean, skipGpu = replay): void {
     attachPendingRspJit();
     attachPendingCpuJit();
-    const row: [PadInput, PadInput, PadInput, PadInput] = [
-      resolvePad(0, targetFrame),
-      resolvePad(1, targetFrame),
-      resolvePad(2, targetFrame),
-      resolvePad(3, targetFrame),
-    ];
-    const w0 = padInputToN64Word(row[0]);
-    const w1 = padInputToN64Word(row[1]);
-    const w2 = padInputToN64Word(row[2]);
-    const w3 = padInputToN64Word(row[3]);
+    const p0 = slotActive0 ? resolvePad(0, targetFrame) : ZERO_INPUT;
+    const p1 = slotActive1 ? resolvePad(1, targetFrame) : ZERO_INPUT;
+    const p2 = slotActive2 ? resolvePad(2, targetFrame) : ZERO_INPUT;
+    const p3 = slotActive3 ? resolvePad(3, targetFrame) : ZERO_INPUT;
+    const w0 = slotActive0 ? padInputToN64Word(p0) : 0;
+    const w1 = slotActive1 ? padInputToN64Word(p1) : 0;
+    const w2 = slotActive2 ? padInputToN64Word(p2) : 0;
+    const w3 = slotActive3 ? padInputToN64Word(p3) : 0;
     if (exports.oc_latch_four(handle, w0, w1, w2, w3) !== 0) {
-      throw new Error(`Rust N64 oc_latch_four failed at frame ${targetFrame}`);
+      // A halted machine refuses new input. Keep saying why it halted, not that the latch failed.
+      throw new Error(haltMessage ?? `Rust N64 oc_latch_four failed at frame ${targetFrame} (${describeFault()})`);
     }
-    exports.oc_set_skip_vi?.(handle, gpuRenderer || replay ? 1 : 0);
+    haltMessage = null;
+    if (setSkipViFn) {
+      const wantSkip = gpuRenderer || replay ? 1 : 0;
+      if (wantSkip !== lastSkipVi) {
+        setSkipViFn(handle, wantSkip);
+        lastSkipVi = wantSkip;
+      }
+    }
     const tNonGpu0 = (!gpuRenderer && (!replay || traceEnabled)) ? perfNow() : 0;
     const steps =
       gpuRenderer && parExports
@@ -1147,31 +1335,60 @@ export async function openRustN64Machine(options: RustN64OpenOptions): Promise<R
     }
     if (steps <= 0n) {
       const reason = exports.oc_unsupported ? exports.oc_unsupported(handle) : 0n;
-      throw new Error(`Rust N64 core halted at frame ${targetFrame} (unsupported=0x${reason.toString(16)})`);
+      haltMessage =
+        `Rust N64 core halted at frame ${targetFrame}${replay ? ' (replay)' : ''} ` +
+        `(${describeFault()}, unsupported=0x${reason.toString(16)})`;
+      throw new Error(haltMessage);
     }
     attachPendingRspJit();
     attachPendingCpuJit();
-    executedInputs.set(targetFrame, row);
-    const minKeep = Math.max(0, targetFrame - rollbackMax - 8);
-    if (executedInputs.size > rollbackMax + 32) {
-      for (const k of executedInputs.keys()) {
-        if (k < minKeep) executedInputs.delete(k);
+    const idx = targetFrame & execRingMask;
+    if (execFrameTags[idx] !== targetFrame) {
+      if (execFrameTags[idx] < 0) execCount++;
+      execFrameTags[idx] = targetFrame;
+    }
+    const base = idx * 20;
+    execPads[base + 19] = p3.cy | 0;
+    execPads[base] = p0.buttons | 0; execPads[base + 1] = p0.lx | 0; execPads[base + 2] = p0.ly | 0; execPads[base + 3] = p0.cx | 0; execPads[base + 4] = p0.cy | 0;
+    execPads[base + 5] = p1.buttons | 0; execPads[base + 6] = p1.lx | 0; execPads[base + 7] = p1.ly | 0; execPads[base + 8] = p1.cx | 0; execPads[base + 9] = p1.cy | 0;
+    execPads[base + 10] = p2.buttons | 0; execPads[base + 11] = p2.lx | 0; execPads[base + 12] = p2.ly | 0; execPads[base + 13] = p2.cx | 0; execPads[base + 14] = p2.cy | 0;
+    execPads[base + 15] = p3.buttons | 0; execPads[base + 16] = p3.lx | 0; execPads[base + 17] = p3.ly | 0; execPads[base + 18] = p3.cx | 0;
+    if (execCount > rollbackMax + 32) {
+      const minKeep = Math.max(0, targetFrame - rollbackMax - 8);
+      for (let k = 0; k < execRingCap; k++) {
+        const tag = execFrameTags[k];
+        if (tag >= 0 && tag < minKeep) {
+          execFrameTags[k] = -1;
+          execCount--;
+        }
       }
     }
     options.onBoundary?.({ frame: targetFrame + 1, replay });
   }
 
   function presentPicture(): MachinePicture | null {
-    if (gpuRenderer && exports.oc_vi_meta) {
-      const vi = {
-        origin: exports.oc_vi_meta(handle, 0) >>> 0,
-        width: exports.oc_vi_meta(handle, 1) >>> 0,
-        ctrl: exports.oc_vi_meta(handle, 2) >>> 0,
-        hVideo: exports.oc_vi_meta(handle, 3) >>> 0,
-        vVideo: exports.oc_vi_meta(handle, 4) >>> 0,
-        xScale: exports.oc_vi_meta(handle, 5) >>> 0,
-        yScale: exports.oc_vi_meta(handle, 6) >>> 0,
-      };
+    if (gpuRenderer && viMetaFn) {
+      let vi: ViMeta;
+      if (reuseViMeta) {
+        reusableViMeta.origin = viMetaFn(handle, 0) >>> 0;
+        reusableViMeta.width = viMetaFn(handle, 1) >>> 0;
+        reusableViMeta.ctrl = viMetaFn(handle, 2) >>> 0;
+        reusableViMeta.hVideo = viMetaFn(handle, 3) >>> 0;
+        reusableViMeta.vVideo = viMetaFn(handle, 4) >>> 0;
+        reusableViMeta.xScale = viMetaFn(handle, 5) >>> 0;
+        reusableViMeta.yScale = viMetaFn(handle, 6) >>> 0;
+        vi = reusableViMeta;
+      } else {
+        vi = {
+          origin: viMetaFn(handle, 0) >>> 0,
+          width: viMetaFn(handle, 1) >>> 0,
+          ctrl: viMetaFn(handle, 2) >>> 0,
+          hVideo: viMetaFn(handle, 3) >>> 0,
+          vVideo: viMetaFn(handle, 4) >>> 0,
+          xScale: viMetaFn(handle, 5) >>> 0,
+          yScale: viMetaFn(handle, 6) >>> 0,
+        };
+      }
       const tP0 = perfNow();
       if (gpuRenderer.presentFboIfFresh(vi)) {
         const dtP = perfNow() - tP0;
@@ -1180,7 +1397,7 @@ export async function openRustN64Machine(options: RustN64OpenOptions): Promise<R
           trPresentMs += dtP;
           trFboHit = 1;
         }
-        return { surface: options.canvas ?? { width: 640, height: 480 }, width: 640, height: 480 };
+        return { surface: options.canvas ?? defaultGpuSurface, width: 640, height: 480 };
       }
       const tV0 = traceEnabled ? perfNow() : 0;
       exports.oc_vi_scan_now?.(handle);
@@ -1191,7 +1408,7 @@ export async function openRustN64Machine(options: RustN64OpenOptions): Promise<R
       if (!width || !height || !ptr) return null;
       const tR0 = traceEnabled ? perfNow() : 0;
       gpuRenderer.presentRgba(
-        new Uint8Array(exports.memory.buffer, ptr, width * height * 4),
+        getWasmU8().subarray(ptr, ptr + width * height * 4),
         width,
         height,
       );
@@ -1207,7 +1424,7 @@ export async function openRustN64Machine(options: RustN64OpenOptions): Promise<R
     if (!width || !height || !ptr) return null;
     if (options.onPicture) {
       const byteLen = width * height * 4;
-      options.onPicture(new Uint8Array(exports.memory.buffer, ptr, byteLen), width, height);
+      options.onPicture(getWasmU8().subarray(ptr, ptr + byteLen), width, height);
       return { surface: options.canvas ?? { width, height }, width, height };
     }
     if (options.canvas && ctx) {
@@ -1237,11 +1454,12 @@ export async function openRustN64Machine(options: RustN64OpenOptions): Promise<R
   }
 
   function presentAudio(): MachineAudio | null {
-    if (!exports.oc_audio_ptr || !exports.oc_audio_frames || !exports.oc_audio_rate) return null;
-    const frames = exports.oc_audio_frames(handle);
-    const rate = exports.oc_audio_rate(handle);
-    if (frames <= 0 || rate <= 0) return null;
-    const ptr = exports.oc_audio_ptr(handle);
+    if (!audioFramesFn || !audioRateFn || !audioPtrFn) return null;
+    const frames = audioFramesFn(handle);
+    if (frames <= 0) return null;
+    const rate = audioRateFn(handle);
+    if (rate <= 0) return null;
+    const ptr = audioPtrFn(handle);
     if (!ptr) return null;
     const pcm = new Int16Array(exports.memory.buffer, ptr, frames * 2).slice();
     return { pcm, rate, channels: 2 };
@@ -1261,7 +1479,13 @@ export async function openRustN64Machine(options: RustN64OpenOptions): Promise<R
     if ((phys & 3) !== 0 || phys + 4 > ramSize) return null;
     const base = exports.oc_ram_ptr(handle);
     if (!base) return null;
-    return new DataView(exports.memory.buffer, base, ramSize).getUint32(phys, false);
+    const buf = exports.memory.buffer;
+    if (cachedRamView === null || cachedRamViewBuf !== buf || cachedRamViewBase !== base) {
+      cachedRamViewBuf = buf;
+      cachedRamViewBase = base;
+      cachedRamView = new DataView(buf, base, ramSize);
+    }
+    return cachedRamView.getUint32(phys, false);
   };
 
   const rdramRegion: MemoryRegion = {
@@ -1318,14 +1542,19 @@ export async function openRustN64Machine(options: RustN64OpenOptions): Promise<R
       if (rc !== 0) throw new Error(`Rust N64 checkpoint write failed (${rc})`);
       const stateBytes = new Uint8Array(exports.memory.buffer, ptr, size).slice();
       const clonedInputs = new Map<Slot, Map<number, PadInput>>();
-      for (const [slot, m] of confirmedInputs) {
-        const inner = new Map<number, PadInput>();
-        for (const [f, p] of m) inner.set(f, clonePad(p));
-        clonedInputs.set(slot, inner);
-      }
       const clonedLatest = new Map<Slot, { frame: number; pad: PadInput }>();
-      for (const [slot, entry] of latestConfirmed) {
-        clonedLatest.set(slot, { frame: entry.frame, pad: clonePad(entry.pad) });
+      for (const slot of activeSlots) {
+        const m = confirmedBySlot[slot];
+        if (m) {
+          const inner = new Map<number, PadInput>();
+          for (const [f, p] of m) inner.set(f, clonePad(p));
+          clonedInputs.set(slot, inner);
+        }
+        const lf = latestConfirmedFrame[slot];
+        const lp = latestConfirmedPad[slot];
+        if (lf >= 0 && lp !== null) {
+          clonedLatest.set(slot, { frame: lf, pad: clonePad(lp) });
+        }
       }
       const checkpoint: MachineCheckpoint = Object.freeze({
         version: CHECKPOINT_VERSION,
@@ -1376,20 +1605,26 @@ export async function openRustN64Machine(options: RustN64OpenOptions): Promise<R
       exports.oc_checkpoint_free_sized(ptr, saved.stateBytes.byteLength);
     }
     clearSnapRing();
-    executedInputs.clear();
-    confirmedInputs.clear();
+    execFrameTags.fill(-1);
+    execCount = 0;
+    for (let s = 0; s < 4; s++) {
+      confirmedBySlot[s]?.clear();
+      latestConfirmedFrame[s] = -1;
+      latestConfirmedPad[s] = null;
+      confirmedWatermark[s] = delay;
+    }
     for (const s of activeSlots) {
-      const inner = new Map<number, PadInput>();
+      const inner = confirmedBySlot[s]!;
       const from = saved.confirmedInputs.get(s);
       if (from) for (const [f, p] of from) inner.set(f, clonePad(p));
-      confirmedInputs.set(s, inner);
     }
-    latestConfirmed.clear();
     for (const [s, entry] of saved.latestConfirmed) {
-      latestConfirmed.set(s, { frame: entry.frame, pad: clonePad(entry.pad) });
+      latestConfirmedFrame[s] = entry.frame;
+      latestConfirmedPad[s] = clonePad(entry.pad);
     }
     frame = saved.frame;
     pendingRollback = -1;
+    lastSkipVi = -1;
     cachedImageData = null;
     gpuRenderer?.invalidateAll();
   };
@@ -1427,12 +1662,15 @@ export async function openRustN64Machine(options: RustN64OpenOptions): Promise<R
     }
     const localPad = input.pads[localSlot] ?? ZERO_INPUT;
     feedConfirmed(localSlot, frame, localPad);
-    if (input.arrivals !== undefined) {
-      for (const arrival of input.arrivals) {
+    const arrivals = input.arrivals;
+    if (arrivals !== undefined) {
+      for (let i = 0; i < arrivals.length; i++) {
+        const arrival = arrivals[i];
         feedConfirmed(arrival.slot, arrival.frame, arrival.pad);
       }
     } else {
-      for (const slot of remoteSlots) {
+      for (let i = 0; i < remoteSlots.length; i++) {
+        const slot = remoteSlots[i];
         const remotePad = input.pads[slot];
         if (remotePad) feedConfirmed(slot, frame, remotePad);
       }
@@ -1483,7 +1721,6 @@ export async function openRustN64Machine(options: RustN64OpenOptions): Promise<R
     frame += 1;
     advancedCount += 1;
 
-    const digestFn = exports.oc_sync_digest ?? exports.oc_digest;
     const checkpointHash =
       frame % hashInterval === 0 ? Number(BigInt.asUintN(32, digestFn(handle))) >>> 0 : null;
 
@@ -1642,12 +1879,17 @@ export async function openRustN64Machine(options: RustN64OpenOptions): Promise<R
       exports.oc_checkpoint_free_sized(ptr, bytes.byteLength);
     }
     clearSnapRing();
-    executedInputs.clear();
-    confirmedInputs.clear();
-    for (const s of activeSlots) confirmedInputs.set(s, new Map());
-    latestConfirmed.clear();
+    execFrameTags.fill(-1);
+    execCount = 0;
+    for (let s = 0; s < 4; s++) {
+      confirmedBySlot[s]?.clear();
+      latestConfirmedFrame[s] = -1;
+      latestConfirmedPad[s] = null;
+      confirmedWatermark[s] = delay;
+    }
     if (targetFrame !== undefined) frame = targetFrame;
     pendingRollback = -1;
+    lastSkipVi = -1;
     cachedImageData = null;
     gpuRenderer?.invalidateAll();
   };
@@ -1703,6 +1945,10 @@ export async function openRustN64Machine(options: RustN64OpenOptions): Promise<R
       exports.oc_free(handle);
       handle = 0;
       cachedImageData = null;
+      cachedWasmBuf = null;
+      cachedWasmU8 = null;
+      cachedRamViewBuf = null;
+      cachedRamView = null;
     },
   };
 }
