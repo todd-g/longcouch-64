@@ -459,9 +459,11 @@ impl Default for CartState {
     }
 }
 
-/// Whether `cart` is a PI DMA cartridge address: ROM, SRAM, or (on FlashRAM carts) Domain 2.
+/// Whether `cart` is a PI DMA cartridge address: ROM, PI Domain 1 Address 3
+/// (unmapped PI open bus), SRAM, or (on FlashRAM carts) Domain 2.
 fn cart_mapped(cart: u32, has_flash: bool) -> bool {
     (ROM..ROM_END).contains(&cart)
+        || (si::PIF_END..0x8000_0000).contains(&cart)
         || if has_flash {
             (flashram::BASE..flashram::END).contains(&cart)
         } else {
@@ -638,12 +640,15 @@ impl CartState {
     }
     fn in_range(&self, ram: usize, has_flash: bool) -> bool {
         let len = self.len as usize;
+        let end = u64::from(self.cart) + u64::from(self.len);
         let cart_ok = if has_flash && (flashram::BASE..flashram::END).contains(&self.cart) {
-            self.cart as usize + len <= flashram::END as usize
+            end <= u64::from(flashram::END)
         } else if !has_flash && (SRAM..SRAM_END).contains(&self.cart) {
-            (self.cart - SRAM) as usize + len <= SRAM_BYTES
+            u64::from(self.cart - SRAM) + u64::from(self.len) <= SRAM_BYTES as u64
+        } else if (si::PIF_END..0x8000_0000).contains(&self.cart) {
+            end <= 0x8000_0000
         } else {
-            self.cart >= ROM && self.cart as usize + len <= ROM_END as usize
+            self.cart >= ROM && end <= u64::from(ROM_END)
         };
         // Odd lengths happen (Diddy Kong Racing): the exact byte count lands.
         self.cart % 2 == 0
@@ -1094,6 +1099,14 @@ impl Cartridge {
                 .copy_from_slice(&value.to_be_bytes()[8 - n..]);
             return Some(Ok(()));
         }
+        // Cartridge ROM (PI Domain 1 Address 2) is read-only: CPU stores do not fault
+        // and leave ROM contents unchanged (matching RDRAM-to-ROM PI DMA). @ref LLP 0005#d1
+        if (ROM..ROM_END).contains(&p)
+            && matches!(size, 1 | 2 | 4 | 8)
+            && p.checked_add(size).is_some_and(|end| end <= ROM_END)
+        {
+            return Some(Ok(()));
+        }
         // Writes to the locked-out PIF ROM window (and its 2 KiB mirrors) are ignored.
         if (si::PIF_START..si::PIF_END).contains(&p)
             && matches!(size, 1 | 2 | 4 | 8)
@@ -1234,6 +1247,15 @@ impl Cartridge {
                 Arc::make_mut(&mut pi.sram)[s..s + n].copy_from_slice(&ram[d..d + n]);
             } else {
                 ram[d..d + n].copy_from_slice(&pi.sram[s..s + n]);
+                dirty.mark_range(d, n);
+            }
+        } else if (si::PIF_END..0x8000_0000).contains(&pi.cart) {
+            // PI Domain 1 Address 3 (unmapped PI bus): writes drop, reads return open bus.
+            // @ref LLP 0005#d1
+            if !pi.to_cart {
+                for (i, b) in ram[d..d + n].iter_mut().enumerate() {
+                    *b = bus_byte(pi.cart.wrapping_add(i as u32));
+                }
                 dirty.mark_range(d, n);
             }
         } else if !pi.to_cart {

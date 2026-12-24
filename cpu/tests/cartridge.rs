@@ -26,7 +26,15 @@ fn checkpoint(m: &Machine) -> Vec<u8> {
 }
 #[test]
 fn header_validation_and_mapping() {
-    let mut bytes = image(&[lui(1, 0xb000), lw(2, 0, 1), 0xf, sw(2, 0, 1)]);
+    let mut bytes = image(&[
+        lui(1, 0xb000),
+        lw(2, 0, 1),
+        0xf,
+        sw(2, 0, 1),
+        lw(3, 0, 1),
+        lui(4, 0xa490),
+        sw(2, 0, 4),
+    ]);
     let load = |b: &[u8]| cartridge::load(b, 4);
     assert_eq!(load(&bytes[..0x100fff]).err(), Some(LoadError::Size));
     assert_eq!(cartridge::load(&bytes, 6).err(), Some(LoadError::Ram));
@@ -35,8 +43,13 @@ fn header_validation_and_mapping() {
     assert_eq!(m.peek(0xa0001000), Some(lui(1, 0xb000)));
     run(&mut m, 3);
     assert_eq!(m.cpu().gpr[2], 0xffffffff80371240);
-    assert!(matches!(m.step(), Err(Fault::Unmapped { .. })));
+    // Stores to cartridge ROM drop without faulting and leave ROM intact. @ref LLP 0005#d1
+    run(&mut m, 2);
+    assert_eq!(m.cpu().gpr[3], 0xffffffff80371240);
     assert_eq!(m.peek(0xb0000000), Some(0x80371240));
+    // Unmapped peripheral space still faults explicitly.
+    m.step().unwrap();
+    assert!(matches!(m.step(), Err(Fault::Unmapped { .. })));
     bytes.swap(0, 1);
     assert_eq!(load(&bytes).err(), Some(LoadError::Order));
     bytes.swap(0, 1);
@@ -644,4 +657,134 @@ fn cartridge_cop0_count_ticks_every_step_and_matches_idle_fold() {
     assert_eq!(c0_end.count.wrapping_sub(c0_start), s_plain as u32);
     assert_ne!(c0_end.cause & (1 << 15), 0, "Compare IP7 should have fired");
     assert!(fast.frame_profile().idle_steps > 0, "trivial spin should have idle-folded");
+}
+
+#[test]
+fn cartridge_rom_stores_drop_preserve_reads_and_keep_unmapped_pi_strict() {
+    // Original program: write 1, 2, 4 and 8 bytes into in-image ROM and past-image ROM
+    // (including 0xB3FF_0014 and 0xB0FF_BF00), read them back, then verify an unmapped
+    // 64DD/PI store at 0xA500_0000 still faults. @ref LLP 0005#d1
+    let sd = |rt: u32, off: i16, rs: u32| (63 << 26) | (rs << 21) | (rt << 16) | (off as u16 as u32);
+    let bytes = image(&[
+        lui(T0, 0xB000),
+        lui(T1, 0xDEAD),
+        ori(T1, T1, 0xBEEF),
+        sw(T1, 0x0000, T0), // 4-byte store to ROM header
+        sh(T1, 0x0002, T0), // 2-byte store to ROM header
+        sb(T1, 0x0003, T0), // 1-byte store to ROM header
+        sd(T1, 0x0000, T0), // 8-byte store to ROM header
+        lw(S0, 0x0000, T0), // must still read 0x8037_1240
+        lui(T2, 0xB3FF),
+        sw(ZERO, 0x0014, T2), // 4-byte store past ROM image (IS-Viewer range)
+        lw(S1, 0x0014, T2),   // open bus: 0x0014_0014
+        lui(T3, 0xB100), // 0xBF00 is a negative signed offset.
+        ori(T4, ZERO, 1),
+        sw(T4, 0xBF00u16 as i16, T3), // 4-byte store to 0xB0FF_BF00 (past 1 MiB image)
+        lw(S2, 0xBF00u16 as i16, T3), // open bus: 0xBF00_BF00
+        lui(T5, 0xA500),
+        sw(T1, 0x0000, T5), // unmapped 64DD PI space still faults
+    ]);
+    let mut m = cartridge::load(&bytes, 8).unwrap();
+    run(&mut m, 15);
+    assert_eq!(m.cpu().gpr[S0 as usize] as u32, 0x8037_1240);
+    assert_eq!(m.cpu().gpr[S1 as usize] as u32, 0x0014_0014);
+    assert_eq!(m.cpu().gpr[S2 as usize] as u32, 0xBF00_BF00);
+    assert_eq!(m.peek(0xB000_0000), Some(0x8037_1240));
+    let saved = checkpoint(&m);
+    let mut restored = cartridge::load(&bytes, 8).unwrap();
+    restored.restore_checkpoint(&saved).unwrap();
+    assert_eq!(restored.digest(), m.digest());
+    m.step().unwrap(); // lui t5, 0xa500
+    assert!(matches!(
+        m.step(),
+        Err(Fault::Unmapped {
+            addr: 0xFFFF_FFFF_A500_0000,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn pi_dma_dom1_a3_reads_open_bus_marks_dirty_and_checkpoints() {
+    // Original program: PI DMA 128 bytes from PI Domain 1 Address 3 (0x1FFF_C000)
+    // across two RDRAM pages at 0x0002_0FC0, then RDRAM -> 0x1FFF_C000 (drops silently). @ref LLP 0005#d1
+    let bytes = image(&[
+        lui(T0, 0xA460),
+        lui(T1, 0x0002),
+        ori(T1, T1, 0x0FC0),
+        sw(T1, 0x00, T0), // PI_DRAM = 0x0002_0FC0
+        lui(T1, 0x1FFF),
+        ori(T1, T1, 0xC000),
+        sw(T1, 0x04, T0), // PI_CART = 0x1FFF_C000 (PI Dom1 A3)
+        ori(T1, ZERO, 127),
+        sw(T1, 0x0C, T0), // PI_WR_LEN = 127 (128 bytes -> RDRAM)
+        // Wait for DMA completion (128 / 8 = 16 steps)
+        NOP, NOP, NOP, NOP, NOP, NOP, NOP, NOP,
+        NOP, NOP, NOP, NOP, NOP, NOP, NOP, NOP,
+        ori(T1, ZERO, 2),
+        sw(T1, 0x10, T0), // ack MI_PI
+        ori(T1, ZERO, 31),
+        sw(T1, 0x08, T0), // PI_RD_LEN = 31 (32 bytes RDRAM -> Dom1 A3, drops)
+        NOP, NOP, NOP, NOP,
+        lui(T1, 0x1FC0),
+        sw(T1, 0x04, T0), // PI_CART = PIF ROM (not a PI DMA range) -> faults
+    ]);
+    let mut m = cartridge::load(&bytes, 8).unwrap();
+    // Put a sentinel on each side of the page boundary before starting DMA.
+    assert!(m.patch_ram(0x20FFE, 2, 0x1234));
+    assert!(m.patch_ram(0x21000, 2, 0x5678));
+    run(&mut m, 9);
+    assert_eq!(m.device_peek(PI_STATUS), Some(1));
+    // Capture both portable V14 checkpoint and PageSnapshot mid-DMA.
+    let mid_cp = checkpoint(&m);
+    let mid_pages = m.save_pages(None);
+    let mut from_cp = cartridge::load(&bytes, 8).unwrap();
+    from_cp.restore_checkpoint(&mid_cp).unwrap();
+
+    let finish = |machine: &mut Machine| {
+        run(machine, 16);
+        assert_eq!(machine.device_peek(PI_STATUS), Some(8)); // MI_PI raised
+        assert_eq!(machine.peek(0x8002_0FC0), Some(0xC000_C000));
+        assert_eq!(machine.peek(0x8002_0FC4), Some(0xC004_C004));
+        assert_eq!(machine.peek(0x8002_103C), Some(0xC07C_C07C));
+        // Ack MI_PI and run RDRAM -> Dom1 A3 DMA (drops cleanly + raises MI_PI).
+        run(machine, 8);
+        assert_eq!(machine.device_peek(PI_STATUS), Some(8));
+        machine.digest()
+    };
+    let expected = finish(&mut m);
+    assert_eq!(finish(&mut from_cp), expected);
+    let after = m.save_pages(Some(&mid_pages));
+    let mut guest = cartridge::load(&bytes, 8).unwrap();
+    guest.restore_pages(&after).unwrap();
+    assert_eq!(guest.digest(), expected);
+    m.restore_pages(&mid_pages).unwrap();
+    // Check the original bytes before the replay can overwrite them.
+    assert_eq!(m.peek(0x8002_0FFC).unwrap() & 0xffff, 0x1234);
+    assert_eq!(m.peek(0x8002_1000).unwrap() >> 16, 0x5678);
+    assert_eq!(finish(&mut m), expected);
+
+    // PIF ROM base (0x1FC0_0000) is still rejected as a PI_CART DMA target.
+    m.step().unwrap();
+    assert!(matches!(m.step(), Err(Fault::Unmapped { .. })));
+
+    // Forged mid-DMA checkpoint whose len would cross 0x8000_0000 (or wrap u32) is rejected.
+    let mut bad = mid_cp;
+    let sum = bad.len() - 8;
+    let cart_at = sum
+        - m.ram_bytes()
+        - cartridge::STATE_BYTES
+        - longcouch_64::rsp::STATE_BYTES
+        - longcouch_64::fpu::STATE_BYTES
+        - longcouch_64::ai::STATE_BYTES
+        - longcouch_64::tlb::STATE_BYTES
+        - longcouch_64::rdp::STATE_BYTES
+        - longcouch_64::flashram::STATE_BYTES;
+    // Set PI_CART = 0x7FFF_FFC0, len = 128 (crosses 0x8000_0000).
+    bad[cart_at + 4..cart_at + 8].copy_from_slice(&0x7FFF_FFC0u32.to_be_bytes());
+    let hash = bad[..sum].iter().fold(0xcbf29ce484222325_u64, |h, b| {
+        (h ^ *b as u64).wrapping_mul(0x100000001b3)
+    });
+    bad[sum..].copy_from_slice(&hash.to_be_bytes());
+    assert_eq!(m.restore_checkpoint(&bad), Err(RestoreError::Cop0));
 }

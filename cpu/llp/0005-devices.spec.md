@@ -4,6 +4,8 @@
 
 [Cartridge startup](../src/cartridge.rs) initializes machine state without distributing console firmware. Check the selected memory size and boot variant. Use original instruction fixtures in shared tests. The standalone player waits for a local ROM before it compiles Wasm or starts a machine. Test games belong in the harness.
 
+Aligned 1, 2, 4 and 8-byte CPU stores to read-only cartridge ROM (`0x1000_0000..0x1FC0_0000`) drop without faulting and leave ROM bytes unchanged, matching RDRAM-to-ROM PI DMA. PI DMA from unmapped PI Domain 1 Address 3 (`0x1FD0_0000..0x8000_0000`) fills RDRAM with PI open bus and marks dirty pages. DMA writes there drop. Partial stores (SWL, SWR, SDL and SDR) still fault outside RAM. The model omits the transient PI write latch and IO_BUSY timing. Unmapped stores outside ROM, SRAM, FlashRAM and locked PIF ROM still fault explicitly.
+
 ### D2
 
 Test all four controller ports independently through [SI](../src/si.rs). Check neutral, press, release and both signs of a stick. Verify the guest sees the right port after restore.
