@@ -1,5 +1,5 @@
 import { build } from 'esbuild';
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { cartridgeImage } from '../sunset/cartridge.mjs';
 
 process.chdir(import.meta.dirname);
@@ -15,4 +15,7 @@ const script = await bundle('browser.mjs', {
   ROM_BYTES: JSON.stringify(rom.toString('base64')),
 });
 mkdirSync('../site', { recursive: true });
-writeFileSync('../site/benchmark.html', readFileSync('browser.html', 'utf8').replace('<!--VERSION-->', version).replace('/*BENCH*/', () => script));
+let html = readFileSync('browser.html', 'utf8').replace('<!--VERSION-->', version);
+if (!existsSync('../site/source.zip')) html = html.replace('<a href="source.zip">Source &amp; license</a>', '<span>Development build</span>');
+if (!existsSync('../site/index.html')) html = html.replace('<a href="index.html">Open player ↗</a>', '');
+writeFileSync('../site/benchmark.html', html.replace('/*BENCH*/', () => script));

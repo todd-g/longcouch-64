@@ -112,12 +112,14 @@ $('go').onclick = async () => {
   $('result').textContent = '';
   $('progress').value = 0;
   $('grid').hidden = true;
-  $('race').getContext('2d').clearRect(0, 0, 160, 120);
   $('copy').hidden = $('manual').hidden = true;
   $('manual').value = '';
   $('copy').textContent = 'Copy summary';
   window.report = null;
   try {
+    const context = $('race').getContext('2d');
+    check(context, 'Canvas unavailable');
+    context.clearRect(0, 0, 160, 120);
     $('phase').textContent = '1 / 2 · On-time inputs';
     const control = await benchmark(false);
     $('phase').textContent = '2 / 2 · Late turns';

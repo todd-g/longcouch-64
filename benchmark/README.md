@@ -8,7 +8,7 @@ The [native results](results/m2-max-native.json) record LC64 `09f6481`, which pr
 
 ## Run in a browser
 
-[Open the benchmark](https://lc64.longcouch.com/benchmark) or open the built `site/benchmark.html` directly. Keep the tab visible and select **Run benchmark**. **Copy summary** copies the results without collecting device identifiers. It includes the game and emulator. It works offline without a ROM download, server, account or install. On a phone, use HTTPS if the file viewer blocks scripts. To share it, [build the player from a clean checkout](../docs/hosting.md) and serve the matching `site/source.zip` alongside `site/benchmark.html`. A secure context is needed for the final Web Crypto digest.
+[Open the benchmark](https://lc64.longcouch.com/benchmark) or open the built `site/benchmark.html` directly. Keep the tab visible and select **Run benchmark**. The test includes the game and emulator. **Copy summary** copies the results without collecting device identifiers. It works offline without a ROM download, server, account or install. On a phone, use HTTPS if the file viewer blocks scripts. To share it, [build the player from a clean checkout](../docs/hosting.md) and serve the matching `site/source.zip` alongside `site/benchmark.html`. A secure context is needed for the final Web Crypto digest.
 
 To build it, use the [player toolchain](../README.md#build-from-source). From the repository root run:
 

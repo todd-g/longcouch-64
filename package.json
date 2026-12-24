@@ -45,7 +45,7 @@
     "test:browser": "node scripts/browser.mjs",
     "player": "npm run build && npm run guest && npm run site",
     "bench": "node benchmark/build.mjs && node benchmark/run.mjs",
-    "bench:web": "npm run build && npm run guest && node benchmark/web-build.mjs",
+    "bench:web": "npm run build && npm run guest && npm run site && node benchmark/web-build.mjs",
     "bench:browser": "npm run bench:web && node benchmark/web-run.mjs",
     "test:bench": "node --test benchmark/metrics.test.mjs",
     "bench:repeat": "node benchmark/run.mjs",

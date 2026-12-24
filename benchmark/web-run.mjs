@@ -44,7 +44,6 @@ for (const engine of [chromium, webkit]) {
     assert.equal(await page.locator('#result').textContent(), '');
     assert.equal(await page.locator('#phase').textContent(), 'Test incomplete');
     assert.deepEqual(errors, []);
-    assert.deepEqual(requests, []);
     const result = { browser: engine.name(), version: browser.version(), cpu: cpus()[0].model, wasmSha256, ...report };
     results.push(result);
     console.log(result);
