@@ -20,8 +20,14 @@ pub const MI_SI: u32 = 2;
 pub const MI_MASK_SET_SI: u32 = 8;
 pub const DMA_BUSY: u32 = 1;
 pub const INTERRUPT: u32 = 0x1000;
-/// Instructions after the initiating SW until the atomic completion.
+/// Instructions after the initiating SW until the atomic completion on
+/// non-cartridge machines (and raw non-Joybus cartridge transfers).
 pub const DMA_STEPS: u32 = 32;
+/// Fixed emulated steps for cartridge PIF commands and Joybus reads.
+/// Let a guest controller thread yield before the completion interrupt.
+/// This approximates device latency without modeling wire timing.
+/// @ref LLP 0005#d2
+pub const CART_DMA_STEPS: u32 = 1152;
 pub(crate) const STATE_BYTES: usize = 88;
 
 /// PIF control byte (PIF RAM 0x3F) bits a cartridge machine accepts:
@@ -382,6 +388,7 @@ impl Serial {
         // Capture source bytes or all input words at the command boundary.
         // Neither a later CPU store nor a host poll can tear this transfer.
         let pads = [first, self.others[0], self.others[1], self.others[2]];
+        let mut steps = DMA_STEPS;
         match (p, cart) {
             (PIF_WR64B, cart) => {
                 let start = self.addr as usize;
@@ -398,10 +405,14 @@ impl Serial {
                 // Decided again when the PIF takes the control byte.
                 self.raw_read = false;
                 self.direction = Direction::ToPif;
+                if cart.is_some() && request[63] != 0 {
+                    steps = CART_DMA_STEPS;
+                }
             }
             (PIF_RD64B, Some(eeprom)) => {
                 if !self.raw_read {
                     run_joybus(&mut self.packet, pads, eeprom.as_deref_mut());
+                    steps = CART_DMA_STEPS;
                 }
                 self.packet[63] &= !CONTROL_JOYBUS;
                 self.raw_read = false;
@@ -419,7 +430,7 @@ impl Serial {
             _ => return Err(()),
         }
         // The initiating instruction itself retires before the first DMA step.
-        self.remaining = DMA_STEPS + 1;
+        self.remaining = steps + 1;
         Ok(())
     }
 
@@ -530,7 +541,7 @@ impl Serial {
         let addr = word(0);
         let remaining = word(4);
         let packet: [u8; 64] = bytes[24..].try_into().ok()?;
-        if !Self::in_range(addr, ram_bytes) || remaining > DMA_STEPS {
+        if !Self::in_range(addr, ram_bytes) {
             return None;
         }
         // Without a cartridge only the four-port request exists. With one,
@@ -540,9 +551,20 @@ impl Serial {
         let direction = match (direction, remaining, raw_read) {
             (0, 0, _) if cart => Direction::Idle,
             (0, 0, false) if packet == [0; 64] || pad_reads(&packet, 0) => Direction::Idle,
-            (1, 1.., false) if cart && cart_request(&packet) => Direction::ToPif,
-            (1, 1.., false) if !cart && pad_reads(&packet, 1) => Direction::ToPif,
-            (2, 1.., false) if cart || pad_reads(&packet, 0) => Direction::ToRam,
+            (1, 1.., false) if cart && cart_request(&packet) => {
+                let max = if packet[63] != 0 {
+                    CART_DMA_STEPS
+                } else {
+                    DMA_STEPS
+                };
+                if remaining > max {
+                    return None;
+                }
+                Direction::ToPif
+            }
+            (1, 1..=DMA_STEPS, false) if !cart && pad_reads(&packet, 1) => Direction::ToPif,
+            (2, 1..=CART_DMA_STEPS, false) if cart => Direction::ToRam,
+            (2, 1..=DMA_STEPS, false) if !cart && pad_reads(&packet, 0) => Direction::ToRam,
             _ => return None,
         };
         Some(Self {
@@ -729,5 +751,41 @@ mod tests {
         let back = Serial::from_bytes(&s.bytes(), 4 << 20, true).unwrap();
         assert_eq!(back, s);
         assert!(Serial::from_bytes(&s.bytes(), 4 << 20, false).is_none());
+
+        // Cartridge Joybus PIF_WR64B (control != 0) and PIF_RD64B accept up to CART_DMA_STEPS.
+        let mut wr = Serial::default();
+        wr.direction = Direction::ToPif;
+        wr.packet[63] = CONTROL_JOYBUS;
+        wr.remaining = CART_DMA_STEPS;
+        assert_eq!(
+            Serial::from_bytes(&wr.bytes(), 4 << 20, true),
+            Some(wr.clone())
+        );
+        // Non-cartridge rejects > DMA_STEPS, and cartridge rejects > CART_DMA_STEPS.
+        assert!(Serial::from_bytes(&wr.bytes(), 4 << 20, false).is_none());
+        wr.remaining = CART_DMA_STEPS + 1;
+        assert!(Serial::from_bytes(&wr.bytes(), 4 << 20, true).is_none());
+
+        // Raw cartridge PIF_WR64B (control == 0) still caps at DMA_STEPS.
+        wr.packet[63] = 0;
+        wr.remaining = DMA_STEPS;
+        assert_eq!(
+            Serial::from_bytes(&wr.bytes(), 4 << 20, true),
+            Some(wr.clone())
+        );
+        wr.remaining = DMA_STEPS + 1;
+        assert!(Serial::from_bytes(&wr.bytes(), 4 << 20, true).is_none());
+
+        // Cartridge PIF_RD64B accepts up to CART_DMA_STEPS and rejects beyond it.
+        let mut rd = Serial::default();
+        rd.direction = Direction::ToRam;
+        rd.remaining = CART_DMA_STEPS;
+        assert_eq!(
+            Serial::from_bytes(&rd.bytes(), 4 << 20, true),
+            Some(rd.clone())
+        );
+        assert!(Serial::from_bytes(&rd.bytes(), 4 << 20, false).is_none());
+        rd.remaining = CART_DMA_STEPS + 1;
+        assert!(Serial::from_bytes(&rd.bytes(), 4 << 20, true).is_none());
     }
 }

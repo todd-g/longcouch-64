@@ -10,6 +10,8 @@ Aligned 1, 2, 4 and 8-byte CPU stores to read-only cartridge ROM (`0x1000_0000..
 
 Test all four controller ports independently through [SI](../src/si.rs). Check neutral, press, release and both signs of a stick. Verify the guest sees the right port after restore.
 
+Cartridge SI DMA transfers that invoke PIF command handling (`PIF_WR64B` with a non-zero control byte or Joybus `PIF_RD64B`) complete after `CART_DMA_STEPS` (`1152`) emulated steps to allow guest OS threads to yield before the SI interrupt fires. Non-cartridge machines and raw non-Joybus transfers keep `DMA_STEPS` (`32`). This fixed delay approximates device latency. A saved read no longer records whether it was raw, so restore accepts either cartridge read duration. A pending write retains its control byte and has a mode-specific bound.
+
 ### D3
 
 [Audio timing](../src/ai.rs) assumes the North American console clock. Host playback rate and muting must leave the emulated DMA schedule unchanged. Check FIFO completion and interrupts separately from listening tests.

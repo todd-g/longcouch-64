@@ -12,6 +12,8 @@ Reuse a candidate page only when its bytes agree. A checksum match alone permits
 
 [The checkpoint codec](../src/checkpoint.rs) defines the layout. Cartridge format 14 includes processor, device, TLB and graphics state, the held display list end and 4 or 8 MiB of RAM. Other machine kinds have their own layouts. Change the version when changing saved state, document compatibility, and test rejection as well as a round trip.
 
+Use the same emulator build on all peers. The [cartridge timing change](0005-devices.spec.md#d2) keeps the V14 byte layout but changes interrupt scheduling. Earlier decoders reject in-flight SI transfers with more than 32 steps remaining, and earlier builds can diverge on later inputs even if a checkpoint loads.
+
 ### D4
 
 A checkpoint checksum detects accidental corruption. The host must decide whose checkpoints to accept and verify content and settings. After recovery compare with a control that received the same inputs on time.

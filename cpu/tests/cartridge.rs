@@ -223,19 +223,28 @@ fn all_zero_pif_write_completes_and_its_checkpoint_restores() {
     // PIF RAM is plain memory on a cartridge: writing 64 zero bytes is a
     // legal request. It completes with MI_SI pending and the packet zero,
     // and a checkpoint taken then must restore.
-    let bytes = image(&[
+    let mut code = vec![
         lui(1, 0xa480),
         ori(2, 0, 0x2000), // RDRAM 0x2000: zeros
         sw(2, 0, 1),       // SI_DRAM_ADDR
         lui(3, 0xbfc0),
         ori(3, 3, 0x7c0),
         sw(3, 16, 1), // SI_PIF_ADDR_WR64B
+    ];
+    let latency = si::DMA_STEPS as usize;
+    code.extend(vec![NOP; latency]);
+    code.extend([
+        sw(ZERO, 0x18, 1), // acknowledge the raw write
+        sw(3, 0x04, 1),    // PIF_RD64B, no Joybus command
         beq(0, 0, -1),
-        0,
+        NOP,
     ]);
+    let bytes = image(&code);
     let mut m = cartridge::load(&bytes, 4).unwrap();
-    run(&mut m, 200);
-    assert_eq!(m.device_peek(si::STATUS).unwrap() & 1, 0);
+    run(&mut m, 6 + latency - 1);
+    assert_eq!(m.device_peek(si::STATUS), Some(si::DMA_BUSY));
+    m.step().unwrap();
+    assert_eq!(m.device_peek(si::STATUS), Some(si::INTERRUPT));
     assert_ne!(m.device_peek(vi::MI_INTERRUPT).unwrap() & si::MI_SI, 0);
     for at in (0xbfc007c0..0xbfc00800).step_by(4) {
         assert_eq!(m.peek(at), Some(0), "PIF RAM {at:08x}");
@@ -244,8 +253,12 @@ fn all_zero_pif_write_completes_and_its_checkpoint_restores() {
     let mut restored = cartridge::load(&bytes, 4).unwrap();
     assert_eq!(restored.restore_checkpoint(&cp), Ok(()));
     assert_eq!(restored.digest(), m.digest());
-    run(&mut m, 50);
-    run(&mut restored, 50);
+    for machine in [&mut m, &mut restored] {
+        run(machine, 2 + latency - 1);
+        assert_eq!(machine.device_peek(si::STATUS), Some(si::DMA_BUSY));
+        machine.step().unwrap();
+        assert_eq!(machine.device_peek(si::STATUS), Some(si::INTERRUPT));
+    }
     assert_eq!(restored.digest(), m.digest());
     assert_eq!(checkpoint(&restored), checkpoint(&m));
 }
@@ -787,4 +800,123 @@ fn pi_dma_dom1_a3_reads_open_bus_marks_dirty_and_checkpoints() {
     });
     bad[sum..].copy_from_slice(&hash.to_be_bytes());
     assert_eq!(m.restore_checkpoint(&bad), Err(RestoreError::Cop0));
+}
+
+#[test]
+fn cartridge_joybus_si_dma_yields_between_issue_and_irq_and_checkpoints() {
+    // Original program: start a Joybus PIF_WR64B (control = 1) and PIF_RD64B,
+    // verify SI_STATUS.DMA_BUSY remains asserted across CART_DMA_STEPS (not 32),
+    // verify mid-DMA V14 checkpoint restore, and verify step_frame vs step_frame_fast
+    // idle-folding parity across the full Joybus round-trip. @ref LLP 0005#d2
+    let mut code = vec![
+        lui(T0, 0xA440),
+        ori(T1, ZERO, 0x0302),
+        sw(T1, 0x00, T0), // VI_CTRL
+        ori(T1, ZERO, 0x3000),
+        sw(T1, 0x04, T0), // VI_ORIGIN
+        ori(T1, ZERO, 4),
+        sw(T1, 0x08, T0), // VI_WIDTH
+        ori(T1, ZERO, 10),
+        sw(T1, 0x0C, T0), // VI_V_INTR
+        lui(T1, 16),
+        ori(T1, T1, 20),
+        sw(T1, 0x24, T0), // VI_H_VIDEO
+        lui(T1, 2),
+        ori(T1, T1, 10),
+        sw(T1, 0x28, T0), // VI_V_VIDEO
+        ori(T1, ZERO, 0x0400),
+        sw(T1, 0x30, T0), // VI_X_SCALE
+        sw(T1, 0x34, T0), // VI_Y_SCALE
+        ori(T1, ZERO, 511),
+        sw(T1, 0x1C, T0), // VI_H_SYNC (512 steps/line)
+        ori(T1, ZERO, 19),
+        sw(T1, 0x18, T0), // VI_V_SYNC (10 lines -> 5120 steps/frame)
+        // Issue PIF_WR64B from 0x2000 (1-controller read packet, control = 1).
+        lui(S0, 0xA480),
+        ori(T1, ZERO, 0x2000),
+        sw(T1, 0x00, S0), // SI_DRAM_ADDR
+        lui(S1, 0xBFC0),
+        ori(S1, S1, 0x07C0),
+        sw(S1, 0x10, S0), // PIF_WR64B
+    ];
+    // Keep both polls eligible for idle folding.
+    let issue_wr = code.len();
+    code.extend([
+        lw(T2, 0x18, S0),
+        andi(T2, T2, 1),
+        bne(T2, ZERO, -3),
+        NOP,
+        sw(ZERO, 0x18, S0), // ack MI_SI
+        // Issue PIF_RD64B into 0x2040.
+        ori(T1, ZERO, 0x2040),
+        sw(T1, 0x00, S0),
+        sw(S1, 0x04, S0), // PIF_RD64B
+    ]);
+    code.extend([
+        lw(T2, 0x18, S0),
+        andi(T2, T2, 1),
+        bne(T2, ZERO, -3),
+        NOP,
+        sw(ZERO, 0x18, S0), // ack MI_SI
+        beq(ZERO, ZERO, -1),
+        NOP,
+    ]);
+    let mut bytes = image(&code);
+    bytes[0x2000..0x2004].copy_from_slice(&[0xFF, 1, 4, 1]);
+    bytes[0x2008] = 0xFE;
+    bytes[0x203F] = 1; // CONTROL_JOYBUS
+
+    let pad = Pad {
+        buttons: Pad::A,
+        x: 42,
+        y: -17,
+    };
+    let mut plain = cartridge::load(&bytes, 4).unwrap();
+    let mut fast = cartridge::load(&bytes, 4).unwrap();
+    plain.latch_four([pad, Pad::default(), Pad::default(), Pad::default()]);
+    fast.latch_four([pad, Pad::default(), Pad::default(), Pad::default()]);
+
+    let latency = si::CART_DMA_STEPS as usize;
+    run(&mut plain, issue_wr);
+    assert_eq!(plain.device_peek(si::STATUS), Some(si::DMA_BUSY));
+    run(&mut plain, latency - 1);
+    assert_eq!(plain.device_peek(si::STATUS), Some(si::DMA_BUSY));
+    let mid_wr_cp = checkpoint(&plain);
+    let mut resumed_wr = cartridge::load(&bytes, 4).unwrap();
+    resumed_wr.restore_checkpoint(&mid_wr_cp).unwrap();
+    assert_eq!(resumed_wr.digest(), plain.digest());
+
+    plain.step().unwrap();
+    assert_eq!(plain.device_peek(si::STATUS), Some(si::INTERRUPT));
+    // Let the loop exit, acknowledge SI and issue the read.
+    for _ in 0..16 {
+        plain.step().unwrap();
+        if plain.device_peek(si::STATUS) == Some(si::DMA_BUSY) {
+            break;
+        }
+    }
+    assert_eq!(plain.device_peek(si::STATUS), Some(si::DMA_BUSY));
+    // The returned pad must be the one sampled at issue time.
+    plain.latch_four([Pad::default(); 4]);
+    run(&mut plain, latency - 1);
+    assert_eq!(plain.device_peek(si::STATUS), Some(si::DMA_BUSY));
+    let mid_rd_cp = checkpoint(&plain);
+    let mut resumed_rd = cartridge::load(&bytes, 4).unwrap();
+    resumed_rd.restore_checkpoint(&mid_rd_cp).unwrap();
+
+    plain.step().unwrap();
+    assert_eq!(plain.device_peek(si::STATUS), Some(si::INTERRUPT));
+    assert_eq!(plain.peek(0x8000_2044), Some(pad.word()));
+
+    // Compare fast stepping against normal stepping and both in-flight restores.
+    let s_fast = fast.step_frame_fast(pad, 20_000).unwrap();
+    resumed_wr.step_frame(pad, 20_000).unwrap();
+    plain.step_frame(pad, 20_000).unwrap();
+    resumed_rd.step_frame(pad, 20_000).unwrap();
+
+    assert_eq!(plain.digest(), fast.digest());
+    assert_eq!(resumed_wr.digest(), fast.digest());
+    assert_eq!(resumed_rd.digest(), fast.digest());
+    assert!(s_fast > 2 * u64::from(si::CART_DMA_STEPS));
+    assert_eq!(fast.peek(0x8000_2044), Some(pad.word()));
 }
