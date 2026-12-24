@@ -20,9 +20,10 @@ The standalone player takes a local ROM and one controller. The benchmark runs f
 
 ## How LC64 adapts to each device
 
-- **Memory.** Rewind saves share unchanged [4 KiB pages](cpu/src/pages.rs). Sync checks reuse their checksums.
-- **CPU.** LC64 [compiles frequently executed N64 loops](cpu/src/vr4300_jit.rs) to WebAssembly.
-- **Worker threads.** The [software renderer](sdk/room/rust-rdp-pool.mts) splits the picture into horizontal bands across up to three Web Workers by default.
+- **Footprint.** The full WebAssembly core is about **1.0 MiB** (~250 KiB over Brotli) with zero host imports, keeping startup compile time, instruction-cache pressure and browser memory low across worker threads.
+- **Memory.** Rewind saves pool and share unchanged [4 KiB pages](cpu/src/pages.rs), coalesce contiguous restores and reuse batched [sync checksums](cpu/src/memory_digest.rs).
+- **CPU and RSP.** LC64 [compiles hot VR4300 loops](cpu/src/vr4300_jit.rs) (including inline data-TLB lookup, indirect dispatch and pure-integer FPU) and [RSP vector microcode](cpu/src/rsp_jit.rs) to WebAssembly SIMD.
+- **Worker threads.** The [software renderer](sdk/room/rust-rdp-pool.mts) splits the picture into horizontal bands across up to three Web Workers by default, with SIMD raster, TMEM and [VI scanout](cpu/src/vi.rs) paths.
 - **GPU.** The [WebGL 2 renderer](sdk/room/rust-rdp-webgl2.mts) can drop from 2× to native resolution. The [adapter](sdk/room/rust-n64-adapter.mts) checks GPU load before simplifying textures and restores detail as load falls.
 - **Video chat.** The SDK’s [camera controller](https://github.com/todd-g/longcouch-sdk/blob/main/sdk/play/camera.mjs) adjusts bitrate, resolution and frame rate per connection. Local game timing and dropped clip frames also inform camera quality.
 
