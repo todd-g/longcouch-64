@@ -8,7 +8,7 @@ Use this list to choose a test and report what works on your device. Each row re
 
 | Game or test | Furthest verified point | Setup and limits |
 | --- | --- | --- |
-| Diddy Kong Racing | Menus and player selection | Chrome on macOS at `4d0e344`. The 640 × 237 field filled a 4:3 display. A full race and physical controller were not verified in this check. |
+| Diddy Kong Racing | Menus and player selection | Historical check in Chrome on macOS at `4d0e344`, before the new file picker and controller mapping. Browser version and cartridge revision unknown. The 640 × 237 field filled a 4:3 display. A full race and physical controller were not verified in this check. |
 | Four-seat test cartridge | Input, restart and reload | Automated Chromium and WebKit tests with synthetic controllers. The test cartridge comes from the harness. |
 
 ## Four-controller gameplay harness

@@ -1,7 +1,11 @@
+import { dirname } from 'node:path';
 import { build } from 'esbuild';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { cartridgeImage } from '../sunset/cartridge.mjs';
 
+// Refresh the player and its clean-checkout source archive even on direct builds.
+process.chdir(dirname(import.meta.dirname));
+await import('../scripts/site.mjs');
 process.chdir(import.meta.dirname);
 const bundle = async (entry, define) => (await build({
   absWorkingDir: import.meta.dirname, entryPoints: [entry], bundle: true, minify: true, write: false, format: 'iife', target: 'es2022', define,
@@ -17,5 +21,4 @@ const script = await bundle('browser.mjs', {
 mkdirSync('../site', { recursive: true });
 let html = readFileSync('browser.html', 'utf8').replace('<!--VERSION-->', version);
 if (!existsSync('../site/source.zip')) html = html.replace('<a href="source.zip">Source &amp; license</a>', '<span>Development build</span>');
-if (!existsSync('../site/index.html')) html = html.replace('<a href="index.html">Open player ↗</a>', '');
 writeFileSync('../site/benchmark.html', html.replace('/*BENCH*/', () => script));

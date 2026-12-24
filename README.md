@@ -1,6 +1,6 @@
 # Long Couch 64
 
-**[Play in your browser](https://lc64.longcouch.com/)** · [Run the four-player benchmark](https://lc64.longcouch.com/benchmark) · [Download for offline play](https://lc64.longcouch.com/longcouch-64.zip)
+**[Play in your browser](https://lc64.longcouch.com/)** · [Four-player benchmark](benchmark/README.md#run-in-a-browser) · [Download for offline play](https://lc64.longcouch.com/longcouch-64.zip)
 
 **A Rust N64 emulator for browser multiplayer.** Each device runs the game locally and exchanges controller inputs. Use LC64 on its own or pair it with the [Long Couch SDK](https://github.com/todd-g/longcouch-sdk).
 
