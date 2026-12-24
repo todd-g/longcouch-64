@@ -1131,6 +1131,27 @@ impl Machine {
         true
     }
 
+    /// Configure which controller ports (bits 0..=3) have a Rumble Pak attached.
+    /// Clearing a port's bit also clears its active motor state. Only cartridge
+    /// machines run Joybus Controller Pak commands; non-cartridge machines ignore this call.
+    pub fn set_rumble_pak_mask(&mut self, mask: u8) {
+        if self.cartridge.is_some() {
+            if let Some(si) = self.serial.as_mut() {
+                si.set_rumble_pak_mask(mask);
+            }
+        }
+    }
+
+    /// 4-bit bitmask of controller ports with a Rumble Pak attached.
+    pub fn rumble_pak_mask(&self) -> u8 {
+        self.serial.as_ref().map_or(0, si::Serial::rumble_pak_mask)
+    }
+
+    /// 4-bit bitmask of controller ports whose Rumble Pak motor is currently spinning.
+    pub fn rumble_state(&self) -> u8 {
+        self.serial.as_ref().map_or(0, si::Serial::rumble_state)
+    }
+
     fn build(image: &[u32], load: u32, entry: Option<u32>, video: bool) -> Machine {
         let phys = (load & 0x1FFF_FFFF) as usize;
         assert!(
