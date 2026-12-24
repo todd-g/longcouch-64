@@ -1,0 +1,47 @@
+name: Game compatibility
+description: Share a reproducible result for one game, revision and setup.
+title: "[Game] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Check the [compatibility list](https://github.com/todd-g/longcouch-64/blob/main/docs/compatibility.md) and search existing issues first. Use text only. Never attach game files, recordings, saves, memory, raw logs, device IDs or room links. Report security issues privately.
+  - type: input
+    id: game
+    attributes:
+      label: Game, region and revision
+      placeholder: "Game title, US, revision 1"
+    validations:
+      required: true
+  - type: input
+    id: build
+    attributes:
+      label: LC64 release or commit and host
+      description: For the hosted player, give the test date if the build is unknown. Identify any custom settings.
+    validations:
+      required: true
+  - type: input
+    id: device
+    attributes:
+      label: Device model, OS, browser version and controller
+    validations:
+      required: true
+  - type: dropdown
+    id: milestone
+    attributes:
+      label: Furthest point reached
+      options:
+        - Failed before title
+        - Title or menus
+        - Controllable gameplay
+        - One complete race or match
+        - Full game completed
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: What happened and how to repeat it
+      description: Include the scene, number of players, controls, how long you played, graphics and audio issues, and what happened after a restart. Mention anything you did not try.
+    validations:
+      required: true

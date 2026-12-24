@@ -19,6 +19,32 @@ for (const engine of [chromium, webkit]) {
     const report = await page.evaluate(() => window.report);
     assert.deepEqual(errors, []);
     assert(!report.error, report.error);
+    // Report a small summary. A local file or blocked clipboard must still work.
+    await page.evaluate(() => Object.defineProperty(navigator, 'clipboard', { configurable: true, value: undefined }));
+    await page.click('#copy');
+    const summary = await page.locator('#manual').inputValue();
+    assert.equal(await page.locator('#manual').isVisible(), true);
+    assert.match(summary, /30 rollbacks · 120 ticks replayed/);
+    assert(!summary.includes(report.delayed.ramSha256));
+    await page.evaluate(() => {
+      Object.defineProperty(navigator, 'clipboard', { value: { writeText: async text => { window.copied = text; } } });
+    });
+    await page.click('#copy');
+    assert.equal(await page.evaluate(() => window.copied), summary);
+    for (const width of [360, 390, 844, 1280]) {
+      await page.setViewportSize({ width, height: 740 });
+      assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+    }
+    // A failed retry must not offer a stale successful result.
+    await page.evaluate(() => { window.Worker = class { constructor() { throw Error('Workers unavailable'); } }; });
+    await page.click('#go');
+    await page.waitForFunction(() => window.report?.error);
+    assert.equal(await page.locator('#copy').isVisible(), false);
+    assert.equal(await page.locator('#manual').inputValue(), '');
+    assert.equal(await page.locator('#result').textContent(), '');
+    assert.equal(await page.locator('#phase').textContent(), 'Test incomplete');
+    assert.deepEqual(errors, []);
+    assert.deepEqual(requests, []);
     const result = { browser: engine.name(), version: browser.version(), cpu: cpus()[0].model, wasmSha256, ...report };
     results.push(result);
     console.log(result);

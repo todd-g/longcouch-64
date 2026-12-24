@@ -1,0 +1,42 @@
+name: Player, input or synchronization bug
+description: Report a browser, controller, replay, package or benchmark problem.
+title: "[Bug] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        For security issues, follow [private reporting instructions](https://github.com/todd-g/longcouch-64/blob/main/SECURITY.md). Use text only here. Omit game files, saves, memory, media, full logs, credentials, unique identifiers and private links.
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Standalone player
+        - Controller or keyboard
+        - Four-player benchmark
+        - Rewind or checkpoint
+        - Build or package
+        - Other
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Version or commit, OS, device and browser
+      description: Include test date for an unversioned page. For input issues add controller model, USB or Bluetooth and selected layout.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Smallest reproduction
+      description: Start from a fresh tab or launch. Include settings, input order and whether a second attempt reproduced it.
+    validations:
+      required: true
+  - type: textarea
+    id: outcome
+    attributes:
+      label: Expected and actual result
+      description: Include the earliest visible problem and any control case that worked. For the benchmark, paste the short summary if available.
+    validations:
+      required: true

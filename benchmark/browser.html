@@ -1,22 +1,66 @@
 <!doctype html>
-<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Four-player benchmark · Long Couch 64</title>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'unsafe-inline'; worker-src blob:; base-uri 'none'; form-action 'none'">
+<title>Four-player rollback test · Long Couch 64</title>
 <style>
-body{margin:3rem auto;padding:0 1rem;max-width:38rem;background:#100e27;color:#faf9ff;font:16px/1.5 system-ui}
-small,button{font-weight:700;letter-spacing:.05em}small{color:#75e7cc}
-h1{font-size:clamp(1.7rem,6vw,2.4rem);line-height:1.1;margin:.5rem 0}
-canvas,progress{display:block;width:100%;image-rendering:pixelated;accent-color:#75e7cc}
-canvas{background:#19163a;border-radius:10px}progress{height:6px;margin:1rem 0}
-button{background:#fed055;color:#100e27;padding:1rem;border:0;border-radius:8px;cursor:pointer}
-button:disabled{opacity:.6}footer{color:#c4bfdf;margin-top:1rem;font-size:.9rem}
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+body{margin:0 auto;padding:0 5vw;max-width:1280px;background:#f5f2ea;color:#172d29;font:16px/1.48 system-ui,sans-serif}
+header,footer{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;padding:23px 0}
+header{border-bottom:1px solid #c5c9be;font-weight:800;font-size:24px;letter-spacing:-1px}
+header b{color:#be422a}
+small,footer,#phase,#status{font:600 13px/1.45 ui-monospace,monospace}
+small{letter-spacing:.09em;color:#a53620;text-transform:uppercase}
+main{display:grid;grid-template-columns:1fr 1.14fr;align-items:center;gap:6%;padding:clamp(28px,6vh,74px) 0}
+h1{font-size:clamp(36px,4.6vw,62px);letter-spacing:-.052em;line-height:1.04;margin:12px 0 20px}
+p{margin:12px 0}
+button{background:#17483f;color:white;font:700 16px system-ui;padding:15px 22px;border:0;border-radius:9px;cursor:pointer}
+button:hover{background:#236854}button:disabled{opacity:.65;cursor:progress}
+#go{margin:12px 0}#copy{background:transparent;border:1px solid #17483f;color:#17483f;font-size:14px;padding:10px 12px}
+figure{margin:0;min-width:0}
+#screen{position:relative;border-radius:14px;overflow:hidden;border:6px solid #172d29}
+canvas{display:block;width:100%;aspect-ratio:4/3;image-rendering:pixelated;background:#18132e}
+#grid{position:absolute;inset:0;display:grid;grid-template-columns:1fr 1fr;gap:2px;background:#527067}
+#grid span{display:grid;place-content:center;background:#143932;color:#89efd4;font:800 clamp(36px,5vw,76px) system-ui;letter-spacing:-.06em}
+#grid span:nth-child(2){color:#ffd464}#grid span:nth-child(3){color:#b4ed80}#grid span:nth-child(4){color:#d1b5ff}
+progress{display:block;width:100%;height:9px;margin:14px 0 8px;accent-color:#be422a}
+#status{min-height:2.9em}#phase{color:#36554c}
+#result{font-size:15px}textarea{width:100%;height:10em;font-size:16px}
+footer{border-top:1px solid #c5c9be;color:#40534e;font-weight:400}
+a{color:inherit;text-underline-offset:4px}header a{font-size:14px;letter-spacing:0}
+details{font-size:15px;padding:0 0 20px;max-width:72ch}
+summary{font-weight:650;cursor:pointer}
+@media(max-width:740px){main{display:block;padding:18px 0 4px}header{padding:12px 0;font-size:21px}h1{font-size:34px;margin:6px 0}p{margin:6px 0}#go{margin:8px 0;width:100%}figure{margin:10px auto;max-width:440px}#status{min-height:0}#result:empty{display:none}}
 </style>
-<small>LONG COUCH 64</small><h1>Four players, one race</h1>
-<p>Four copies of the game run in this browser. First they get every input on time. Then we delay ten turns and check whether all four recover.</p>
-<canvas width="160" height="120" id="race" aria-label="Player one's view of the split-screen race"></canvas>
-<progress id="progress" max="240" value="0"></progress>
-<strong id="phase">Two runs · about eight seconds</strong>
-<p id="status" role="status">Keep this tab in the foreground.</p><p id="result"></p>
+<header><div>Long Couch <b>64</b></div><a href="index.html">Open player ↗</a></header>
+<main>
+<div>
+<small>Four-player rollback test</small>
+<h1>Can four players stay in sync?</h1>
+<p>Four copies of a test race run on this device. First, every turn arrives on time. Then we delay ten turns and check whether all four copies finish with the same game memory.</p>
 <button id="go">Run benchmark</button>
-<footer>Scripted controls · No network or camera · The display shows one copy. The p95 response time is the time within which all four workers replied in 95% of measured ticks.
-<br>For the source and license notices, open <code>source.zip</code> in the player download. See <code>LICENSE</code> and <code>cpu/NOTICES.md</code>.</footer>
-<script>/*BENCH*/</script></html>
+<div id="phase">Two runs · about eight seconds</div>
+<p id="result"></p>
+<button id="copy" hidden>Copy summary</button>
+<textarea id="manual" readonly hidden aria-label="Benchmark summary for manual copying"></textarea>
+</div>
+<figure>
+<div id="screen">
+<canvas width="160" height="120" id="race" aria-label="Split-screen race from the first emulator"></canvas>
+<div id="grid" aria-hidden="true"><span>P1</span><span>P2</span><span>P3</span><span>P4</span></div>
+</div>
+<progress id="progress" aria-label="Current run" max="240" value="0"></progress>
+<figcaption id="status">No ROM needed. Keep this tab in the foreground.</figcaption>
+</figure>
+</main>
+<details><summary>What does this measure?</summary>
+<p>Each worker runs an emulator with four scripted drivers. You see the first worker’s screen. The test simulates late input locally. It measures neither internet latency nor commercial game performance.</p>
+<p>For each late turn, three other copies rewind and replay four ticks each. We check the drivers, state checksums and final RAM. A memory match can still come with visible hitches.</p>
+<p>On 95% of measured ticks, all four workers replied within the reported p95 time. At 60 Hz, a tick has 16.67 ms. A slow device, background tab or screen recording can affect timing.</p>
+<p>Results stay here. Copy a summary to share it yourself. For failures, try a fresh tab with enough free memory and a current browser.</p>
+</details>
+<footer><span>LC64 · v<!--VERSION--> · Scripted input</span><a href="source.zip">Source &amp; license</a></footer>
+<script>/*BENCH*/</script>
+</html>

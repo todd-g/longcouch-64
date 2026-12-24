@@ -107,8 +107,15 @@ async function benchmark(late) {
 
 $('go').onclick = async () => {
   $('go').disabled = true;
+  $('status').removeAttribute('role');
   $('status').textContent = 'Starting four emulators…';
   $('result').textContent = '';
+  $('progress').value = 0;
+  $('grid').hidden = true;
+  $('race').getContext('2d').clearRect(0, 0, 160, 120);
+  $('copy').hidden = $('manual').hidden = true;
+  $('manual').value = '';
+  $('copy').textContent = 'Copy summary';
   window.report = null;
   try {
     $('phase').textContent = '1 / 2 · On-time inputs';
@@ -117,13 +124,37 @@ $('go').onclick = async () => {
     const delayed = await benchmark(true);
     check(control.ramSha256 === delayed.ramSha256, 'The delayed race diverged from the control');
     window.report = { control, delayed };
+    $('status').setAttribute('role', 'status');
     $('phase').textContent = 'Both races complete';
     $('status').textContent = 'All four copies match the on-time race · 4 MiB checked per copy';
-    $('result').textContent = '30 corrections · 120 ticks replayed · Four-worker response at p95 was ' +
+    $('result').textContent = delayed.peerRollbacks + ' rollbacks · ' + delayed.replayed +
+      ' ticks replayed. Four-worker p95 was ' +
       control.fourPeerP95Ms + ' ms on time and ' + delayed.fourPeerP95Ms + ' ms with late turns. ' +
       delayed.batchesOverBudget + ' of 204 measured ticks exceeded 16.67 ms in the delayed race.';
+    $('manual').value = 'LC64 v' + LC64_VERSION + ' · Four local copies · Scripted inputs\n' +
+      $('status').textContent + '\n' + $('result').textContent;
+    $('copy').hidden = false;
   } catch (e) {
+    $('status').setAttribute('role', 'alert');
+    $('phase').textContent = 'Test incomplete';
+    $('grid').hidden = false;
     window.report = { error: String(e) };
     $('status').textContent = String(e);
-  } finally { $('go').disabled = false; }
+  } finally {
+    $('go').disabled = false;
+    $('go').textContent = 'Run again';
+  }
+};
+
+$('copy').onclick = async () => {
+  const summary = $('manual').value;
+  try {
+    await navigator.clipboard.writeText(summary);
+    if ($('manual').value === summary) $('copy').textContent = 'Copied';
+  } catch {
+    if ($('manual').value !== summary) return;
+    $('manual').hidden = false;
+    $('manual').focus();
+    $('manual').select();
+  }
 };

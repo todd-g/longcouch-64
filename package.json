@@ -1,6 +1,6 @@
 {
   "name": "@longcouch/n64",
-  "version": "0.1.0-alpha.0",
+  "version": "0.1.0-alpha.1",
   "private": true,
   "type": "module",
   "description": "Long Couch 64 is a standalone Rust N64 emulator for browsers and Node.js.",

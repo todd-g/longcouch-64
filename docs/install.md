@@ -18,7 +18,7 @@ For a local hardware change, run the smallest relevant test under [cpu/tests](..
 Given the npm tarball, install it into the consuming app. This local alpha is not available by registry name.
 
 ```sh
-npm install ../longcouch-64/longcouch-n64-0.1.0-alpha.0.tgz
+npm install ../longcouch-64/longcouch-n64-0.1.0-alpha.1.tgz
 ```
 
 Save this as `first-frame.mjs`. Supply a compatible **big-endian** cartridge. Only the standalone player converts swapped byte orders.
