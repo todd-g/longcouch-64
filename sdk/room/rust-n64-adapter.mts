@@ -46,6 +46,8 @@ export interface RustN64WasmExports {
   oc_load_elf_ram(ptr: number, len: number, ramMib: number): number;
   oc_free(m: number): void;
   oc_latch_four(m: number, a: number, b: number, c: number, d: number): number;
+  oc_set_rumble_pak_mask?(m: number, mask: number): void;
+  oc_rumble_state?(m: number): number;
   oc_step_frame(m: number, pad0: number, budget: number): bigint;
   oc_step_frame_fast(m: number, pad0: number, budget: number): bigint;
   oc_digest(m: number): bigint;
@@ -258,6 +260,10 @@ export interface RustN64Machine extends SystemMachine {
   wasmMemoryBytes(): number;
   /** Apply deterministic big-endian RDRAM cheat/unlock patches (8-bit or 16-bit). */
   applyRamPatches(patches: readonly { address: number; width: 1 | 2; value: number }[]): void;
+  /** Configure which controller ports (bits 0..3) have a Rumble Pak attached. */
+  setRumblePakMask(mask: number): void;
+  /** 4-bit bitmask of controller ports whose Rumble Pak motor is currently spinning. */
+  rumbleState(): number;
   diagnostics(): RustN64Diagnostics;
 }
 
@@ -1907,6 +1913,16 @@ export async function openRustN64Machine(options: RustN64OpenOptions): Promise<R
     }
   };
 
+  const setRumblePakMask = (mask: number): void => {
+    if (closed) return;
+    exports.oc_set_rumble_pak_mask?.(handle, (mask | 0) & 0x0f);
+  };
+
+  const rumbleState = (): number => {
+    if (closed || !exports.oc_rumble_state) return 0;
+    return exports.oc_rumble_state(handle) & 0x0f;
+  };
+
   return {
     info,
     get frame() {
@@ -1926,6 +1942,8 @@ export async function openRustN64Machine(options: RustN64OpenOptions): Promise<R
     importCheckpointBytes,
     wasmMemoryBytes,
     applyRamPatches,
+    setRumblePakMask,
+    rumbleState,
     diagnostics,
     close() {
       if (closed) return;

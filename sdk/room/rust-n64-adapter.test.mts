@@ -1210,3 +1210,225 @@ test('custom external GPU renderer receives fresh VI metadata objects that can b
     m.close();
   }
 });
+
+test('openRustN64Machine exposes deterministic Rumble Pak state across checkpoints and rollback', async () => {
+  // Build a synthetic big-endian N64 cartridge that waits for VI_V_INTR each frame,
+  // reads P0 & P1 pads, probes Rumble Pak ID (0x8000) on port 0, and writes P0 A -> ch0 motor
+  // and P1 A -> ch1 motor (0xC000).
+  const rom = new Uint8Array(0x1000 + (1 << 20));
+  const dv = new DataView(rom.buffer);
+  dv.setUint32(0, 0x80371240, false);
+  dv.setUint32(8, 0x80001000, false);
+
+  const code: number[] = [];
+  const lui = (rt: number, imm: number) => code.push(((15 << 26) | (rt << 16) | (imm & 0xffff)) >>> 0);
+  const ori = (rt: number, rs: number, imm: number) =>
+    code.push(((13 << 26) | (rs << 21) | (rt << 16) | (imm & 0xffff)) >>> 0);
+  const andi = (rt: number, rs: number, imm: number) =>
+    code.push(((12 << 26) | (rs << 21) | (rt << 16) | (imm & 0xffff)) >>> 0);
+  const srl = (rd: number, rt: number, sa: number) =>
+    code.push(((rt << 16) | (rd << 11) | ((sa & 31) << 6) | 2) >>> 0);
+  const lw = (rt: number, off: number, base: number) =>
+    code.push(((35 << 26) | (base << 21) | (rt << 16) | (off & 0xffff)) >>> 0);
+  const lbu = (rt: number, off: number, base: number) =>
+    code.push(((36 << 26) | (base << 21) | (rt << 16) | (off & 0xffff)) >>> 0);
+  const sb = (rt: number, off: number, base: number) =>
+    code.push(((40 << 26) | (base << 21) | (rt << 16) | (off & 0xffff)) >>> 0);
+  const sw = (rt: number, off: number, base: number) =>
+    code.push(((43 << 26) | (base << 21) | (rt << 16) | (off & 0xffff)) >>> 0);
+  const beq = (rs: number, rt: number, off: number) =>
+    code.push(((4 << 26) | (rs << 21) | (rt << 16) | (off & 0xffff)) >>> 0);
+  const j = (addr: number) => code.push(((2 << 26) | ((addr >>> 2) & 0x03ffffff)) >>> 0);
+  const nop = () => code.push(0);
+
+  const [vi, mi, si, pif, ram, tmp, val] = [8, 9, 10, 11, 12, 13, 14];
+  lui(vi, 0xa440);
+  lui(mi, 0xa430);
+  lui(si, 0xa480);
+  lui(pif, 0xbfc0);
+  ori(pif, pif, 0x07c0);
+  lui(ram, 0x8000);
+
+  // Configure minimal progressive VI (16x16 RGBA32, 128 steps/line, V_SYNC=35, V_INTR=2)
+  for (const [off, v] of [
+    [0x00, 0x303],
+    [0x04, 0x00004000],
+    [0x08, 16],
+    [0x0c, 2],
+    [0x1c, 127],
+    [0x24, 16],
+    [0x28, 32],
+    [0x30, 0x400],
+    [0x34, 0x400],
+    [0x18, 35],
+  ]) {
+    lui(tmp, v >>> 16);
+    ori(tmp, tmp, v & 0xffff);
+    sw(tmp, off, vi);
+  }
+
+  const emitSi = (src: number, dst: number) => {
+    ori(tmp, 0, src);
+    sw(tmp, 0x00, si); // SI_DRAM_ADDR = src
+    sw(pif, 0x10, si); // PIF_WR64B
+    lw(val, 0x00, pif); // serialize transfer
+    ori(tmp, 0, dst);
+    sw(tmp, 0x00, si); // SI_DRAM_ADDR = dst
+    sw(pif, 0x04, si); // PIF_RD64B
+    lw(val, 0x00, pif); // serialize transfer
+  };
+
+  const loopAddr = 0x80001000 + code.length * 4;
+  // Wait for MI_INTR & MI_VI (bit 3 = 0x08), then clear via VI_V_CURRENT.
+  const waitIdx = code.length;
+  lw(tmp, 0x08, mi);
+  andi(tmp, tmp, 0x08);
+  beq(tmp, 0, waitIdx - (code.length + 1));
+  nop();
+  sw(0, 0x10, vi);
+
+  // 1. Read P0 & P1 buttons (0x2000 -> 0x2100).
+  emitSi(0x2000, 0x2100);
+  // 2. Probe port 0 Rumble Pak at 0x8000 (0x2040 -> 0x2140).
+  emitSi(0x2040, 0x2140);
+  // 3. Copy P0 A (0x80002103 bit 7) -> 0x80002085 and write ch0 motor (0x2080 -> 0x2180).
+  lbu(tmp, 0x2103, ram);
+  andi(tmp, tmp, 0x80);
+  srl(tmp, tmp, 7);
+  sb(tmp, 0x2085, ram);
+  emitSi(0x2080, 0x2180);
+  // 4. Copy P1 A (0x8000210a bit 7) -> 0x800020c6 and write ch1 motor (0x20c0 -> 0x21c0).
+  lbu(tmp, 0x210a, ram);
+  andi(tmp, tmp, 0x80);
+  srl(tmp, tmp, 7);
+  sb(tmp, 0x20c6, ram);
+  emitSi(0x20c0, 0x21c0);
+
+  j(loopAddr);
+  nop();
+
+  for (let i = 0; i < code.length; i++) dv.setUint32(0x1000 + i * 4, code[i]!, false);
+
+  // Packet 1 (0x2000): read pads on ch0 (bytes 3..6) and ch1 (bytes 10..13)
+  rom.set([1, 4, 0x01, 0, 0, 0, 0, 1, 4, 0x01, 0, 0, 0, 0, 0xfe], 0x2000);
+  rom[0x203f] = 0x01;
+  // Packet 2 (0x2040): probe read 0x8000 on ch0 (response bytes 5..36)
+  rom.set([3, 33, 0x02, 0x80, 0x01], 0x2040);
+  rom[0x2040 + 38] = 0xfe;
+  rom[0x207f] = 0x01;
+  // Packet 3 (0x2080): motor write to 0xC000 on ch0 (data[2] at byte 5)
+  rom.set([35, 1, 0x03, 0xc0, 0x1b], 0x2080);
+  rom[0x2080 + 38] = 0xfe;
+  rom[0x20bf] = 0x01;
+  // Packet 4 (0x20c0): skip ch0, motor write to 0xC000 on ch1 (data[2] at byte 6)
+  rom.set([0x00, 35, 1, 0x03, 0xc0, 0x1b], 0x20c0);
+  rom[0x20c0 + 39] = 0xfe;
+  rom[0x20ff] = 0x01;
+
+  const ref = await openRustN64Machine({
+    wasm: wasmBytes,
+    rom,
+    format: 'cartridge',
+    ramMiB: 4,
+    gameId: 'rumble-smoke',
+    contentId: 'rumble-smoke-v1',
+    activeSlots: [0, 1],
+    localSlot: 0,
+    delay: 0,
+    rollbackMax: 8,
+    rdpWorkers: 0,
+  });
+  const cand = await openRustN64Machine({
+    wasm: wasmBytes,
+    rom,
+    format: 'cartridge',
+    ramMiB: 4,
+    gameId: 'rumble-smoke',
+    contentId: 'rumble-smoke-v1',
+    activeSlots: [0, 1],
+    localSlot: 0,
+    delay: 0,
+    rollbackMax: 8,
+    rdpWorkers: 0,
+  });
+  try {
+    // Default mask 0: motor stays off and probe returns zeros.
+    assert.equal(ref.rumbleState(), 0);
+    ref.step({ pads: { 0: pad(1 << 0), 1: pad(1 << 0) } });
+    assert.equal(ref.rumbleState(), 0);
+    assert.equal(ref.memory('rdram')!.read32(0x80002148), 0);
+
+    // Enable Rumble Paks on ports 0 and 1.
+    ref.setRumblePakMask(0b0011);
+    cand.setRumblePakMask(0b0011);
+
+    // Frame 1: P0 A held -> motor bit 0 ON, probe reads 0x80 bytes.
+    ref.step({ pads: { 0: pad(1 << 0), 1: ZERO_INPUT } });
+    assert.equal(ref.rumbleState(), 0b0001);
+    assert.equal(ref.memory('rdram')!.read32(0x80002148), 0x80808080);
+
+    // Capture checkpoint & raw V14 bytes while motor bit 0 is ON, then turn motor OFF.
+    const cp = ref.captureCheckpoint!();
+    const rawCp = ref.exportCheckpointBytes();
+    ref.step({ pads: { 0: ZERO_INPUT, 1: ZERO_INPUT } });
+    assert.equal(ref.rumbleState(), 0);
+
+    // Restore opaque checkpoint -> motor bit 0 is ON again.
+    ref.restoreCheckpoint!(cp);
+    assert.equal(ref.rumbleState(), 0b0001);
+
+    // Import raw V14 bytes into a fresh machine -> preserves pak mask and active motor.
+    const fresh = await openRustN64Machine({
+      wasm: wasmBytes,
+      rom,
+      format: 'cartridge',
+      ramMiB: 4,
+      gameId: 'rumble-smoke',
+      contentId: 'rumble-smoke-v1',
+      activeSlots: [0, 1],
+      localSlot: 0,
+      delay: 0,
+      checkpoint: rawCp,
+      rdpWorkers: 0,
+    });
+    try {
+      assert.equal(fresh.rumbleState(), 0b0001);
+      // Clearing pak mask immediately turns off motor.
+      fresh.setRumblePakMask(0);
+      assert.equal(fresh.rumbleState(), 0);
+    } finally {
+      fresh.close();
+    }
+
+    // Rollback test: sync cand to ref's state, then withhold P1 pressing A for 2 frames.
+    cand.importCheckpointBytes(rawCp, ref.frame);
+    assert.equal(cand.rumbleState(), 0b0001);
+    const fStart = ref.frame;
+    const r1 = ref.step({ pads: { 0: ZERO_INPUT, 1: pad(1 << 0) } });
+    const r2 = ref.step({ pads: { 0: ZERO_INPUT, 1: pad(1 << 0) } });
+    assert.equal(ref.rumbleState(), 0b0010);
+
+    // Cand predicts P1 idle -> motor turns off on frame fStart.
+    cand.step({ pads: { 0: ZERO_INPUT }, arrivals: [] });
+    assert.equal(cand.rumbleState(), 0);
+    // Late P1 A arrives for fStart and fStart+1 -> rollback restores motor bit 1 ON!
+    const c2 = cand.step({
+      pads: { 0: ZERO_INPUT },
+      arrivals: [
+        { slot: 1, frame: fStart, pad: pad(1 << 0) },
+        { slot: 1, frame: fStart + 1, pad: pad(1 << 0) },
+      ],
+    });
+    assert.equal(cand.diagnostics().rollbacks, 1);
+    assert.equal(cand.rumbleState(), 0b0010);
+    assert.equal(c2.checkpointHash, r2.checkpointHash);
+    assert.notEqual(r1.checkpointHash, null);
+  } finally {
+    ref.close();
+    cand.close();
+  }
+  // Closed machine safely returns 0 and ignores mask updates.
+  assert.equal(ref.rumbleState(), 0);
+  ref.setRumblePakMask(0b1111);
+  assert.equal(ref.rumbleState(), 0);
+});

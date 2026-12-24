@@ -920,3 +920,113 @@ fn cartridge_joybus_si_dma_yields_between_issue_and_irq_and_checkpoints() {
     assert!(s_fast > 2 * u64::from(si::CART_DMA_STEPS));
     assert_eq!(fast.peek(0x8000_2044), Some(pad.word()));
 }
+
+#[test]
+fn rumble_pak_joybus_and_checkpoint_round_trip() {
+    // Guest runs four sequential SI PIF_WR64B + PIF_RD64B Joybus packets:
+    //   0x2000 -> 0x2200: status on ch0..3
+    //   0x2040 -> 0x2240: init write (0x80 to 0x8000) on ch0
+    //   0x2080 -> 0x2280: probe read (0x8000) on ch0
+    //   0x20C0 -> 0x22C0: motor ON write (0x01 to 0xC000) on ch0
+    //   0x2100 -> 0x2300: motor OFF write (0x00 to 0xC000) on ch0
+    let mut code = vec![
+        lui(S0, 0xA480), // SI base
+        lui(S1, 0xBFC0),
+        ori(S1, S1, 0x07C0), // PIF_RAM
+    ];
+    let emit_si_xfer = |code: &mut Vec<u32>, src: u16, dst: u16| {
+        code.extend([
+            ori(T0, ZERO, src),
+            sw(T0, 0x00, S0), // SI_DRAM_ADDR = src
+            sw(S1, 0x10, S0), // PIF_WR64B
+            // Serialize by reading PIF RAM word 0 (drains pending SI transfer).
+            lw(T1, 0x00, S1),
+            ori(T0, ZERO, dst),
+            sw(T0, 0x00, S0), // SI_DRAM_ADDR = dst
+            sw(S1, 0x04, S0), // PIF_RD64B
+            lw(T1, 0x00, S1),
+        ]);
+    };
+    emit_si_xfer(&mut code, 0x2000, 0x2200);
+    emit_si_xfer(&mut code, 0x2040, 0x2240);
+    emit_si_xfer(&mut code, 0x2080, 0x2280);
+    emit_si_xfer(&mut code, 0x20C0, 0x22C0);
+    let after_on_steps = code.len();
+    emit_si_xfer(&mut code, 0x2100, 0x2300);
+    code.extend([beq(ZERO, ZERO, -1), NOP]);
+
+    let mut rom = image(&code);
+    // Packet 0 (0x2000): status on channels 0..3
+    for ch in 0..4 {
+        let p = 0x2000 + ch * 6;
+        rom[p..p + 6].copy_from_slice(&[1, 3, 0x00, 0, 0, 0]);
+    }
+    rom[0x2000 + 24] = 0xFE;
+    rom[0x203F] = 0x01;
+    // Packet 1 (0x2040): init write 0x80 to 0x8000 on ch0
+    rom[0x2040..0x2045].copy_from_slice(&[35, 1, 0x03, 0x80, 0x01]);
+    rom[0x2045..0x2065].fill(0x80);
+    rom[0x2040 + 38] = 0xFE;
+    rom[0x207F] = 0x01;
+    // Packet 2 (0x2080): probe read 0x8000 on ch0
+    rom[0x2080..0x2085].copy_from_slice(&[3, 33, 0x02, 0x80, 0x01]);
+    rom[0x2080 + 38] = 0xFE;
+    rom[0x20BF] = 0x01;
+    // Packet 3 (0x20C0): motor ON write 0x01 to 0xC000 on ch0
+    rom[0x20C0..0x20C5].copy_from_slice(&[35, 1, 0x03, 0xC0, 0x1B]);
+    rom[0x20C5..0x20E5].fill(0x01);
+    rom[0x20C0 + 38] = 0xFE;
+    rom[0x20FF] = 0x01;
+    // Packet 4 (0x2100): motor OFF write 0x00 to 0xC000 on ch0
+    rom[0x2100..0x2105].copy_from_slice(&[35, 1, 0x03, 0xC0, 0x1B]);
+    rom[0x2100 + 38] = 0xFE;
+    rom[0x213F] = 0x01;
+
+    let mut m = cartridge::load(&rom, 4).unwrap();
+    assert_eq!(m.rumble_pak_mask(), 0);
+    assert_eq!(m.rumble_state(), 0);
+    m.set_rumble_pak_mask(0b0101);
+    assert_eq!(m.rumble_pak_mask(), 0b0101);
+
+    // Run through status, init, probe, and motor ON.
+    run(&mut m, after_on_steps);
+    assert_eq!(m.rumble_state(), 0b0001);
+    // Check status replies in RDRAM 0x2200: ch0 & ch2 report pak (0x01), ch1 & ch3 report none (0x02).
+    assert_eq!(m.peek(0x80002204), Some(0x0001_0103)); // ch0 [00, 01] followed by ch1 [01, 03]
+    assert_eq!(m.peek(0x80002208), Some(0x0005_0002)); // ch1 [cmd=00, 05, 00, 02]
+    assert_eq!(m.peek(0x80002210), Some(0x0001_0103)); // ch2 [00, 01] followed by ch3 [01, 03]
+    assert_eq!(m.peek(0x80002214), Some(0x0005_0002)); // ch3 [cmd=00, 05, 00, 02]
+    // Probe read at 0x8000 returned 0x80 bytes starting at 0x2285.
+    assert_eq!(m.peek(0x80002288), Some(0x8080_8080));
+
+    let cp_on = checkpoint(&m);
+    let pages_on = m.save_pages(None);
+    let digest_on = m.digest();
+
+    // Continue through motor OFF.
+    run(&mut m, 16);
+    assert_eq!(m.rumble_state(), 0);
+
+    // Restore V14 checkpoint into a fresh machine: preserves both pak mask and active motor.
+    let mut fresh = cartridge::load(&rom, 4).unwrap();
+    fresh.restore_checkpoint(&cp_on).unwrap();
+    assert_eq!(fresh.rumble_pak_mask(), 0b0101);
+    assert_eq!(fresh.rumble_state(), 0b0001);
+    assert_eq!(fresh.digest(), digest_on);
+
+    // Restore page snapshot into original machine: motor turns back ON, then OFF again on replay.
+    m.restore_pages(&pages_on).unwrap();
+    assert_eq!(m.rumble_state(), 0b0001);
+    assert_eq!(m.digest(), digest_on);
+    run(&mut m, 16);
+    assert_eq!(m.rumble_state(), 0);
+
+    // Exercise C FFI exports directly.
+    unsafe {
+        let ptr = Box::into_raw(Box::new(fresh));
+        assert_eq!(longcouch_64::ffi::oc_rumble_state(ptr), 0b0001);
+        longcouch_64::ffi::oc_set_rumble_pak_mask(ptr, 0);
+        assert_eq!(longcouch_64::ffi::oc_rumble_state(ptr), 0);
+        longcouch_64::ffi::oc_free(ptr);
+    }
+}

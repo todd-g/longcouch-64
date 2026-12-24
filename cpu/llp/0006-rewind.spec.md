@@ -10,7 +10,7 @@ Reuse a candidate page only when its bytes agree. A checksum match alone permits
 
 ### D3
 
-[The checkpoint codec](../src/checkpoint.rs) defines the layout. Cartridge format 14 includes processor, device, TLB and graphics state, the held display list end and 4 or 8 MiB of RAM. Other machine kinds have their own layouts. Change the version when changing saved state, document compatibility, and test rejection as well as a round trip.
+[The checkpoint codec](../src/checkpoint.rs) defines the layout. Cartridge format 14 includes processor, device, TLB and graphics state, the held display list end and 4 or 8 MiB of RAM. Other machine kinds have their own layouts. [SI](../src/si.rs) keeps `STATE_BYTES = 88` compatible with existing format 14 checkpoints by packing cartridge-only 4-bit Rumble Pak attachment and motor masks into previously unused high bits (`16..19` and `20..23`) of `word(8)` (zero by default; rejected on non-cartridge formats and when a motor bit is set without its pak bit). Change the version when changing saved state, document compatibility, and test rejection as well as a round trip.
 
 Use the same emulator build on all peers. The [cartridge timing change](0005-devices.spec.md#d2) keeps the V14 byte layout but changes interrupt scheduling. Earlier decoders reject in-flight SI transfers with more than 32 steps remaining, and earlier builds can diverge on later inputs even if a checkpoint loads.
 

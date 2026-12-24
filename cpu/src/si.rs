@@ -1,8 +1,8 @@
 //! A timed SI path. Without a cartridge only one PIF request is supported:
 //! read all four wired controllers. Other commands, overlapping DMA and
 //! partial register accesses halt. Cartridge machines run a general Joybus
-//! PIF: controller status/reset/buttons and Controller Pak (none inserted)
-//! on channels 0..3, the cartridge EEPROM on channel 4, the CIC-6105
+//! PIF: controller status/reset/buttons and optional Rumble Pak (default: none
+//! inserted) on channels 0..3, the cartridge EEPROM on channel 4, the CIC-6105
 //! challenge, and direct CPU access to PIF RAM. Timing and the sampling
 //! instant are diagnostic choices.
 use crate::cartridge::{Eeprom, EepromKind};
@@ -38,12 +38,19 @@ const CONTROL_JOYBUS: u8 = 0x01;
 const CONTROL_CHALLENGE: u8 = 0x02;
 
 /// Standard controller status: type 0x0005, then the pak byte.
-/// 0x02 is hardware's "no pak inserted" (0x01 would be "pak present").
+/// 0x02 is hardware's "no pak inserted" (0x01 is "pak present").
 pub const CONTROLLER_STATUS: [u8; 3] = [0x05, 0x00, 0x02];
+/// Standard controller status with a Controller/Rumble Pak attached.
+pub const CONTROLLER_STATUS_PAK: [u8; 3] = [0x05, 0x00, 0x01];
 
 /// Bit 8 of the saved direction word: the last PIF_WR64B did not ask for a
 /// Joybus run, so the next PIF_RD64B returns PIF RAM unchanged.
 const RAW_READ: u32 = 0x100;
+/// Bits 16..19 of the saved direction word: 4-bit attached Rumble Pak mask (cartridge only).
+const RUMBLE_PAK_SHIFT: u32 = 16;
+/// Bits 20..23 of the saved direction word: 4-bit active Rumble Pak motor mask (cartridge only).
+const RUMBLE_MOTOR_SHIFT: u32 = 20;
+const RUMBLE_MASK: u32 = (0xF << RUMBLE_PAK_SHIFT) | (0xF << RUMBLE_MOTOR_SHIFT);
 
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 enum Direction {
@@ -60,6 +67,10 @@ pub(crate) struct Serial {
     direction: Direction,
     /// Cartridge machines only: see [`RAW_READ`].
     raw_read: bool,
+    /// Cartridge machines only: bit `i` = port `i` has a Rumble Pak attached.
+    rumble_paks: u8,
+    /// Cartridge machines only: bit `i` = port `i` Rumble Pak motor is spinning.
+    rumble_motors: u8,
     // Port 1 uses the existing pad field at offset 312.
     pub(crate) others: [u32; 3],
     packet: [u8; 64],
@@ -71,6 +82,8 @@ impl Default for Serial {
             remaining: 0,
             direction: Direction::Idle,
             raw_read: false,
+            rumble_paks: 0,
+            rumble_motors: 0,
             others: [0; 3],
             packet: [0; 64],
         }
@@ -150,6 +163,8 @@ fn answer_challenge(packet: &mut [u8; 64]) {
 /// One Joybus command on `channel`. `tx`/`rx` are the requested lengths,
 /// `cmd` the command byte, `data` the bytes after it, `resp` the reply area.
 /// Returns the error bits for the rx byte: 0x80 no device, 0x40 length mismatch.
+// @ref LLP 0005#d5 — deterministic Joybus Rumble Pak emulation on channels 0..3.
+#[allow(clippy::too_many_arguments)]
 fn joybus_command(
     channel: usize,
     cmd: u8,
@@ -158,22 +173,59 @@ fn joybus_command(
     resp: &mut [u8],
     pads: [u32; 4],
     eeprom: Option<&mut Eeprom>,
+    rumble_paks: u8,
+    rumble_motors: &mut u8,
 ) -> u8 {
     let fits = |t: usize, r: usize| tx == t && rx == r;
     match channel {
-        0..=3 => match cmd {
-            0x00 | 0xFF if fits(1, 3) => resp.copy_from_slice(&CONTROLLER_STATUS),
-            0x01 if fits(1, 4) => resp.copy_from_slice(&pads[channel].to_be_bytes()),
-            // Controller Pak read: no pak, so zeros with a CRC that cannot match.
-            0x02 if fits(3, 33) => {
-                resp[..32].fill(0);
-                resp[32] = data_crc(&resp[..32]) ^ 0xFF;
+        0..=3 => {
+            let has_rumble = rumble_paks & (1u8 << channel) != 0;
+            match cmd {
+                0x00 | 0xFF if fits(1, 3) => resp.copy_from_slice(if has_rumble {
+                    &CONTROLLER_STATUS_PAK
+                } else {
+                    &CONTROLLER_STATUS
+                }),
+                0x01 if fits(1, 4) => resp.copy_from_slice(&pads[channel].to_be_bytes()),
+                // Controller Pak read.
+                0x02 if fits(3, 33) => {
+                    if has_rumble {
+                        let addr = (u16::from(data[0]) << 8 | u16::from(data[1])) & 0xFFE0;
+                        let fill = if (0x8000..0x9000).contains(&addr) {
+                            0x80
+                        } else {
+                            0x00
+                        };
+                        resp[..32].fill(fill);
+                        resp[32] = data_crc(&resp[..32]);
+                    } else {
+                        // No pak: zeros with a CRC that cannot match.
+                        resp[..32].fill(0);
+                        resp[32] = data_crc(&resp[..32]) ^ 0xFF;
+                    }
+                }
+                // Controller Pak write.
+                0x03 if fits(35, 1) => {
+                    if has_rumble {
+                        let addr = (u16::from(data[0]) << 8 | u16::from(data[1])) & 0xFFE0;
+                        if (0xC000..0xD000).contains(&addr) {
+                            let bit = 1u8 << channel;
+                            if data[2] & 1 != 0 {
+                                *rumble_motors |= bit;
+                            } else {
+                                *rumble_motors &= !bit;
+                            }
+                        }
+                        resp[0] = data_crc(&data[2..34]);
+                    } else {
+                        // No pak: acknowledge with a CRC that cannot match.
+                        resp[0] = data_crc(&data[2..34]) ^ 0xFF;
+                    }
+                }
+                0x00 | 0xFF | 0x01 | 0x02 | 0x03 => return 0x40,
+                _ => return 0x80,
             }
-            // Controller Pak write: acknowledge with a CRC that cannot match.
-            0x03 if fits(35, 1) => resp[0] = data_crc(&data[2..34]) ^ 0xFF,
-            0x00 | 0xFF | 0x01 | 0x02 | 0x03 => return 0x40,
-            _ => return 0x80,
-        },
+        }
         4 => {
             let Some(eeprom) = eeprom.filter(|e| e.kind != EepromKind::None) else {
                 return 0x80;
@@ -206,7 +258,13 @@ fn joybus_command(
 
 /// Run every Joybus command in a cartridge PIF packet in place. Never fails:
 /// a command that would run past PIF RAM ends the list, as 0xFE does.
-fn run_joybus(packet: &mut [u8; 64], pads: [u32; 4], mut eeprom: Option<&mut Eeprom>) {
+fn run_joybus(
+    packet: &mut [u8; 64],
+    pads: [u32; 4],
+    mut eeprom: Option<&mut Eeprom>,
+    rumble_paks: u8,
+    rumble_motors: &mut u8,
+) {
     let mut i = 0usize;
     let mut channel = 0usize;
     while i < 63 {
@@ -239,6 +297,8 @@ fn run_joybus(packet: &mut [u8; 64], pads: [u32; 4], mut eeprom: Option<&mut Eep
                     &mut reply[..rx],
                     pads,
                     eeprom.as_deref_mut(),
+                    rumble_paks,
+                    rumble_motors,
                 );
                 packet[i + 1] = (packet[i + 1] & 0x3f) | err;
                 i = resp + rx;
@@ -411,7 +471,13 @@ impl Serial {
             }
             (PIF_RD64B, Some(eeprom)) => {
                 if !self.raw_read {
-                    run_joybus(&mut self.packet, pads, eeprom.as_deref_mut());
+                    run_joybus(
+                        &mut self.packet,
+                        pads,
+                        eeprom.as_deref_mut(),
+                        self.rumble_paks,
+                        &mut self.rumble_motors,
+                    );
                     steps = CART_DMA_STEPS;
                 }
                 self.packet[63] &= !CONTROL_JOYBUS;
@@ -506,17 +572,36 @@ impl Serial {
         self.remaining -= steps;
     }
 
+    pub(crate) fn set_rumble_pak_mask(&mut self, mask: u8) {
+        self.rumble_paks = mask & 0x0F;
+        self.rumble_motors &= self.rumble_paks;
+    }
+
+    #[inline]
+    pub(crate) fn rumble_pak_mask(&self) -> u8 {
+        self.rumble_paks
+    }
+
+    #[inline]
+    pub(crate) fn rumble_state(&self) -> u8 {
+        self.rumble_motors
+    }
+
     fn in_range(addr: u32, ram_bytes: usize) -> bool {
         addr & 7 == 0 && addr as usize <= ram_bytes - 64
     }
 
+    // @ref LLP 0006#d3 — pack cartridge-only Rumble Pak bits into unused high bits of word(8).
     #[inline(never)]
     pub(crate) fn bytes(&self) -> [u8; STATE_BYTES] {
         let mut bytes = [0; STATE_BYTES];
         let words = [
             self.addr,
             self.remaining,
-            self.direction as u32 | if self.raw_read { RAW_READ } else { 0 },
+            self.direction as u32
+                | if self.raw_read { RAW_READ } else { 0 }
+                | (u32::from(self.rumble_paks & 0x0F) << RUMBLE_PAK_SHIFT)
+                | (u32::from(self.rumble_motors & 0x0F) << RUMBLE_MOTOR_SHIFT),
             self.others[0],
             self.others[1],
             self.others[2],
@@ -544,10 +629,18 @@ impl Serial {
         if !Self::in_range(addr, ram_bytes) {
             return None;
         }
+        let flags = word(8);
+        let rumble_paks = ((flags >> RUMBLE_PAK_SHIFT) & 0x0F) as u8;
+        let rumble_motors = ((flags >> RUMBLE_MOTOR_SHIFT) & 0x0F) as u8;
+        if (!cart && (rumble_paks != 0 || rumble_motors != 0))
+            || (rumble_motors & !rumble_paks != 0)
+        {
+            return None;
+        }
         // Without a cartridge only the four-port request exists. With one,
         // PIF RAM is plain memory the CPU may fill with anything; a pending
         // write still needs a control byte PIF_WR64B accepts.
-        let (raw_read, direction) = (word(8) & RAW_READ != 0, word(8) & !RAW_READ);
+        let (raw_read, direction) = (flags & RAW_READ != 0, flags & !(RAW_READ | RUMBLE_MASK));
         let direction = match (direction, remaining, raw_read) {
             (0, 0, _) if cart => Direction::Idle,
             (0, 0, false) if packet == [0; 64] || pad_reads(&packet, 0) => Direction::Idle,
@@ -572,6 +665,8 @@ impl Serial {
             remaining,
             direction,
             raw_read,
+            rumble_paks,
+            rumble_motors,
             others: [word(12), word(16), word(20)],
             packet,
         })
@@ -608,7 +703,7 @@ mod tests {
             p[..4].fill(0);
             p[4..10].copy_from_slice(&[1, 3, 0x00, 0, 0, 0]);
             p[10] = 0xfe;
-            run_joybus(&mut p, [0; 4], Some(&mut e));
+            run_joybus(&mut p, [0; 4], Some(&mut e), 0, &mut 0);
             assert_eq!(p[5], 3);
             assert_eq!(p[7..10], [0x00, id, 0x00]);
             // Write block 5, then read it back.
@@ -616,13 +711,13 @@ mod tests {
             w[4..16].copy_from_slice(&[10, 1, 0x05, 5, 1, 2, 3, 4, 5, 6, 7, 8]);
             w[16] = 0;
             w[17] = 0xfe;
-            run_joybus(&mut w, [0; 4], Some(&mut e));
+            run_joybus(&mut w, [0; 4], Some(&mut e), 0, &mut 0);
             assert_eq!(w[5], 1);
             assert_eq!(w[16], 0);
             let mut r = [0u8; 64];
             r[4..8].copy_from_slice(&[2, 8, 0x04, 5]);
             r[16] = 0xfe;
-            run_joybus(&mut r, [0; 4], Some(&mut e));
+            run_joybus(&mut r, [0; 4], Some(&mut e), 0, &mut 0);
             assert_eq!(r[8..16], [1, 2, 3, 4, 5, 6, 7, 8]);
         }
         // 4 Kbit blocks wrap at 64.
@@ -637,7 +732,7 @@ mod tests {
         p[4..10].copy_from_slice(&[1, 3, 0x00, 0, 0, 0]);
         p[10..16].copy_from_slice(&[1, 3, 0x00, 0, 0, 0]);
         p[16] = 0xfe;
-        run_joybus(&mut p, [0; 4], Some(&mut eeprom(EepromKind::None)));
+        run_joybus(&mut p, [0; 4], Some(&mut eeprom(EepromKind::None)), 0, &mut 0);
         assert_eq!(p[5], 0x83);
         assert_eq!(p[11], 0x83);
     }
@@ -653,7 +748,7 @@ mod tests {
         let write_at = 12 + 33;
         p[write_at..write_at + 3].copy_from_slice(&[35, 1, 0x03]);
         // 35-byte write would overrun PIF RAM: the list ends there.
-        run_joybus(&mut p, [0x1234_0000, 0, 0, 0], None);
+        run_joybus(&mut p, [0x1234_0000, 0, 0, 0], None, 0, &mut 0);
         assert_eq!(p[4..7], CONTROLLER_STATUS);
         assert_eq!(p[8], 33);
         assert_eq!(p[12..44], [0; 32]);
@@ -787,5 +882,167 @@ mod tests {
         assert!(Serial::from_bytes(&rd.bytes(), 4 << 20, false).is_none());
         rd.remaining = CART_DMA_STEPS + 1;
         assert!(Serial::from_bytes(&rd.bytes(), 4 << 20, true).is_none());
+    }
+
+    #[test]
+    fn rumble_default_mask_preserves_no_pak_and_checkpoint_bytes() {
+        let s = Serial::default();
+        assert_eq!(STATE_BYTES, 88);
+        assert_eq!(s.rumble_pak_mask(), 0);
+        assert_eq!(s.rumble_state(), 0);
+        let bytes = s.bytes();
+        assert_eq!(&bytes[8..12], &0u32.to_be_bytes());
+        assert_eq!(Serial::from_bytes(&bytes, 4 << 20, false).unwrap(), s);
+        assert_eq!(Serial::from_bytes(&bytes, 4 << 20, true).unwrap(), s);
+
+        let mut motors = 0u8;
+        let mut status = [0u8; 64];
+        status[..6].copy_from_slice(&[1, 3, 0x00, 0, 0, 0]);
+        status[6] = 0xfe;
+        run_joybus(&mut status, [0; 4], None, 0, &mut motors);
+        assert_eq!(status[3..6], CONTROLLER_STATUS);
+
+        let mut write = [0u8; 64];
+        write[..5].copy_from_slice(&[35, 1, 0x03, 0xC0, 0x1B]);
+        write[5..37].fill(0x01);
+        write[38] = 0xfe;
+        run_joybus(&mut write, [0; 4], None, 0, &mut motors);
+        assert_eq!(write[37], data_crc(&[0x01; 32]) ^ 0xFF);
+        assert_eq!(motors, 0);
+    }
+
+    #[test]
+    fn rumble_pak_probe_init_motor_control_and_checkpoint_round_trip() {
+        let mut s = Serial::default();
+        // High bits above 0x0F are masked off; enable ports 0 and 2 only.
+        s.set_rumble_pak_mask(0xF5);
+        assert_eq!(s.rumble_pak_mask(), 0b0101);
+        assert_eq!(s.rumble_state(), 0);
+
+        // Status 0x00 / 0xFF across all 4 ports.
+        let mut st = [0u8; 64];
+        for ch in 0..4 {
+            let cmd = if ch % 2 == 0 { 0x00 } else { 0xFF };
+            st[ch * 6..ch * 6 + 6].copy_from_slice(&[1, 3, cmd, 0, 0, 0]);
+        }
+        st[24] = 0xfe;
+        run_joybus(&mut st, [0; 4], None, s.rumble_paks, &mut s.rumble_motors);
+        assert_eq!(st[3..6], CONTROLLER_STATUS_PAK);
+        assert_eq!(st[9..12], CONTROLLER_STATUS);
+        assert_eq!(st[15..18], CONTROLLER_STATUS_PAK);
+        assert_eq!(st[21..24], CONTROLLER_STATUS);
+
+        // Init write (0x80 to 0x8000) on port 0: valid CRC, motor stays OFF.
+        let mut init = [0u8; 64];
+        init[..5].copy_from_slice(&[35, 1, 0x03, 0x80, 0x01]);
+        init[5..37].fill(0x80);
+        init[38] = 0xfe;
+        run_joybus(&mut init, [0; 4], None, s.rumble_paks, &mut s.rumble_motors);
+        assert_eq!(init[1], 1);
+        assert_eq!(init[37], data_crc(&[0x80; 32]));
+        assert_eq!(s.rumble_state(), 0);
+
+        // Probe read at 0x8000 on port 0 returns 0x80 * 32 + valid CRC.
+        let mut probe = [0u8; 64];
+        probe[..5].copy_from_slice(&[3, 33, 0x02, 0x80, 0x01]);
+        probe[38] = 0xfe;
+        run_joybus(&mut probe, [0; 4], None, s.rumble_paks, &mut s.rumble_motors);
+        assert_eq!(probe[5..37], [0x80; 32]);
+        assert_eq!(probe[37], data_crc(&[0x80; 32]));
+
+        // Read outside 0x8000..0x9000 (e.g. 0x9000) on port 0 returns 0x00 * 32 + valid CRC.
+        let mut other_read = [0u8; 64];
+        other_read[..5].copy_from_slice(&[3, 33, 0x02, 0x90, 0x00]);
+        other_read[38] = 0xfe;
+        run_joybus(&mut other_read, [0; 4], None, s.rumble_paks, &mut s.rumble_motors);
+        assert_eq!(other_read[5..37], [0x00; 32]);
+        assert_eq!(other_read[37], data_crc(&[0x00; 32]));
+
+        // Probe read on disabled port 1 returns 0x00 * 32 + inverted bad CRC.
+        let mut disabled_read = [0u8; 64];
+        disabled_read[0] = 0x00; // skip ch0
+        disabled_read[1..6].copy_from_slice(&[3, 33, 0x02, 0x80, 0x01]);
+        disabled_read[39] = 0xfe;
+        run_joybus(&mut disabled_read, [0; 4], None, s.rumble_paks, &mut s.rumble_motors);
+        assert_eq!(disabled_read[6..38], [0x00; 32]);
+        assert_eq!(disabled_read[38], data_crc(&[0x00; 32]) ^ 0xFF);
+
+        // Motor ON on port 0 and port 2 via 0xC000 write (0x01).
+        let mut on0 = [0u8; 64];
+        on0[..5].copy_from_slice(&[35, 1, 0x03, 0xC0, 0x1B]);
+        on0[5..37].fill(0x01);
+        on0[38] = 0xfe;
+        run_joybus(&mut on0, [0; 4], None, s.rumble_paks, &mut s.rumble_motors);
+        assert_eq!(on0[37], data_crc(&[0x01; 32]));
+        assert_eq!(s.rumble_state(), 0b0001);
+
+        let mut on2 = [0u8; 64];
+        on2[0] = 0x00; // skip ch0
+        on2[1] = 0x00; // skip ch1
+        on2[2..7].copy_from_slice(&[35, 1, 0x03, 0xC0, 0x1B]);
+        on2[7..39].fill(0x01);
+        on2[40] = 0xfe;
+        run_joybus(&mut on2, [0; 4], None, s.rumble_paks, &mut s.rumble_motors);
+        assert_eq!(on2[39], data_crc(&[0x01; 32]));
+        assert_eq!(s.rumble_state(), 0b0101);
+
+        // Disabled port 1 motor write returns bad CRC and does not set bit 1.
+        let mut on1 = [0u8; 64];
+        on1[0] = 0x00;
+        on1[1..6].copy_from_slice(&[35, 1, 0x03, 0xC0, 0x1B]);
+        on1[6..38].fill(0x01);
+        on1[39] = 0xfe;
+        run_joybus(&mut on1, [0; 4], None, s.rumble_paks, &mut s.rumble_motors);
+        assert_eq!(on1[38], data_crc(&[0x01; 32]) ^ 0xFF);
+        assert_eq!(s.rumble_state(), 0b0101);
+
+        // Checkpoint round-trip preserves both rumble_paks and rumble_motors.
+        let saved = s.bytes();
+        let restored = Serial::from_bytes(&saved, 4 << 20, true).unwrap();
+        assert_eq!(restored, s);
+        assert_eq!(restored.rumble_pak_mask(), 0b0101);
+        assert_eq!(restored.rumble_state(), 0b0101);
+
+        // Motor OFF on port 0 leaves only port 2 active.
+        let mut off0 = [0u8; 64];
+        off0[..5].copy_from_slice(&[35, 1, 0x03, 0xC0, 0x1B]);
+        off0[38] = 0xfe;
+        run_joybus(&mut off0, [0; 4], None, s.rumble_paks, &mut s.rumble_motors);
+        assert_eq!(off0[37], data_crc(&[0x00; 32]));
+        assert_eq!(s.rumble_state(), 0b0100);
+
+        // Removing port 2's Rumble Pak clears its active motor bit too.
+        s.set_rumble_pak_mask(0b0001);
+        assert_eq!(s.rumble_pak_mask(), 0b0001);
+        assert_eq!(s.rumble_state(), 0);
+    }
+
+    #[test]
+    fn rumble_bits_rejected_on_non_cart_and_without_pak() {
+        let mut s = Serial::default();
+        s.set_rumble_pak_mask(0b0101);
+        s.rumble_motors = 0b0001;
+        let bytes = s.bytes();
+        assert!(Serial::from_bytes(&bytes, 4 << 20, true).is_some());
+        // Non-cartridge machines reject any nonzero rumble bits.
+        assert!(Serial::from_bytes(&bytes, 4 << 20, false).is_none());
+
+        // Motor bit set on a port without a Rumble Pak is rejected even on cartridge.
+        let mut bad_motor = [0u8; STATE_BYTES];
+        let bad_flags = (0b0010u32 << RUMBLE_PAK_SHIFT) | (0b0001u32 << RUMBLE_MOTOR_SHIFT);
+        bad_motor[8..12].copy_from_slice(&bad_flags.to_be_bytes());
+        assert!(Serial::from_bytes(&bad_motor, 4 << 20, true).is_none());
+
+        // Motor bit set with zero pak mask is rejected on both cart and non-cart.
+        let mut motor_only = [0u8; STATE_BYTES];
+        let motor_only_flags = 0b0001u32 << RUMBLE_MOTOR_SHIFT;
+        motor_only[8..12].copy_from_slice(&motor_only_flags.to_be_bytes());
+        assert!(Serial::from_bytes(&motor_only, 4 << 20, true).is_none());
+        assert!(Serial::from_bytes(&motor_only, 4 << 20, false).is_none());
+
+        // Reserved bits outside the rumble nibbles remain rejected.
+        let mut bad_reserved = bytes;
+        bad_reserved[8] = 0x01; // bit 24
+        assert!(Serial::from_bytes(&bad_reserved, 4 << 20, true).is_none());
     }
 }
