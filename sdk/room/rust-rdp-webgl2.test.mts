@@ -11,6 +11,8 @@ function makeMockCanvas() {
   const ops: RecordedOp[] = [];
   let nextId = 1;
   const primUploads: Array<{ y: number; h: number; data: Int32Array }> = [];
+  const tmemUploads: Array<{ y: number; h: number; data: Uint16Array }> = [];
+  const vertUploads: Array<{ offset: number; data: Float32Array }> = [];
   const gl: Record<string, unknown> = {
     VERTEX_SHADER: 0x8b31,
     FRAGMENT_SHADER: 0x8b30,
@@ -102,6 +104,8 @@ function makeMockCanvas() {
       ops.push({ op: 'texSubImage2D', args: [gl._activeTex, y, w, h] });
       if (gl._activeTex === 0x84c0 && src instanceof Int32Array) {
         primUploads.push({ y, h, data: src.slice(srcOffset, srcOffset + h * 64) });
+      } else if (gl._activeTex === 0x84c2 && src instanceof Uint16Array) {
+        tmemUploads.push({ y, h, data: src.slice(srcOffset, srcOffset + h * 2048) });
       }
     },
     texSubImage3D: () => {},
@@ -129,8 +133,11 @@ function makeMockCanvas() {
     deleteBuffer: () => {},
     bindBuffer: () => {},
     bufferData: () => {},
-    bufferSubData: (_target: number, offset: number, _data: unknown, _srcOff: number, len: number) => {
+    bufferSubData: (_target: number, offset: number, data: unknown, srcOff: number, len: number) => {
       ops.push({ op: 'bufferSubData', args: [offset, len] });
+      if (data instanceof Float32Array) {
+        vertUploads.push({ offset, data: data.slice(srcOff, srcOff + len) });
+      }
     },
     enableVertexAttribArray: () => {},
     vertexAttribPointer: () => {},
@@ -174,7 +181,19 @@ function makeMockCanvas() {
     isConnected: true,
     getContext: (id: string) => (id === 'webgl2' ? gl : null),
   } as unknown as HTMLCanvasElement;
-  return { canvas, ops, primUploads, clearOps: () => { ops.length = 0; primUploads.length = 0; } };
+  return {
+    canvas,
+    ops,
+    primUploads,
+    tmemUploads,
+    vertUploads,
+    clearOps: () => {
+      ops.length = 0;
+      primUploads.length = 0;
+      tmemUploads.length = 0;
+      vertUploads.length = 0;
+    },
+  };
 }
 
 function makePacket(words: bigint[]): Uint8Array {
@@ -459,5 +478,269 @@ test('WebGL2 renderer caches immutable (color, depth) FBOs and skips TMEM/tile u
     1,
     'after scale change, new-scale (color, depth) FBO attaches once and stays cached',
   );
+  r.close();
+});
+
+test('WebGL2 renderer LUT usageFlags matches reference combiner/blender analysis across all modes', () => {
+  function refUsageFlags(om0: number, om1: number, comb0: number, comb1: number): number {
+    const cycleMode = (om0 >>> 20) & 3;
+    const multiCyc = cycleMode === 1;
+    const c0_a = (comb0 >>> 20) & 0xf, c0_b = (comb1 >>> 28) & 0xf, c0_c = (comb0 >>> 15) & 0x1f, c0_d = (comb1 >>> 15) & 7;
+    const c0_aa = (comb0 >>> 12) & 7, c0_ab = (comb1 >>> 12) & 7, c0_ac = (comb0 >>> 9) & 7, c0_ad = (comb1 >>> 9) & 7;
+    const c1_a = (comb0 >>> 5) & 0xf, c1_b = (comb1 >>> 24) & 0xf, c1_c = comb0 & 0x1f, c1_d = (comb1 >>> 6) & 7;
+    const c1_aa = (comb1 >>> 21) & 7, c1_ab = (comb1 >>> 3) & 7, c1_ac = (comb1 >>> 18) & 7, c1_ad = comb1 & 7;
+    let useT0 = false, useT1 = false, useLod = ((om0 >>> 16) & 1) !== 0;
+    let useShade = (((om1 >>> 26) & 3) === 2) || (multiCyc && ((om1 >>> 24) & 3) === 2);
+    let useP13 = useLod;
+    let useP14 = ((om1 & 1) !== 0) && (((om1 >>> 1) & 1) === 0);
+    let useKey = false;
+    let useNoise = (om1 & 3) === 3;
+    if (multiCyc) {
+      const c0u0 = c0_a === 1 || c0_b === 1 || c0_c === 1 || c0_d === 1 || c0_c === 8 || c0_aa === 1 || c0_ab === 1 || c0_ac === 1 || c0_ad === 1;
+      const c0u1 = c0_a === 2 || c0_b === 2 || c0_c === 2 || c0_d === 2 || c0_c === 9 || c0_aa === 2 || c0_ab === 2 || c0_ac === 2 || c0_ad === 2;
+      const c1u0 = c1_a === 1 || c1_b === 1 || c1_c === 1 || c1_d === 1 || c1_c === 8 || c1_aa === 1 || c1_ab === 1 || c1_ac === 1 || c1_ad === 1;
+      const c1u1 = c1_a === 2 || c1_b === 2 || c1_c === 2 || c1_d === 2 || c1_c === 9 || c1_aa === 2 || c1_ab === 2 || c1_ac === 2 || c1_ad === 2;
+      useT0 = c0u0 || c1u1;
+      useT1 = c0u1 || c1u0;
+      useLod = useLod || c0_c === 13 || c0_ac === 0 || c1_c === 13 || c1_ac === 0;
+      useShade = useShade ||
+        c0_a === 4 || c0_b === 4 || c0_c === 4 || c0_d === 4 || c0_c === 11 || c0_aa === 4 || c0_ab === 4 || c0_ac === 4 || c0_ad === 4 ||
+        c1_a === 4 || c1_b === 4 || c1_c === 4 || c1_d === 4 || c1_c === 11 || c1_aa === 4 || c1_ab === 4 || c1_ac === 4 || c1_ad === 4;
+      const p0m = (om1 >>> 30) & 3, a0m = (om1 >>> 26) & 3, m0m = (om1 >>> 22) & 3;
+      const fp = (om1 >>> 28) & 3, fa = (om1 >>> 24) & 3, fm = (om1 >>> 20) & 3;
+      useP13 = useP13 || useLod ||
+        p0m === 3 || m0m === 3 || a0m === 1 || fp === 3 || fm === 3 || fa === 1 ||
+        c0_a === 3 || c0_b === 3 || c0_c === 3 || c0_d === 3 || c0_c === 10 || c0_aa === 3 || c0_ab === 3 || c0_ac === 3 || c0_ad === 3 ||
+        c0_a === 5 || c0_b === 5 || c0_c === 5 || c0_d === 5 || c0_c === 12 || c0_aa === 5 || c0_ab === 5 || c0_ac === 5 || c0_ad === 5 ||
+        c0_c === 14 || c0_ac === 6 ||
+        c1_a === 3 || c1_b === 3 || c1_c === 3 || c1_d === 3 || c1_c === 10 || c1_aa === 3 || c1_ab === 3 || c1_ac === 3 || c1_ad === 3 ||
+        c1_a === 5 || c1_b === 5 || c1_c === 5 || c1_d === 5 || c1_c === 12 || c1_aa === 5 || c1_ab === 5 || c1_ac === 5 || c1_ad === 5 ||
+        c1_c === 14 || c1_ac === 6;
+      useP14 = useP14 || p0m === 2 || m0m === 2 || fp === 2 || fm === 2 || c0_b === 7 || c0_c === 15 || c1_b === 7 || c1_c === 15;
+      useKey = c0_b === 6 || c0_c === 6 || c1_b === 6 || c1_c === 6;
+      useNoise = useNoise || c0_a === 7 || c1_a === 7;
+    } else if (cycleMode === 0) {
+      useT0 = c1_a === 1 || c1_b === 1 || c1_c === 1 || c1_d === 1 || c1_c === 8 || c1_aa === 1 || c1_ab === 1 || c1_ac === 1 || c1_ad === 1;
+      useT1 = c1_a === 2 || c1_b === 2 || c1_c === 2 || c1_d === 2 || c1_c === 9 || c1_aa === 2 || c1_ab === 2 || c1_ac === 2 || c1_ad === 2;
+      useLod = useLod || c1_c === 13 || c1_ac === 0;
+      useShade = useShade ||
+        c1_a === 4 || c1_b === 4 || c1_c === 4 || c1_d === 4 || c1_c === 11 || c1_aa === 4 || c1_ab === 4 || c1_ac === 4 || c1_ad === 4;
+      const fp = (om1 >>> 30) & 3, fa = (om1 >>> 26) & 3, fm = (om1 >>> 22) & 3;
+      useP13 = useP13 || useLod ||
+        fp === 3 || fm === 3 || fa === 1 ||
+        c1_a === 3 || c1_b === 3 || c1_c === 3 || c1_d === 3 || c1_c === 10 || c1_aa === 3 || c1_ab === 3 || c1_ac === 3 || c1_ad === 3 ||
+        c1_a === 5 || c1_b === 5 || c1_c === 5 || c1_d === 5 || c1_c === 12 || c1_aa === 5 || c1_ab === 5 || c1_ac === 5 || c1_ad === 5 ||
+        c1_c === 14 || c1_ac === 6;
+      useP14 = useP14 || fp === 2 || fm === 2 || c1_b === 7 || c1_c === 15;
+      useKey = c1_b === 6 || c1_c === 6;
+      useNoise = useNoise || c1_a === 7;
+    }
+    return (
+      (useT0 ? 1 : 0) |
+      (useT1 ? 2 : 0) |
+      (useLod ? 4 : 0) |
+      (useShade ? 8 : 0) |
+      (useP13 ? 16 : 0) |
+      (useP14 ? 32 : 0) |
+      (useKey ? 64 : 0) |
+      (useNoise ? 128 : 0)
+    );
+  }
+
+  const mock = makeMockCanvas();
+  const r = createWebGl2RdpRenderer(mock.canvas, { qualityTier: 1 })!;
+  mock.clearOps();
+
+  // Exercise 128 pseudo-random (om0, om1, comb0, comb1) states across all 4 cycle modes.
+  let s = 0x12345678;
+  const nextU32 = () => {
+    s = (Math.imul(s, 1664525) + 1013904223) >>> 0;
+    return s;
+  };
+  const words: bigint[] = [...pktInitState({ cycleMode: 0 })];
+  const expected: number[] = [];
+  for (let i = 0; i < 128; i++) {
+    const om0 = ((i & 3) << 20) | (nextU32() & 0x000f_ffff);
+    const om1 = nextU32();
+    const comb0 = nextU32() & 0x00ff_ffff;
+    const comb1 = nextU32();
+    words.push((BigInt(((0x2f << 24) | om0) >>> 0) << 32n) | BigInt(om1 >>> 0));
+    words.push((BigInt(((0x3c << 24) | comb0) >>> 0) << 32n) | BigInt(comb1 >>> 0));
+    words.push(...nonShadedTriangleWords(10, 80, 10, 60));
+    expected.push(refUsageFlags((0x2f << 24) | om0, om1, (0x3c << 24) | comb0, comb1));
+  }
+  r.executeBatch(makePacket(words), 0x300000, 0, false, 320, 240);
+  r.flush!();
+  assert.equal(mock.primUploads.length, 1);
+  const data = mock.primUploads[0].data;
+  for (let i = 0; i < expected.length; i++) {
+    const actual = data[i * 64 + 11] & 0xff;
+    assert.equal(actual, expected[i], `usageFlags mismatch at case ${i}`);
+  }
+  r.close();
+});
+
+test('WebGL2 renderer handles even and odd PKT_TMEM_PATCH offsets and subline knee splits accurately', () => {
+  const mock = makeMockCanvas();
+  const r = createWebGl2RdpRenderer(mock.canvas, { qualityTier: 1 })!;
+  mock.clearOps();
+
+  // Odd start=3, odd count=5, plus even start=10, odd count=3 -> verify exact TMEM words uploaded!
+  const makePatch = (start: number, vals: number[]): bigint[] => {
+    const dataWords = (vals.length + 3) >>> 2;
+    const hdr = (1n << 62n) | (BigInt(start) << 16n) | BigInt(vals.length);
+    const out: bigint[] = [hdr, 0n];
+    for (let w = 0; w < dataWords; w++) {
+      let v = 0n;
+      for (let k = 0; k < 4; k++) {
+        const idx = w * 4 + k;
+        if (idx < vals.length) v |= BigInt(vals[idx] & 0xffff) << BigInt(k * 16);
+      }
+      out.push(v);
+    }
+    return out;
+  };
+  const combTex = (1n << 37n); // TEXEL0 in 1-cycle
+  const oddVals = [0x1111, 0x2222, 0x3333, 0x4444, 0x5555];
+  const evenVals = [0xaaaa, 0xbbbb, 0xcccc];
+  const words: bigint[] = [
+    ...pktInitState({ cycleMode: 0, combine: combTex, includeTmem: true }),
+    ...makePatch(3, oddVals),
+    ...makePatch(10, evenVals),
+    // Triangle with subline knee ym = 20*4 + 2 (split=2) and non-zero slopes
+    (() => {
+      const yh = 10 * 4, ym = 20 * 4 + 2, yl = 30 * 4;
+      const hi = (0x08 << 24) | 0x0080_0000 | (yl & 0x3fff);
+      const lo = ((ym & 0x3fff) << 16) | (yh & 0x3fff);
+      return (BigInt(hi >>> 0) << 32n) | BigInt(lo >>> 0);
+    })(),
+    (BigInt((80 << 16) >>> 0) << 32n) | BigInt(((1 << 16) << 2) >>> 0),
+    (BigInt((20 << 16) >>> 0) << 32n) | BigInt(((1 << 15) << 2) >>> 0),
+    (BigInt((90 << 16) >>> 0) << 32n) | BigInt(((-1 << 15) << 2) >>> 0),
+  ];
+  r.executeBatch(makePacket(words), 0x300000, 0, false, 320, 240);
+  r.flush!();
+
+  assert.equal(mock.tmemUploads.length, 1);
+  const tmem = mock.tmemUploads[0].data;
+  for (let k = 0; k < oddVals.length; k++) {
+    assert.equal(tmem[3 + k], oddVals[k], `odd patch mismatch at offset ${3 + k}`);
+  }
+  for (let k = 0; k < evenVals.length; k++) {
+    assert.equal(tmem[10 + k], evenVals[k], `even patch mismatch at offset ${10 + k}`);
+  }
+  // Upper band [10..20) + knee [20..21) + lower band [21..30) = 3 quads = 18 vertices = 72 floats.
+  assert.equal(mock.vertUploads.length, 1);
+  assert.equal(mock.vertUploads[0].data.length, 72);
+  r.close();
+});
+
+test('WebGL2 renderer rejects misaligned views and stops cleanly on truncated INIT/TMEM packets without reading past slice', () => {
+  const mock = makeMockCanvas();
+  const r = createWebGl2RdpRenderer(mock.canvas, { qualityTier: 1 })!;
+
+  // 1. Misaligned byteOffset (not a multiple of 4) throws RangeError and does not bump batch stats.
+  const misalignedBuf = new ArrayBuffer(32);
+  const misalignedView = new Uint8Array(misalignedBuf, 2, 16);
+  const batchesBefore = r.getStats().batches;
+  assert.throws(() => r.executeBatch(misalignedView, 0x300000, 0, false, 320, 240), RangeError);
+  assert.equal(r.getStats().batches, batchesBefore);
+
+  // 2. Establish known baseline state: fill=0x11223344, TMEM[0..3]=0x5555, cycleMode=0, TEXEL0.
+  const combTex = 1n << 37n;
+  const baseInit = pktInitState({ cycleMode: 0, combine: combTex, fill: 0x11223344, includeTmem: true });
+  baseInit[1 + 29] = 0x5555_5555_5555_5555n; // TMEM[0..3] = 0x5555
+  r.executeBatch(makePacket(baseInit), 0x300000, 0, false, 320, 240);
+  r.flush!();
+
+  // 3. Truncated PKT_INIT_STATE (register-only) inside a larger buffer containing canary fill=0xdeadbeef.
+  const fullRegInit = makePacket(pktInitState({ cycleMode: 3, fill: 0xdeadbeef, includeTmem: false }));
+  const truncRegInit = fullRegInit.subarray(0, 16); // only 2 words of 30-word packet
+  r.executeBatch(truncRegInit, 0x300000, 0, false, 320, 240);
+
+  // 4. Truncated PKT_INIT_STATE (includeTmem=true) with canary registers & TMEM past slice boundary.
+  const fullTmemInitWords = pktInitState({ cycleMode: 3, fill: 0xcafebabe, includeTmem: true });
+  fullTmemInitWords[1 + 29] = 0x9999_9999_9999_9999n;
+  const fullTmemInit = makePacket(fullTmemInitWords);
+  const truncTmemInit = fullTmemInit.subarray(0, (1 + 29 + 4) * 8); // full regs, truncated TMEM
+  r.executeBatch(truncTmemInit, 0x300000, 0, false, 320, 240);
+
+  // 5. Truncated PKT_TMEM_PATCH (header claims count=8 -> needs 4 words, slice only has 3 words).
+  const fullPatch = makePacket([
+    (1n << 62n) | (0n << 16n) | 8n, // tile 0, start=0, count=8
+    0x1234_5678_9abc_def0n, // canary tileSz
+    0x7777_7777_7777_7777n, // canary TMEM[0..3]
+    0x8888_8888_8888_8888n, // canary TMEM[4..7]
+  ]);
+  r.executeBatch(fullPatch.subarray(0, 24), 0x300000, 0, false, 320, 240);
+
+  // 6. Out-of-bounds PKT_TMEM_PATCH destination (start=2040, count=16 -> end=2056 > 2048).
+  const oobPatch = makePacket([
+    (1n << 62n) | (2040n << 16n) | 16n,
+    0x0fed_cba9_8765_4321n,
+    0x6666_6666_6666_6666n,
+    0x6666_6666_6666_6666n,
+    0x6666_6666_6666_6666n,
+    0x6666_6666_6666_6666n,
+  ]);
+  r.executeBatch(oobPatch, 0x300000, 0, false, 320, 240);
+
+  // Verify none of the truncated/OOB packets mutated fill, cycleMode, tileSz, or TMEM.
+  mock.clearOps();
+  const setFillCycle = (BigInt((0x2f << 24) | (3 << 20)) << 32n);
+  r.executeBatch(
+    makePacket([
+      ...nonShadedTriangleWords(10, 40, 10, 40),
+      setFillCycle,
+      ...nonShadedTriangleWords(50, 80, 10, 40),
+    ]),
+    0x300000,
+    0,
+    false,
+    320,
+    240,
+  );
+  r.flush!();
+  assert.equal(mock.primUploads.length, 1);
+  // Prim 0 is the 1-cycle textured triangle (cycleMode=0), prim 1 is the FILL-mode triangle (cycleMode=3).
+  assert.equal((mock.primUploads[0].data[0] >>> 20) & 3, 0, 'cycleMode must remain 0 before setFillCycle');
+  assert.equal(mock.primUploads[0].data[64 + 57] >>> 0, 0x11223344, 'fill register must remain unmutated');
+  assert.equal(mock.tmemUploads.length, 1);
+  assert.equal(mock.tmemUploads[0].data[0], 0x5555, 'TMEM[0] must remain unmutated');
+  assert.equal(mock.tmemUploads[0].data[3], 0x5555, 'TMEM[3] must remain unmutated');
+  r.close();
+});
+
+test('WebGL2 renderer evaluates targetIsKnownZ at batch start for parity with maskImage changes mid-batch', () => {
+  const mock = makeMockCanvas();
+  const r = createWebGl2RdpRenderer(mock.canvas, { qualityTier: 1 })!;
+
+  // Set maskImage = 0x200000 without adding it to knownZBases (hasZ=false).
+  r.executeBatch(
+    makePacket(pktInitState({ cycleMode: 3, fill: 0xfffcfffc, maskImage: 0x200000 })),
+    0x300000,
+    0,
+    false,
+    320,
+    240,
+  );
+  r.flush!();
+  mock.clearOps();
+
+  // Target cBase = 0x200000 (matches maskImage at batch start), then issue Set_Z_Image (0x3e)
+  // to change maskImage to 0x280000 BEFORE Fill_Rectangle. Batch-start targetIsKnownZ must still
+  // classify the Fill_Rectangle as a Z-clear rather than emitting a color-target draw!
+  const setZImage = (BigInt(0x3e << 24) << 32n) | 0x00280000n;
+  r.executeBatch(
+    makePacket([setZImage, fillRectWord(0, 0, 319, 239)]),
+    0x200000,
+    0,
+    false,
+    320,
+    240,
+  );
+  r.flush!();
+  assert.equal(mock.primUploads.length, 0, 'Z-clear via batch-start targetIsKnownZ must not emit a color prim');
+  assert.equal(mock.ops.filter((o) => o.op === 'drawArrays').length, 0);
   r.close();
 });

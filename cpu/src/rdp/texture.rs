@@ -176,11 +176,6 @@ fn convert_rgba32(w: u32) -> [i32; 4] {
 }
 
 #[inline(always)]
-fn rgba32_row(tm: &[u16; 2048], row: u32, xor16: u32, s: i32) -> [i32; 4] {
-    convert_rgba32(rgba32_raw(tm, row, xor16, s))
-}
-
-#[inline(always)]
 fn raw8_row(tm: &[u16; 2048], row: u32, xor8: u32, s: i32) -> u32 {
     t8(tm, (row.wrapping_add(s as u32) & 0xfff) ^ xor8)
 }
@@ -200,6 +195,54 @@ fn tlut_raw(tm: &[u16; 2048], word: u32, lut_offset: u32, addr_xor: u32) -> u32 
 fn ci4_idx(tm: &[u16; 2048], row: u32, xor8: u32, s: i32) -> usize {
     let b = t8(tm, (row.wrapping_add(s as u32 >> 1) & 0x7ff) ^ xor8);
     ((b >> ((!s as u32 & 1) * 4)) & 0xf) as usize
+}
+
+#[inline(always)]
+fn ci8_idx(tm: &[u16; 2048], row: u32, xor8: u32, s: i32) -> usize {
+    t8(tm, (row.wrapping_add(s as u32) & 0x7ff) ^ xor8) as usize
+}
+
+/// Refresh the cached 256-entry pre-decoded RGBA16 TLUT and 16-bank uniformity bitmask
+/// from upper TMEM (`tm[0x400..0x800]`).
+#[inline(never)]
+pub(super) fn refresh_tlut_rgba16(
+    tm: &[u16; 2048],
+    slot: &mut Option<Box<[[i32; 4]; 256]>>,
+    uniform_mask: &mut u16,
+) {
+    let lut = slot.get_or_insert_with(|| Box::new([[0i32; 4]; 256]));
+    let mut mask = 0u16;
+    for bank in 0..16usize {
+        let base_idx = bank << 4;
+        let mut ok = true;
+        for k in 0..16usize {
+            let idx = base_idx + k;
+            let tbase = 0x400 | (idx << 2);
+            let w0 = tm[tbase];
+            if tm[tbase + 1] != w0 || tm[tbase + 2] != w0 || tm[tbase + 3] != w0 {
+                ok = false;
+                break;
+            }
+            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+            {
+                // SAFETY: `lut[idx]` is `[i32; 4]` (16 contiguous writable bytes).
+                unsafe {
+                    std::arch::wasm32::v128_store(
+                        lut[idx].as_mut_ptr().cast(),
+                        convert_rgba16_v128(u32::from(w0)),
+                    );
+                }
+            }
+            #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+            {
+                lut[idx] = convert_rgba16(u32::from(w0));
+            }
+        }
+        if ok {
+            mask |= 1u16 << bank;
+        }
+    }
+    *uniform_mask = mask;
 }
 
 #[inline(always)]
@@ -651,7 +694,7 @@ fn convert_rgba16_v128(w: u32) -> std::arch::wasm32::v128 {
 
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[inline(always)]
-fn bilerp3_rgba16(wb: u32, w10: u32, w01: u32, f0: i32, f1: i32) -> [i32; 4] {
+fn bilerp3_rgba16_v128(wb: u32, w10: u32, w01: u32, f0: i32, f1: i32) -> std::arch::wasm32::v128 {
     use std::arch::wasm32::*;
     let vb = convert_rgba16_v128(wb);
     let sum = if w10 == wb {
@@ -663,10 +706,16 @@ fn bilerp3_rgba16(wb: u32, w10: u32, w01: u32, f0: i32, f1: i32) -> [i32; 4] {
         let d1 = i32x4_mul(i32x4_sub(convert_rgba16_v128(w01), vb), i32x4_splat(f1));
         i32x4_add(d0, d1)
     };
-    let res = i32x4_add(i32x4_shr(i32x4_add(sum, i32x4_splat(0x10)), 5), vb);
+    i32x4_add(i32x4_shr(i32x4_add(sum, i32x4_splat(0x10)), 5), vb)
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+fn bilerp3_rgba16(wb: u32, w10: u32, w01: u32, f0: i32, f1: i32) -> [i32; 4] {
+    let res = bilerp3_rgba16_v128(wb, w10, w01, f0, f1);
     let mut out = [0i32; 4];
     // SAFETY: `[i32; 4]` is 16 contiguous writable bytes; Wasm `v128.store` accepts any alignment.
-    unsafe { v128_store(out.as_mut_ptr().cast(), res) };
+    unsafe { std::arch::wasm32::v128_store(out.as_mut_ptr().cast(), res) };
     out
 }
 
@@ -678,15 +727,11 @@ fn bilerp3_rgba16(wb: u32, w10: u32, w01: u32, f0: i32, f1: i32) -> [i32; 4] {
 
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[inline(always)]
-fn bilerp2_rgba16(wb: u32, w10: u32, f0: i32) -> [i32; 4] {
+fn bilerp2_rgba16_v128(wb: u32, w10: u32, f0: i32) -> std::arch::wasm32::v128 {
     use std::arch::wasm32::*;
     let vb = convert_rgba16_v128(wb);
     let sum = i32x4_mul(i32x4_sub(convert_rgba16_v128(w10), vb), i32x4_splat(f0));
-    let res = i32x4_add(i32x4_shr(i32x4_add(sum, i32x4_splat(0x10)), 5), vb);
-    let mut out = [0i32; 4];
-    // SAFETY: `[i32; 4]` is 16 contiguous writable bytes; Wasm `v128.store` accepts any alignment.
-    unsafe { v128_store(out.as_mut_ptr().cast(), res) };
-    out
+    i32x4_add(i32x4_shr(i32x4_add(sum, i32x4_splat(0x10)), 5), vb)
 }
 
 #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
@@ -715,7 +760,7 @@ fn convert_rgba32_v128(w: u32) -> std::arch::wasm32::v128 {
 
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[inline(always)]
-fn bilerp3_rgba32(wb: u32, w10: u32, w01: u32, f0: i32, f1: i32) -> [i32; 4] {
+fn bilerp3_rgba32_v128(wb: u32, w10: u32, w01: u32, f0: i32, f1: i32) -> std::arch::wasm32::v128 {
     use std::arch::wasm32::*;
     let vb = convert_rgba32_v128(wb);
     let sum = if w10 == wb {
@@ -727,17 +772,45 @@ fn bilerp3_rgba32(wb: u32, w10: u32, w01: u32, f0: i32, f1: i32) -> [i32; 4] {
         let d1 = i32x4_mul(i32x4_sub(convert_rgba32_v128(w01), vb), i32x4_splat(f1));
         i32x4_add(d0, d1)
     };
-    let res = i32x4_add(i32x4_shr(i32x4_add(sum, i32x4_splat(0x10)), 5), vb);
+    i32x4_add(i32x4_shr(i32x4_add(sum, i32x4_splat(0x10)), 5), vb)
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+fn bilerp3_rgba32(wb: u32, w10: u32, w01: u32, f0: i32, f1: i32) -> [i32; 4] {
+    let res = bilerp3_rgba32_v128(wb, w10, w01, f0, f1);
     let mut out = [0i32; 4];
     // SAFETY: `[i32; 4]` is 16 contiguous writable bytes; Wasm `v128.store` accepts any alignment.
-    unsafe { v128_store(out.as_mut_ptr().cast(), res) };
+    unsafe { std::arch::wasm32::v128_store(out.as_mut_ptr().cast(), res) };
     out
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+fn bilerp2_rgba32_v128(wb: u32, w10: u32, f0: i32) -> std::arch::wasm32::v128 {
+    use std::arch::wasm32::*;
+    let vb = convert_rgba32_v128(wb);
+    let sum = i32x4_mul(i32x4_sub(convert_rgba32_v128(w10), vb), i32x4_splat(f0));
+    i32x4_add(i32x4_shr(i32x4_add(sum, i32x4_splat(0x10)), 5), vb)
 }
 
 #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
 #[inline(always)]
 fn bilerp3_rgba32(wb: u32, w10: u32, w01: u32, f0: i32, f1: i32) -> [i32; 4] {
     bilerp3_channels(convert_rgba32(wb), convert_rgba32(w10), convert_rgba32(w01), f0, f1)
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+#[inline(always)]
+fn bilerp2_rgba32(wb: u32, w10: u32, f0: i32) -> [i32; 4] {
+    let tb = convert_rgba32(wb);
+    let t10 = convert_rgba32(w10);
+    [
+        (((t10[0] - tb[0]) * f0 + 0x10) >> 5) + tb[0],
+        (((t10[1] - tb[1]) * f0 + 0x10) >> 5) + tb[1],
+        (((t10[2] - tb[2]) * f0 + 0x10) >> 5) + tb[2],
+        (((t10[3] - tb[3]) * f0 + 0x10) >> 5) + tb[3],
+    ]
 }
 
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
@@ -1019,6 +1092,119 @@ fn prep_st_coords(t: &Tile, sts: &[[i32; 2]], st_work: &mut [[i32; 2]]) -> bool 
     if sh_s < 11 && sh_t < 11 {
         let slo = t.slo_sh3;
         let tlo = t.tlo_sh3;
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        if sh_s == sh_t && n >= 2 {
+            use std::arch::wasm32::*;
+            let v_min = i32x4_splat(-0x8000);
+            let v_max = i32x4_splat(0x7fff);
+            let v_lo = i32x4(slo, tlo, slo, tlo);
+            let sh = sh_s as u32;
+            let sp = sts.as_ptr();
+            let dp = st_work.as_mut_ptr();
+            if !clamp_s && !clamp_t {
+                // SAFETY: `n >= 2` so `sts[0..2]` and `st_work[0..2]` are 16 contiguous bytes.
+                let (mut v_tref, mut v_tdiff) = unsafe {
+                    let v = v128_load(sp.cast());
+                    let c = i32x4_min(i32x4_max(v, v_min), v_max);
+                    let shifted = if sh == 0 { c } else { i32x4_shr(c, sh) };
+                    let res = i32x4_sub(shifted, v_lo);
+                    v128_store(dp.cast(), res);
+                    let tref = i32x4_shuffle::<1, 1, 1, 1>(res, res);
+                    (tref, v128_xor(res, tref))
+                };
+                let mut k = 2usize;
+                if sh == 0 {
+                    while k + 2 <= n {
+                        // SAFETY: `k + 2 <= n`.
+                        unsafe {
+                            let v = v128_load(sp.add(k).cast());
+                            let c = i32x4_min(i32x4_max(v, v_min), v_max);
+                            let res = i32x4_sub(c, v_lo);
+                            v128_store(dp.add(k).cast(), res);
+                            v_tdiff = v128_or(v_tdiff, v128_xor(res, v_tref));
+                        }
+                        k += 2;
+                    }
+                } else {
+                    while k + 2 <= n {
+                        // SAFETY: `k + 2 <= n`.
+                        unsafe {
+                            let v = v128_load(sp.add(k).cast());
+                            let c = i32x4_shr(i32x4_min(i32x4_max(v, v_min), v_max), sh);
+                            let res = i32x4_sub(c, v_lo);
+                            v128_store(dp.add(k).cast(), res);
+                            v_tdiff = v128_or(v_tdiff, v128_xor(res, v_tref));
+                        }
+                        k += 2;
+                    }
+                }
+                let mut t_diff = i32x4_extract_lane::<1>(v_tdiff) | i32x4_extract_lane::<3>(v_tdiff);
+                let _ = &mut v_tref;
+                if k < n {
+                    let t_ref = i32x4_extract_lane::<1>(v_tref);
+                    let [s0, t0] = sts[k];
+                    let tc = (t0.clamp(-0x8000, 0x7fff) >> sh_t) - tlo;
+                    t_diff |= tc ^ t_ref;
+                    st_work[k] = [(s0.clamp(-0x8000, 0x7fff) >> sh_s) - slo, tc];
+                }
+                return t_diff == 0;
+            }
+            let v_hi = i32x4(t.shi, t.thi, t.shi, t.thi);
+            let v_cv = i32x4(t.s_clamp_val, t.t_clamp_val, t.s_clamp_val, t.t_clamp_val);
+            let v_zero = i32x4_splat(0);
+            let cm_s = if clamp_s { -1 } else { 0 };
+            let cm_t = if clamp_t { -1 } else { 0 };
+            let v_cmask = i32x4(cm_s, cm_t, cm_s, cm_t);
+            // SAFETY: `n >= 2`.
+            let (v_tref, mut v_tdiff) = unsafe {
+                let v = v128_load(sp.cast());
+                let clamped = i32x4_min(i32x4_max(v, v_min), v_max);
+                let c = if sh == 0 { clamped } else { i32x4_shr(clamped, sh) };
+                let sub = i32x4_sub(c, v_lo);
+                let over = i32x4_ge(i32x4_shr(c, 3), v_hi);
+                let cl = v128_bitselect(v_cv, i32x4_max(sub, v_zero), over);
+                let res = v128_bitselect(cl, sub, v_cmask);
+                v128_store(dp.cast(), res);
+                let tref = i32x4_shuffle::<1, 1, 1, 1>(res, res);
+                (tref, v128_xor(res, tref))
+            };
+            let mut k = 2usize;
+            while k + 2 <= n {
+                // SAFETY: `k + 2 <= n`.
+                unsafe {
+                    let v = v128_load(sp.add(k).cast());
+                    let clamped = i32x4_min(i32x4_max(v, v_min), v_max);
+                    let c = if sh == 0 { clamped } else { i32x4_shr(clamped, sh) };
+                    let sub = i32x4_sub(c, v_lo);
+                    let over = i32x4_ge(i32x4_shr(c, 3), v_hi);
+                    let cl = v128_bitselect(v_cv, i32x4_max(sub, v_zero), over);
+                    let res = v128_bitselect(cl, sub, v_cmask);
+                    v128_store(dp.add(k).cast(), res);
+                    v_tdiff = v128_or(v_tdiff, v128_xor(res, v_tref));
+                }
+                k += 2;
+            }
+            let mut t_diff = i32x4_extract_lane::<1>(v_tdiff) | i32x4_extract_lane::<3>(v_tdiff);
+            if k < n {
+                let t_ref = i32x4_extract_lane::<1>(v_tref);
+                let [s0, t0] = sts[k];
+                let cs = s0.clamp(-0x8000, 0x7fff) >> sh_s;
+                let ct = t0.clamp(-0x8000, 0x7fff) >> sh_t;
+                let sc = if clamp_s {
+                    if (cs >> 3) >= t.shi { t.s_clamp_val } else { (cs - slo).max(0) }
+                } else {
+                    cs - slo
+                };
+                let tc = if clamp_t {
+                    if (ct >> 3) >= t.thi { t.t_clamp_val } else { (ct - tlo).max(0) }
+                } else {
+                    ct - tlo
+                };
+                t_diff |= tc ^ t_ref;
+                st_work[k] = [sc, tc];
+            }
+            return t_diff == 0;
+        }
         let mut t_ref = 0i32;
         let mut t_diff = 0i32;
         match (clamp_s, clamp_t) {
@@ -1129,6 +1315,9 @@ pub(super) fn sample_span_rgba(
     debug_assert!(t.fmt != FMT_YUV);
     debug_assert!(out.len() >= sts.len() && st_work.len() >= sts.len());
     let n = sts.len();
+    if n == 0 {
+        return;
+    }
     let st_work = &mut st_work[..n];
     let out = &mut out[..n];
     let s_mb = t.s_mirror_bit;
@@ -1198,13 +1387,179 @@ pub(super) fn sample_span_rgba(
         }};
     }
 
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    macro_rules! store_v128 {
+        ($dst:expr, $v:expr) => {
+            // SAFETY: `[i32; 4]` is 16 contiguous writable bytes.
+            unsafe { std::arch::wasm32::v128_store($dst.as_mut_ptr().cast(), $v) }
+        };
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    macro_rules! store_rgba16 {
+        ($dst:expr, $w:expr) => {
+            store_v128!($dst, convert_rgba16_v128($w))
+        };
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    macro_rules! store_bilerp2_rgba16 {
+        ($dst:expr, $wb:expr, $w10:expr, $f0:expr) => {
+            store_v128!($dst, bilerp2_rgba16_v128($wb, $w10, $f0))
+        };
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    macro_rules! store_bilerp3_rgba16 {
+        ($dst:expr, $wb:expr, $w10:expr, $w01:expr, $f0:expr, $f1:expr) => {
+            store_v128!($dst, bilerp3_rgba16_v128($wb, $w10, $w01, $f0, $f1))
+        };
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    macro_rules! store_rgba32 {
+        ($dst:expr, $w:expr) => {
+            store_v128!($dst, convert_rgba32_v128($w))
+        };
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    macro_rules! store_bilerp2_rgba32 {
+        ($dst:expr, $wb:expr, $w10:expr, $f0:expr) => {
+            store_v128!($dst, bilerp2_rgba32_v128($wb, $w10, $f0))
+        };
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    macro_rules! store_bilerp3_rgba32 {
+        ($dst:expr, $wb:expr, $w10:expr, $w01:expr, $f0:expr, $f1:expr) => {
+            store_v128!($dst, bilerp3_rgba32_v128($wb, $w10, $w01, $f0, $f1))
+        };
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    macro_rules! store_splat {
+        ($dst:expr, $v:expr) => {
+            store_v128!($dst, std::arch::wasm32::i32x4_splat($v))
+        };
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    macro_rules! store_ia {
+        ($dst:expr, $i:expr, $a:expr) => {{
+            use std::arch::wasm32::*;
+            store_v128!($dst, i32x4_replace_lane::<3>(i32x4_splat($i), $a))
+        }};
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    macro_rules! load_lut {
+        ($lut:expr, $idx:expr) => {
+            // SAFETY: `$lut[$idx]` is `[i32; 4]` (16 contiguous readable bytes).
+            unsafe { std::arch::wasm32::v128_load($lut[$idx].as_ptr().cast()) }
+        };
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    macro_rules! store_lut {
+        ($dst:expr, $v:expr) => {
+            store_v128!($dst, $v)
+        };
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    macro_rules! bilerp3_lut {
+        ($vb:expr, $v10:expr, $v01:expr, $f0:expr, $f1:expr) => {{
+            use std::arch::wasm32::*;
+            let d0 = i32x4_mul(i32x4_sub($v10, $vb), i32x4_splat($f0));
+            let d1 = i32x4_mul(i32x4_sub($v01, $vb), i32x4_splat($f1));
+            i32x4_add(i32x4_shr(i32x4_add(i32x4_add(d0, d1), i32x4_splat(0x10)), 5), $vb)
+        }};
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    macro_rules! bilerp2_lut {
+        ($vb:expr, $v10:expr, $f0:expr) => {{
+            use std::arch::wasm32::*;
+            let d0 = i32x4_mul(i32x4_sub($v10, $vb), i32x4_splat($f0));
+            i32x4_add(i32x4_shr(i32x4_add(d0, i32x4_splat(0x10)), 5), $vb)
+        }};
+    }
+
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    macro_rules! store_rgba16 {
+        ($dst:expr, $w:expr) => {
+            $dst = convert_rgba16($w)
+        };
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    macro_rules! store_bilerp2_rgba16 {
+        ($dst:expr, $wb:expr, $w10:expr, $f0:expr) => {
+            $dst = bilerp2_rgba16($wb, $w10, $f0)
+        };
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    macro_rules! store_bilerp3_rgba16 {
+        ($dst:expr, $wb:expr, $w10:expr, $w01:expr, $f0:expr, $f1:expr) => {
+            $dst = bilerp3_rgba16($wb, $w10, $w01, $f0, $f1)
+        };
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    macro_rules! store_rgba32 {
+        ($dst:expr, $w:expr) => {
+            $dst = convert_rgba32($w)
+        };
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    macro_rules! store_bilerp2_rgba32 {
+        ($dst:expr, $wb:expr, $w10:expr, $f0:expr) => {
+            $dst = bilerp2_rgba32($wb, $w10, $f0)
+        };
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    macro_rules! store_bilerp3_rgba32 {
+        ($dst:expr, $wb:expr, $w10:expr, $w01:expr, $f0:expr, $f1:expr) => {
+            $dst = bilerp3_rgba32($wb, $w10, $w01, $f0, $f1)
+        };
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    macro_rules! store_splat {
+        ($dst:expr, $v:expr) => {
+            $dst = [$v; 4]
+        };
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    macro_rules! store_ia {
+        ($dst:expr, $i:expr, $a:expr) => {{
+            let _i = $i;
+            $dst = [_i, _i, _i, $a];
+        }};
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    macro_rules! load_lut {
+        ($lut:expr, $idx:expr) => {
+            $lut[$idx]
+        };
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    macro_rules! store_lut {
+        ($dst:expr, $v:expr) => {
+            $dst = $v
+        };
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    macro_rules! bilerp3_lut {
+        ($vb:expr, $v10:expr, $v01:expr, $f0:expr, $f1:expr) => {
+            bilerp3_channels($vb, $v10, $v01, $f0, $f1)
+        };
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    macro_rules! bilerp2_lut {
+        ($vb:expr, $v10:expr, $f0:expr) => {
+            [
+                ((($v10[0] - $vb[0]) * $f0 + 0x10) >> 5) + $vb[0],
+                ((($v10[1] - $vb[1]) * $f0 + 0x10) >> 5) + $vb[1],
+                ((($v10[2] - $vb[2]) * $f0 + 0x10) >> 5) + $vb[2],
+                ((($v10[3] - $vb[3]) * $f0 + 0x10) >> 5) + $vb[3],
+            ]
+        };
+    }
+
     let mid = c.mid_texel;
     if c.sample_quad {
         if !c.tlut {
             match (t.fmt, t.size) {
                 (FMT_RGBA, 2) => {
                     let const_t = prep_coords!();
-                    if const_t && n > 0 {
+                    if const_t {
                         let tc = st_work[0][1];
                         let frac1 = tc & 31;
                         let (t0, t1) = mask_t_quad!(tc >> 5);
@@ -1218,10 +1573,14 @@ pub(super) fn sample_span_rgba(
                                 let s0 = mask_s!(si);
                                 let wb = raw16_row(tm, row0, x0, s0);
                                 if f0 == 0 {
-                                    out[k] = convert_rgba16(wb);
+                                    store_rgba16!(out[k], wb);
                                 } else {
                                     let w10 = raw16_row(tm, row0, x0, mask_s!(si + 1));
-                                    out[k] = if w10 == wb { convert_rgba16(wb) } else { bilerp2_rgba16(wb, w10, f0) };
+                                    if w10 == wb {
+                                        store_rgba16!(out[k], wb);
+                                    } else {
+                                        store_bilerp2_rgba16!(out[k], wb, w10, f0);
+                                    }
                                 }
                             }
                             return;
@@ -1244,11 +1603,11 @@ pub(super) fn sample_span_rgba(
                             let wb = raw16_row(tm, rb, xb, sb);
                             let w10 = if f0 != 0 { raw16_row(tm, row0, x0, s1) } else { wb };
                             let w01 = if f1 != 0 { raw16_row(tm, row1, x1, s0) } else { wb };
-                            out[k] = if ((w10 ^ wb) | (w01 ^ wb)) == 0 {
-                                convert_rgba16(wb)
+                            if ((w10 ^ wb) | (w01 ^ wb)) == 0 {
+                                store_rgba16!(out[k], wb);
                             } else {
-                                bilerp3_rgba16(wb, w10, w01, f0, f1)
-                            };
+                                store_bilerp3_rgba16!(out[k], wb, w10, w01, f0, f1);
+                            }
                         }
                         return;
                     }
@@ -1270,23 +1629,42 @@ pub(super) fn sample_span_rgba(
                         let wb = raw16_row(tm, rb, xb, sb);
                         let w10 = if f0 != 0 { raw16_row(tm, row0, x0, s1) } else { wb };
                         let w01 = if f1 != 0 { raw16_row(tm, row1, x1, s0) } else { wb };
-                        out[k] = if ((w10 ^ wb) | (w01 ^ wb)) == 0 {
-                            convert_rgba16(wb)
+                        if ((w10 ^ wb) | (w01 ^ wb)) == 0 {
+                            store_rgba16!(out[k], wb);
                         } else {
-                            bilerp3_rgba16(wb, w10, w01, f0, f1)
-                        };
+                            store_bilerp3_rgba16!(out[k], wb, w10, w01, f0, f1);
+                        }
                     }
                     return;
                 }
                 (FMT_RGBA, 3) => {
                     let const_t = prep_coords!();
-                    if const_t && n > 0 {
+                    if const_t {
                         let tc = st_work[0][1];
                         let frac1 = tc & 31;
                         let (t0, t1) = mask_t_quad!(tc >> 5);
                         let row0 = offset.wrapping_add(stride.wrapping_mul(t0 as u32));
-                        let row1 = offset.wrapping_add(stride.wrapping_mul(t1 as u32));
                         let x0 = ((t0 as u32 & 1) << 1) ^ 1;
+                        if frac1 == 0 {
+                            for k in 0..n {
+                                let s = st_work[k][0];
+                                let f0 = s & 31;
+                                let si = s >> 5;
+                                let wb = rgba32_raw(tm, row0, x0, mask_s!(si));
+                                if f0 == 0 {
+                                    store_rgba32!(out[k], wb);
+                                } else {
+                                    let w10 = rgba32_raw(tm, row0, x0, mask_s!(si + 1));
+                                    if w10 == wb {
+                                        store_rgba32!(out[k], wb);
+                                    } else {
+                                        store_bilerp2_rgba32!(out[k], wb, w10, f0);
+                                    }
+                                }
+                            }
+                            return;
+                        }
+                        let row1 = offset.wrapping_add(stride.wrapping_mul(t1 as u32));
                         let x1 = ((t1 as u32 & 1) << 1) ^ 1;
                         let mid_row = mid && frac1 == 0x10;
                         for k in 0..n {
@@ -1304,11 +1682,11 @@ pub(super) fn sample_span_rgba(
                             let wb = rgba32_raw(tm, rb, xb, sb);
                             let w10 = if f0 != 0 { rgba32_raw(tm, row0, x0, s1) } else { wb };
                             let w01 = if f1 != 0 { rgba32_raw(tm, row1, x1, s0) } else { wb };
-                            out[k] = if ((w10 ^ wb) | (w01 ^ wb)) == 0 {
-                                convert_rgba32(wb)
+                            if ((w10 ^ wb) | (w01 ^ wb)) == 0 {
+                                store_rgba32!(out[k], wb);
                             } else {
-                                bilerp3_rgba32(wb, w10, w01, f0, f1)
-                            };
+                                store_bilerp3_rgba32!(out[k], wb, w10, w01, f0, f1);
+                            }
                         }
                         return;
                     }
@@ -1330,16 +1708,77 @@ pub(super) fn sample_span_rgba(
                         let wb = rgba32_raw(tm, rb, xb, sb);
                         let w10 = if f0 != 0 { rgba32_raw(tm, row0, x0, s1) } else { wb };
                         let w01 = if f1 != 0 { rgba32_raw(tm, row1, x1, s0) } else { wb };
-                        out[k] = if ((w10 ^ wb) | (w01 ^ wb)) == 0 {
-                            convert_rgba32(wb)
+                        if ((w10 ^ wb) | (w01 ^ wb)) == 0 {
+                            store_rgba32!(out[k], wb);
                         } else {
-                            bilerp3_rgba32(wb, w10, w01, f0, f1)
-                        };
+                            store_bilerp3_rgba32!(out[k], wb, w10, w01, f0, f1);
+                        }
                     }
                     return;
                 }
                 (FMT_IA, 1) => {
-                    prep_coords!();
+                    let const_t = prep_coords!();
+                    let exp = |v: u32| (v | (v << 4)) as i32;
+                    if const_t {
+                        let tc = st_work[0][1];
+                        let frac1 = tc & 31;
+                        let (t0, t1) = mask_t_quad!(tc >> 5);
+                        let row0 = offset.wrapping_add(stride.wrapping_mul(t0 as u32));
+                        let x0 = ((t0 as u32 & 1) << 2) ^ 3;
+                        if frac1 == 0 {
+                            for k in 0..n {
+                                let s = st_work[k][0];
+                                let f0 = s & 31;
+                                let si = s >> 5;
+                                let wb = raw8_row(tm, row0, x0, mask_s!(si));
+                                let (i, a) = if f0 == 0 {
+                                    (exp(wb >> 4), exp(wb & 0xf))
+                                } else {
+                                    let w10 = raw8_row(tm, row0, x0, mask_s!(si + 1));
+                                    let ib = exp(wb >> 4);
+                                    let ab = exp(wb & 0xf);
+                                    if w10 == wb {
+                                        (ib, ab)
+                                    } else {
+                                        let i = (((exp(w10 >> 4) - ib) * f0 + 0x10) >> 5) + ib;
+                                        let a = (((exp(w10 & 0xf) - ab) * f0 + 0x10) >> 5) + ab;
+                                        (i, a)
+                                    }
+                                };
+                                store_ia!(out[k], i, a);
+                            }
+                            return;
+                        }
+                        let row1 = offset.wrapping_add(stride.wrapping_mul(t1 as u32));
+                        let x1 = ((t1 as u32 & 1) << 2) ^ 3;
+                        let mid_row = mid && frac1 == 0x10;
+                        for k in 0..n {
+                            let s = st_work[k][0];
+                            let frac0 = s & 31;
+                            if mid_row && frac0 == 0x10 {
+                                out[k] = sample_texture_slow(c, t, tm, s, tc, false, true, [0; 4]);
+                                continue;
+                            }
+                            let si = s >> 5;
+                            let (s0, s1) = (mask_s!(si), mask_s!(si + 1));
+                            let upper = frac0 + frac1 >= 32;
+                            let (f0, f1) = if upper { (32 - frac1, 32 - frac0) } else { (frac0, frac1) };
+                            let (sb, rb, xb) = if upper { (s1, row1, x1) } else { (s0, row0, x0) };
+                            let wb = raw8_row(tm, rb, xb, sb);
+                            let w10 = if f0 != 0 { raw8_row(tm, row0, x0, s1) } else { wb };
+                            let w01 = if f1 != 0 { raw8_row(tm, row1, x1, s0) } else { wb };
+                            let (i, a) = if ((w10 ^ wb) | (w01 ^ wb)) == 0 {
+                                (exp(wb >> 4), exp(wb & 0xf))
+                            } else {
+                                (
+                                    bilerp3_scalar(exp(wb >> 4), exp(w10 >> 4), exp(w01 >> 4), f0, f1),
+                                    bilerp3_scalar(exp(wb & 0xf), exp(w10 & 0xf), exp(w01 & 0xf), f0, f1),
+                                )
+                            };
+                            store_ia!(out[k], i, a);
+                        }
+                        return;
+                    }
                     for k in 0..n {
                         let [s, tc] = st_work[k];
                         let (frac0, frac1) = (s & 31, tc & 31);
@@ -1358,23 +1797,80 @@ pub(super) fn sample_span_rgba(
                         let wb = raw8_row(tm, rb, xb, sb);
                         let w10 = if f0 != 0 { raw8_row(tm, row0, x0, s1) } else { wb };
                         let w01 = if f1 != 0 { raw8_row(tm, row1, x1, s0) } else { wb };
-                        let exp = |v: u32| (v | (v << 4)) as i32;
-                        out[k] = if ((w10 ^ wb) | (w01 ^ wb)) == 0 {
-                            let i = exp(wb >> 4);
-                            [i, i, i, exp(wb & 0xf)]
+                        let (i, a) = if ((w10 ^ wb) | (w01 ^ wb)) == 0 {
+                            (exp(wb >> 4), exp(wb & 0xf))
                         } else {
-                            bilerp3_ia(
-                                exp(wb >> 4), exp(wb & 0xf),
-                                exp(w10 >> 4), exp(w10 & 0xf),
-                                exp(w01 >> 4), exp(w01 & 0xf),
-                                f0, f1,
+                            (
+                                bilerp3_scalar(exp(wb >> 4), exp(w10 >> 4), exp(w01 >> 4), f0, f1),
+                                bilerp3_scalar(exp(wb & 0xf), exp(w10 & 0xf), exp(w01 & 0xf), f0, f1),
                             )
                         };
+                        store_ia!(out[k], i, a);
                     }
                     return;
                 }
                 (FMT_IA, 2) => {
-                    prep_coords!();
+                    let const_t = prep_coords!();
+                    if const_t {
+                        let tc = st_work[0][1];
+                        let frac1 = tc & 31;
+                        let (t0, t1) = mask_t_quad!(tc >> 5);
+                        let row0 = offset.wrapping_add(stride.wrapping_mul(t0 as u32));
+                        let x0 = ((t0 as u32 & 1) << 1) ^ 1;
+                        if frac1 == 0 {
+                            for k in 0..n {
+                                let s = st_work[k][0];
+                                let f0 = s & 31;
+                                let si = s >> 5;
+                                let wb = raw16_row(tm, row0, x0, mask_s!(si));
+                                let (i, a) = if f0 == 0 {
+                                    ((wb >> 8) as i32, (wb & 0xff) as i32)
+                                } else {
+                                    let w10 = raw16_row(tm, row0, x0, mask_s!(si + 1));
+                                    let ib = (wb >> 8) as i32;
+                                    let ab = (wb & 0xff) as i32;
+                                    if w10 == wb {
+                                        (ib, ab)
+                                    } else {
+                                        let i = ((((w10 >> 8) as i32 - ib) * f0 + 0x10) >> 5) + ib;
+                                        let a = ((((w10 & 0xff) as i32 - ab) * f0 + 0x10) >> 5) + ab;
+                                        (i, a)
+                                    }
+                                };
+                                store_ia!(out[k], i, a);
+                            }
+                            return;
+                        }
+                        let row1 = offset.wrapping_add(stride.wrapping_mul(t1 as u32));
+                        let x1 = ((t1 as u32 & 1) << 1) ^ 1;
+                        let mid_row = mid && frac1 == 0x10;
+                        for k in 0..n {
+                            let s = st_work[k][0];
+                            let frac0 = s & 31;
+                            if mid_row && frac0 == 0x10 {
+                                out[k] = sample_texture_slow(c, t, tm, s, tc, false, true, [0; 4]);
+                                continue;
+                            }
+                            let si = s >> 5;
+                            let (s0, s1) = (mask_s!(si), mask_s!(si + 1));
+                            let upper = frac0 + frac1 >= 32;
+                            let (f0, f1) = if upper { (32 - frac1, 32 - frac0) } else { (frac0, frac1) };
+                            let (sb, rb, xb) = if upper { (s1, row1, x1) } else { (s0, row0, x0) };
+                            let wb = raw16_row(tm, rb, xb, sb);
+                            let w10 = if f0 != 0 { raw16_row(tm, row0, x0, s1) } else { wb };
+                            let w01 = if f1 != 0 { raw16_row(tm, row1, x1, s0) } else { wb };
+                            let (i, a) = if ((w10 ^ wb) | (w01 ^ wb)) == 0 {
+                                ((wb >> 8) as i32, (wb & 0xff) as i32)
+                            } else {
+                                (
+                                    bilerp3_scalar((wb >> 8) as i32, (w10 >> 8) as i32, (w01 >> 8) as i32, f0, f1),
+                                    bilerp3_scalar((wb & 0xff) as i32, (w10 & 0xff) as i32, (w01 & 0xff) as i32, f0, f1),
+                                )
+                            };
+                            store_ia!(out[k], i, a);
+                        }
+                        return;
+                    }
                     for k in 0..n {
                         let [s, tc] = st_work[k];
                         let (frac0, frac1) = (s & 31, tc & 31);
@@ -1393,16 +1889,15 @@ pub(super) fn sample_span_rgba(
                         let wb = raw16_row(tm, rb, xb, sb);
                         let w10 = if f0 != 0 { raw16_row(tm, row0, x0, s1) } else { wb };
                         let w01 = if f1 != 0 { raw16_row(tm, row1, x1, s0) } else { wb };
-                        out[k] = if ((w10 ^ wb) | (w01 ^ wb)) == 0 {
-                            convert_ia16(wb)
+                        let (i, a) = if ((w10 ^ wb) | (w01 ^ wb)) == 0 {
+                            ((wb >> 8) as i32, (wb & 0xff) as i32)
                         } else {
-                            bilerp3_ia(
-                                (wb >> 8) as i32, (wb & 0xff) as i32,
-                                (w10 >> 8) as i32, (w10 & 0xff) as i32,
-                                (w01 >> 8) as i32, (w01 & 0xff) as i32,
-                                f0, f1,
+                            (
+                                bilerp3_scalar((wb >> 8) as i32, (w10 >> 8) as i32, (w01 >> 8) as i32, f0, f1),
+                                bilerp3_scalar((wb & 0xff) as i32, (w10 & 0xff) as i32, (w01 & 0xff) as i32, f0, f1),
                             )
                         };
+                        store_ia!(out[k], i, a);
                     }
                     return;
                 }
@@ -1466,7 +1961,7 @@ pub(super) fn sample_span_rgba(
                                         (((b10 - b) * f0 + 0x10) >> 5) + b
                                     }
                                 };
-                                out[k] = [v; 4];
+                                store_splat!(out[k], v);
                             }
                             return;
                         }
@@ -1498,7 +1993,7 @@ pub(super) fn sample_span_rgba(
                                     f0, f1,
                                 )
                             };
-                            out[k] = [v; 4];
+                            store_splat!(out[k], v);
                         }
                         return;
                     }
@@ -1530,13 +2025,13 @@ pub(super) fn sample_span_rgba(
                                 f0, f1,
                             )
                         };
-                        out[k] = [v; 4];
+                        store_splat!(out[k], v);
                     }
                     return;
                 }
                 (FMT_RGBA, 1) | (FMT_CI, 1) | (FMT_I, 1) => {
                     let const_t = prep_coords!();
-                    if const_t && n > 0 {
+                    if const_t {
                         let tc = st_work[0][1];
                         let frac1 = tc & 31;
                         let (t0, t1) = mask_t_quad!(tc >> 5);
@@ -1554,7 +2049,7 @@ pub(super) fn sample_span_rgba(
                                     let w10 = raw8_row(tm, row0, x0, mask_s!(si + 1)) as i32;
                                     if w10 == wb { wb } else { (((w10 - wb) * f0 + 0x10) >> 5) + wb }
                                 };
-                                out[k] = [v; 4];
+                                store_splat!(out[k], v);
                             }
                             return;
                         }
@@ -1577,7 +2072,7 @@ pub(super) fn sample_span_rgba(
                             let w10 = if f0 != 0 { raw8_row(tm, row0, x0, s1) as i32 } else { wb };
                             let w01 = if f1 != 0 { raw8_row(tm, row1, x1, s0) as i32 } else { wb };
                             let v = if ((w10 ^ wb) | (w01 ^ wb)) == 0 { wb } else { bilerp3_scalar(wb, w10, w01, f0, f1) };
-                            out[k] = [v; 4];
+                            store_splat!(out[k], v);
                         }
                         return;
                     }
@@ -1600,171 +2095,106 @@ pub(super) fn sample_span_rgba(
                         let w10 = if f0 != 0 { raw8_row(tm, row0, x0, s1) as i32 } else { wb };
                         let w01 = if f1 != 0 { raw8_row(tm, row1, x1, s0) as i32 } else { wb };
                         let v = if ((w10 ^ wb) | (w01 ^ wb)) == 0 { wb } else { bilerp3_scalar(wb, w10, w01, f0, f1) };
-                        out[k] = [v; 4];
+                        store_splat!(out[k], v);
                     }
                     return;
                 }
                 _ => {}
             }
         } else if t.fmt <= FMT_I && !c.tlut_type {
+            macro_rules! run_lut_bilerp {
+                ($lut:expr, $const_t:expr, $idx_fn:ident) => {{
+                    let lut = $lut;
+                    if $const_t {
+                        let tc = st_work[0][1];
+                        let frac1 = tc & 31;
+                        let (t0, t1) = mask_t_quad!(tc >> 5);
+                        let row0 = offset.wrapping_add(stride.wrapping_mul(t0 as u32));
+                        let x0 = ((t0 as u32 & 1) << 2) ^ 3;
+                        if frac1 == 0 {
+                            for k in 0..n {
+                                let s = st_work[k][0];
+                                let f0 = s & 31;
+                                let si = s >> 5;
+                                let ib = $idx_fn(tm, row0, x0, mask_s!(si));
+                                let vb = load_lut!(lut, ib);
+                                if f0 == 0 {
+                                    store_lut!(out[k], vb);
+                                } else {
+                                    let i10 = $idx_fn(tm, row0, x0, mask_s!(si + 1));
+                                    let res = if i10 == ib { vb } else { bilerp2_lut!(vb, load_lut!(lut, i10), f0) };
+                                    store_lut!(out[k], res);
+                                }
+                            }
+                            return;
+                        }
+                        let row1 = offset.wrapping_add(stride.wrapping_mul(t1 as u32));
+                        let x1 = ((t1 as u32 & 1) << 2) ^ 3;
+                        let mid_row = mid && frac1 == 0x10;
+                        for k in 0..n {
+                            let s = st_work[k][0];
+                            let frac0 = s & 31;
+                            if mid_row && frac0 == 0x10 {
+                                out[k] = sample_texture_slow(c, t, tm, s, tc, false, true, [0; 4]);
+                                continue;
+                            }
+                            let si = s >> 5;
+                            let (s0, s1) = (mask_s!(si), mask_s!(si + 1));
+                            let upper = frac0 + frac1 >= 32;
+                            let (f0, f1) = if upper { (32 - frac1, 32 - frac0) } else { (frac0, frac1) };
+                            let (sb, rb, xb) = if upper { (s1, row1, x1) } else { (s0, row0, x0) };
+                            let ib = $idx_fn(tm, rb, xb, sb);
+                            let i10 = if f0 != 0 { $idx_fn(tm, row0, x0, s1) } else { ib };
+                            let i01 = if f1 != 0 { $idx_fn(tm, row1, x1, s0) } else { ib };
+                            let vb = load_lut!(lut, ib);
+                            let res = if ((i10 ^ ib) | (i01 ^ ib)) == 0 {
+                                vb
+                            } else {
+                                bilerp3_lut!(vb, load_lut!(lut, i10), load_lut!(lut, i01), f0, f1)
+                            };
+                            store_lut!(out[k], res);
+                        }
+                        return;
+                    }
+                    for k in 0..n {
+                        let [s, tc] = st_work[k];
+                        let (frac0, frac1) = (s & 31, tc & 31);
+                        if mid && frac0 == 0x10 && frac1 == 0x10 {
+                            out[k] = sample_texture_slow(c, t, tm, s, tc, false, true, [0; 4]);
+                            continue;
+                        }
+                        let (s0, s1, t0, t1) = mask_st_quad!(s >> 5, tc >> 5);
+                        let upper = frac0 + frac1 >= 32;
+                        let (f0, f1) = if upper { (32 - frac1, 32 - frac0) } else { (frac0, frac1) };
+                        let row0 = offset.wrapping_add(stride.wrapping_mul(t0 as u32));
+                        let row1 = offset.wrapping_add(stride.wrapping_mul(t1 as u32));
+                        let x0 = ((t0 as u32 & 1) << 2) ^ 3;
+                        let x1 = ((t1 as u32 & 1) << 2) ^ 3;
+                        let (sb, rb, xb) = if upper { (s1, row1, x1) } else { (s0, row0, x0) };
+                        let ib = $idx_fn(tm, rb, xb, sb);
+                        let i10 = if f0 != 0 { $idx_fn(tm, row0, x0, s1) } else { ib };
+                        let i01 = if f1 != 0 { $idx_fn(tm, row1, x1, s0) } else { ib };
+                        let vb = load_lut!(lut, ib);
+                        let res = if ((i10 ^ ib) | (i01 ^ ib)) == 0 {
+                            vb
+                        } else {
+                            bilerp3_lut!(vb, load_lut!(lut, i10), load_lut!(lut, i01), f0, f1)
+                        };
+                        store_lut!(out[k], res);
+                    }
+                    return;
+                }};
+            }
             match t.size {
                 0 => {
                     let const_t = prep_coords!();
                     let pal = t.palette_hi;
-                    // When all 4 replicated TLUT slots agree for the 16-entry CI4 palette (the
-                    // standard `LoadTLUT` layout), pre-decode the 16 RGBA8 entries once per span
-                    // chunk so inner pixels skip all TLUT TMEM reads and 5-to-8 bit unpacking.
-                    if n >= 4 {
-                        let mut uniform = true;
-                        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-                        let mut lut = [std::arch::wasm32::i32x4_splat(0); 16];
-                        #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-                        let mut lut = [[0i32; 4]; 16];
-                        for idx in 0..16u32 {
-                            let base = 0x400 | (((pal | idx) as usize) << 2);
-                            let w0 = tm[base];
-                            if tm[base + 1] != w0 || tm[base + 2] != w0 || tm[base + 3] != w0 {
-                                uniform = false;
-                                break;
-                            }
-                            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-                            {
-                                lut[idx as usize] = convert_rgba16_v128(u32::from(w0));
-                            }
-                            #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-                            {
-                                lut[idx as usize] = convert_rgba16(u32::from(w0));
-                            }
-                        }
-                        if uniform {
-                            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-                            macro_rules! store_lut {
-                                ($dst:expr, $v:expr) => {
-                                    // SAFETY: `[i32; 4]` is 16 contiguous writable bytes.
-                                    unsafe { std::arch::wasm32::v128_store($dst.as_mut_ptr().cast(), $v) }
-                                };
-                            }
-                            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-                            macro_rules! bilerp3_lut {
-                                ($vb:expr, $v10:expr, $v01:expr, $f0:expr, $f1:expr) => {{
-                                    use std::arch::wasm32::*;
-                                    let d0 = i32x4_mul(i32x4_sub($v10, $vb), i32x4_splat($f0));
-                                    let d1 = i32x4_mul(i32x4_sub($v01, $vb), i32x4_splat($f1));
-                                    i32x4_add(i32x4_shr(i32x4_add(i32x4_add(d0, d1), i32x4_splat(0x10)), 5), $vb)
-                                }};
-                            }
-                            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-                            macro_rules! bilerp2_lut {
-                                ($vb:expr, $v10:expr, $f0:expr) => {{
-                                    use std::arch::wasm32::*;
-                                    let d0 = i32x4_mul(i32x4_sub($v10, $vb), i32x4_splat($f0));
-                                    i32x4_add(i32x4_shr(i32x4_add(d0, i32x4_splat(0x10)), 5), $vb)
-                                }};
-                            }
-                            #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-                            macro_rules! store_lut {
-                                ($dst:expr, $v:expr) => {
-                                    $dst = $v;
-                                };
-                            }
-                            #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-                            macro_rules! bilerp3_lut {
-                                ($vb:expr, $v10:expr, $v01:expr, $f0:expr, $f1:expr) => {
-                                    bilerp3_channels($vb, $v10, $v01, $f0, $f1)
-                                };
-                            }
-                            #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-                            macro_rules! bilerp2_lut {
-                                ($vb:expr, $v10:expr, $f0:expr) => {
-                                    [
-                                        ((($v10[0] - $vb[0]) * $f0 + 0x10) >> 5) + $vb[0],
-                                        ((($v10[1] - $vb[1]) * $f0 + 0x10) >> 5) + $vb[1],
-                                        ((($v10[2] - $vb[2]) * $f0 + 0x10) >> 5) + $vb[2],
-                                        ((($v10[3] - $vb[3]) * $f0 + 0x10) >> 5) + $vb[3],
-                                    ]
-                                };
-                            }
-                            if const_t {
-                                let tc = st_work[0][1];
-                                let frac1 = tc & 31;
-                                let (t0, t1) = mask_t_quad!(tc >> 5);
-                                let row0 = offset.wrapping_add(stride.wrapping_mul(t0 as u32));
-                                let x0 = ((t0 as u32 & 1) << 2) ^ 3;
-                                if frac1 == 0 {
-                                    for k in 0..n {
-                                        let s = st_work[k][0];
-                                        let f0 = s & 31;
-                                        let si = s >> 5;
-                                        let ib = ci4_idx(tm, row0, x0, mask_s!(si));
-                                        let vb = lut[ib];
-                                        if f0 == 0 {
-                                            store_lut!(out[k], vb);
-                                        } else {
-                                            let i10 = ci4_idx(tm, row0, x0, mask_s!(si + 1));
-                                            let res = if i10 == ib { vb } else { bilerp2_lut!(vb, lut[i10], f0) };
-                                            store_lut!(out[k], res);
-                                        }
-                                    }
-                                    return;
-                                }
-                                let row1 = offset.wrapping_add(stride.wrapping_mul(t1 as u32));
-                                let x1 = ((t1 as u32 & 1) << 2) ^ 3;
-                                let mid_row = mid && frac1 == 0x10;
-                                for k in 0..n {
-                                    let s = st_work[k][0];
-                                    let frac0 = s & 31;
-                                    if mid_row && frac0 == 0x10 {
-                                        out[k] = sample_texture_slow(c, t, tm, s, tc, false, true, [0; 4]);
-                                        continue;
-                                    }
-                                    let si = s >> 5;
-                                    let (s0, s1) = (mask_s!(si), mask_s!(si + 1));
-                                    let upper = frac0 + frac1 >= 32;
-                                    let (f0, f1) = if upper { (32 - frac1, 32 - frac0) } else { (frac0, frac1) };
-                                    let (sb, rb, xb) = if upper { (s1, row1, x1) } else { (s0, row0, x0) };
-                                    let ib = ci4_idx(tm, rb, xb, sb);
-                                    let i10 = if f0 != 0 { ci4_idx(tm, row0, x0, s1) } else { ib };
-                                    let i01 = if f1 != 0 { ci4_idx(tm, row1, x1, s0) } else { ib };
-                                    let vb = lut[ib];
-                                    let res = if ((i10 ^ ib) | (i01 ^ ib)) == 0 {
-                                        vb
-                                    } else {
-                                        bilerp3_lut!(vb, lut[i10], lut[i01], f0, f1)
-                                    };
-                                    store_lut!(out[k], res);
-                                }
-                                return;
-                            }
-                            for k in 0..n {
-                                let [s, tc] = st_work[k];
-                                let (frac0, frac1) = (s & 31, tc & 31);
-                                if mid && frac0 == 0x10 && frac1 == 0x10 {
-                                    out[k] = sample_texture_slow(c, t, tm, s, tc, false, true, [0; 4]);
-                                    continue;
-                                }
-                                let (s0, s1, t0, t1) = mask_st_quad!(s >> 5, tc >> 5);
-                                let upper = frac0 + frac1 >= 32;
-                                let (f0, f1) = if upper { (32 - frac1, 32 - frac0) } else { (frac0, frac1) };
-                                let row0 = offset.wrapping_add(stride.wrapping_mul(t0 as u32));
-                                let row1 = offset.wrapping_add(stride.wrapping_mul(t1 as u32));
-                                let x0 = ((t0 as u32 & 1) << 2) ^ 3;
-                                let x1 = ((t1 as u32 & 1) << 2) ^ 3;
-                                let (sb, rb, xb) = if upper { (s1, row1, x1) } else { (s0, row0, x0) };
-                                let ib = ci4_idx(tm, rb, xb, sb);
-                                let i10 = if f0 != 0 { ci4_idx(tm, row0, x0, s1) } else { ib };
-                                let i01 = if f1 != 0 { ci4_idx(tm, row1, x1, s0) } else { ib };
-                                let vb = lut[ib];
-                                let res = if ((i10 ^ ib) | (i01 ^ ib)) == 0 {
-                                    vb
-                                } else {
-                                    bilerp3_lut!(vb, lut[i10], lut[i01], f0, f1)
-                                };
-                                store_lut!(out[k], res);
-                            }
-                            return;
+                    if (c.tlut_pal_uniform & (1u16 << (pal >> 4))) != 0 {
+                        if let Some(full_lut) = c.tlut_rgba16.as_deref() {
+                            run_lut_bilerp!(&full_lut[pal as usize..pal as usize + 16], const_t, ci4_idx);
                         }
                     }
-                    if const_t && n > 0 {
+                    if const_t {
                         let tc = st_work[0][1];
                         let frac1 = tc & 31;
                         let (t0, t1) = mask_t_quad!(tc >> 5);
@@ -1777,10 +2207,14 @@ pub(super) fn sample_span_rgba(
                                 let si = s >> 5;
                                 let wb = ci4_tlut_raw(tm, pal, row0, x0, mask_s!(si), 0, 1);
                                 if f0 == 0 {
-                                    out[k] = convert_rgba16(wb);
+                                    store_rgba16!(out[k], wb);
                                 } else {
                                     let w10 = ci4_tlut_raw(tm, pal, row0, x0, mask_s!(si + 1), 1, 1);
-                                    out[k] = if w10 == wb { convert_rgba16(wb) } else { bilerp2_rgba16(wb, w10, f0) };
+                                    if w10 == wb {
+                                        store_rgba16!(out[k], wb);
+                                    } else {
+                                        store_bilerp2_rgba16!(out[k], wb, w10, f0);
+                                    }
                                 }
                             }
                             return;
@@ -1805,11 +2239,11 @@ pub(super) fn sample_span_rgba(
                             let wb = ci4_tlut_raw(tm, pal, rb, xb, sb, base_lut, xor);
                             let w10 = if f0 != 0 { ci4_tlut_raw(tm, pal, row0, x0, s1, 1, xor) } else { wb };
                             let w01 = if f1 != 0 { ci4_tlut_raw(tm, pal, row1, x1, s0, 2, xor) } else { wb };
-                            out[k] = if ((w10 ^ wb) | (w01 ^ wb)) == 0 {
-                                convert_rgba16(wb)
+                            if ((w10 ^ wb) | (w01 ^ wb)) == 0 {
+                                store_rgba16!(out[k], wb);
                             } else {
-                                bilerp3_rgba16(wb, w10, w01, f0, f1)
-                            };
+                                store_bilerp3_rgba16!(out[k], wb, w10, w01, f0, f1);
+                            }
                         }
                         return;
                     }
@@ -1833,17 +2267,22 @@ pub(super) fn sample_span_rgba(
                         let wb = ci4_tlut_raw(tm, pal, rb, xb, sb, base_lut, xor);
                         let w10 = if f0 != 0 { ci4_tlut_raw(tm, pal, row0, x0, s1, 1, xor) } else { wb };
                         let w01 = if f1 != 0 { ci4_tlut_raw(tm, pal, row1, x1, s0, 2, xor) } else { wb };
-                        out[k] = if ((w10 ^ wb) | (w01 ^ wb)) == 0 {
-                            convert_rgba16(wb)
+                        if ((w10 ^ wb) | (w01 ^ wb)) == 0 {
+                            store_rgba16!(out[k], wb);
                         } else {
-                            bilerp3_rgba16(wb, w10, w01, f0, f1)
-                        };
+                            store_bilerp3_rgba16!(out[k], wb, w10, w01, f0, f1);
+                        }
                     }
                     return;
                 }
                 1 => {
                     let const_t = prep_coords!();
-                    if const_t && n > 0 {
+                    if c.tlut_pal_uniform == 0xffff {
+                        if let Some(full_lut) = c.tlut_rgba16.as_deref() {
+                            run_lut_bilerp!(&full_lut[..], const_t, ci8_idx);
+                        }
+                    }
+                    if const_t {
                         let tc = st_work[0][1];
                         let frac1 = tc & 31;
                         let (t0, t1) = mask_t_quad!(tc >> 5);
@@ -1856,10 +2295,14 @@ pub(super) fn sample_span_rgba(
                                 let si = s >> 5;
                                 let wb = ci8_tlut_raw(tm, row0, x0, mask_s!(si), 0, 1);
                                 if f0 == 0 {
-                                    out[k] = convert_rgba16(wb);
+                                    store_rgba16!(out[k], wb);
                                 } else {
                                     let w10 = ci8_tlut_raw(tm, row0, x0, mask_s!(si + 1), 1, 1);
-                                    out[k] = if w10 == wb { convert_rgba16(wb) } else { bilerp2_rgba16(wb, w10, f0) };
+                                    if w10 == wb {
+                                        store_rgba16!(out[k], wb);
+                                    } else {
+                                        store_bilerp2_rgba16!(out[k], wb, w10, f0);
+                                    }
                                 }
                             }
                             return;
@@ -1884,11 +2327,11 @@ pub(super) fn sample_span_rgba(
                             let wb = ci8_tlut_raw(tm, rb, xb, sb, base_lut, xor);
                             let w10 = if f0 != 0 { ci8_tlut_raw(tm, row0, x0, s1, 1, xor) } else { wb };
                             let w01 = if f1 != 0 { ci8_tlut_raw(tm, row1, x1, s0, 2, xor) } else { wb };
-                            out[k] = if ((w10 ^ wb) | (w01 ^ wb)) == 0 {
-                                convert_rgba16(wb)
+                            if ((w10 ^ wb) | (w01 ^ wb)) == 0 {
+                                store_rgba16!(out[k], wb);
                             } else {
-                                bilerp3_rgba16(wb, w10, w01, f0, f1)
-                            };
+                                store_bilerp3_rgba16!(out[k], wb, w10, w01, f0, f1);
+                            }
                         }
                         return;
                     }
@@ -1912,11 +2355,11 @@ pub(super) fn sample_span_rgba(
                         let wb = ci8_tlut_raw(tm, rb, xb, sb, base_lut, xor);
                         let w10 = if f0 != 0 { ci8_tlut_raw(tm, row0, x0, s1, 1, xor) } else { wb };
                         let w01 = if f1 != 0 { ci8_tlut_raw(tm, row1, x1, s0, 2, xor) } else { wb };
-                        out[k] = if ((w10 ^ wb) | (w01 ^ wb)) == 0 {
-                            convert_rgba16(wb)
+                        if ((w10 ^ wb) | (w01 ^ wb)) == 0 {
+                            store_rgba16!(out[k], wb);
                         } else {
-                            bilerp3_rgba16(wb, w10, w01, f0, f1)
-                        };
+                            store_bilerp3_rgba16!(out[k], wb, w10, w01, f0, f1);
+                        }
                     }
                     return;
                 }
@@ -1927,7 +2370,7 @@ pub(super) fn sample_span_rgba(
         match (t.fmt, t.size) {
             (FMT_RGBA, 2) => {
                 let const_t = prep_coords!();
-                if const_t && n > 0 {
+                if const_t {
                     let ti = st_work[0][1] >> 5;
                     let t0 = if no_mirror { ti & t_ma } else { mask_t!(ti) & 0xff };
                     let row0 = offset.wrapping_add(stride.wrapping_mul(t0 as u32));
@@ -1935,12 +2378,12 @@ pub(super) fn sample_span_rgba(
                     if s_mb == 0 {
                         for k in 0..n {
                             let s0 = (st_work[k][0] >> 5) & s_ma;
-                            out[k] = convert_rgba16(raw16_row(tm, row0, x0, s0));
+                            store_rgba16!(out[k], raw16_row(tm, row0, x0, s0));
                         }
                     } else {
                         for k in 0..n {
                             let s0 = mask_s!(st_work[k][0] >> 5);
-                            out[k] = convert_rgba16(raw16_row(tm, row0, x0, s0));
+                            store_rgba16!(out[k], raw16_row(tm, row0, x0, s0));
                         }
                     }
                     return;
@@ -1950,23 +2393,48 @@ pub(super) fn sample_span_rgba(
                     let (s0, t0) = mask_st_pt!(s >> 5, tc >> 5);
                     let row0 = offset.wrapping_add(stride.wrapping_mul(t0 as u32));
                     let x0 = ((t0 as u32 & 1) << 1) ^ 1;
-                    out[k] = convert_rgba16(raw16_row(tm, row0, x0, s0));
+                    store_rgba16!(out[k], raw16_row(tm, row0, x0, s0));
                 }
                 return;
             }
             (FMT_RGBA, 3) => {
-                prep_coords!();
+                let const_t = prep_coords!();
+                if const_t {
+                    let ti = st_work[0][1] >> 5;
+                    let t0 = if no_mirror { ti & t_ma } else { mask_t!(ti) & 0xff };
+                    let row0 = offset.wrapping_add(stride.wrapping_mul(t0 as u32));
+                    let x0 = ((t0 as u32 & 1) << 1) ^ 1;
+                    for k in 0..n {
+                        let s0 = mask_s!(st_work[k][0] >> 5);
+                        store_rgba32!(out[k], rgba32_raw(tm, row0, x0, s0));
+                    }
+                    return;
+                }
                 for k in 0..n {
                     let [s, tc] = st_work[k];
                     let (s0, t0) = mask_st_pt!(s >> 5, tc >> 5);
                     let row0 = offset.wrapping_add(stride.wrapping_mul(t0 as u32));
                     let x0 = ((t0 as u32 & 1) << 1) ^ 1;
-                    out[k] = rgba32_row(tm, row0, x0, s0);
+                    store_rgba32!(out[k], rgba32_raw(tm, row0, x0, s0));
                 }
                 return;
             }
             (FMT_IA, 1) => {
-                prep_coords!();
+                let const_t = prep_coords!();
+                if const_t {
+                    let ti = st_work[0][1] >> 5;
+                    let t0 = if no_mirror { ti & t_ma } else { mask_t!(ti) & 0xff };
+                    let row0 = offset.wrapping_add(stride.wrapping_mul(t0 as u32));
+                    let x0 = ((t0 as u32 & 1) << 2) ^ 3;
+                    for k in 0..n {
+                        let s0 = mask_s!(st_work[k][0] >> 5);
+                        let w = raw8_row(tm, row0, x0, s0);
+                        let i = ((w >> 4) | (w & 0xf0)) as i32;
+                        let a = ((w & 0xf) | ((w & 0xf) << 4)) as i32;
+                        store_ia!(out[k], i, a);
+                    }
+                    return;
+                }
                 for k in 0..n {
                     let [s, tc] = st_work[k];
                     let (s0, t0) = mask_st_pt!(s >> 5, tc >> 5);
@@ -1975,18 +2443,31 @@ pub(super) fn sample_span_rgba(
                     let w = raw8_row(tm, row0, x0, s0);
                     let i = ((w >> 4) | (w & 0xf0)) as i32;
                     let a = ((w & 0xf) | ((w & 0xf) << 4)) as i32;
-                    out[k] = [i, i, i, a];
+                    store_ia!(out[k], i, a);
                 }
                 return;
             }
             (FMT_IA, 2) => {
-                prep_coords!();
+                let const_t = prep_coords!();
+                if const_t {
+                    let ti = st_work[0][1] >> 5;
+                    let t0 = if no_mirror { ti & t_ma } else { mask_t!(ti) & 0xff };
+                    let row0 = offset.wrapping_add(stride.wrapping_mul(t0 as u32));
+                    let x0 = ((t0 as u32 & 1) << 1) ^ 1;
+                    for k in 0..n {
+                        let s0 = mask_s!(st_work[k][0] >> 5);
+                        let w = raw16_row(tm, row0, x0, s0);
+                        store_ia!(out[k], (w >> 8) as i32, (w & 0xff) as i32);
+                    }
+                    return;
+                }
                 for k in 0..n {
                     let [s, tc] = st_work[k];
                     let (s0, t0) = mask_st_pt!(s >> 5, tc >> 5);
                     let row0 = offset.wrapping_add(stride.wrapping_mul(t0 as u32));
                     let x0 = ((t0 as u32 & 1) << 1) ^ 1;
-                    out[k] = convert_ia16(raw16_row(tm, row0, x0, s0));
+                    let w = raw16_row(tm, row0, x0, s0);
+                    store_ia!(out[k], (w >> 8) as i32, (w & 0xff) as i32);
                 }
                 return;
             }
@@ -2000,7 +2481,7 @@ pub(super) fn sample_span_rgba(
                     let w = raw4_row(tm, row0, x0, s0);
                     let i = w & 0xe;
                     let i = ((i << 4) | (i << 1) | (i >> 2)) as i32;
-                    out[k] = [i, i, i, ((w & 1) * 0xff) as i32];
+                    store_ia!(out[k], i, ((w & 1) * 0xff) as i32);
                 }
                 return;
             }
@@ -2012,27 +2493,89 @@ pub(super) fn sample_span_rgba(
                     let row0 = offset.wrapping_add(stride.wrapping_mul(t0 as u32));
                     let x0 = ((t0 as u32 & 1) << 2) ^ 3;
                     let w = raw4_row(tm, row0, x0, s0);
-                    out[k] = [((w << 4) | w) as i32; 4];
+                    store_splat!(out[k], ((w << 4) | w) as i32);
                 }
                 return;
             }
             (FMT_RGBA, 1) | (FMT_CI, 1) | (FMT_I, 1) => {
-                prep_coords!();
+                let const_t = prep_coords!();
+                if const_t {
+                    let ti = st_work[0][1] >> 5;
+                    let t0 = if no_mirror { ti & t_ma } else { mask_t!(ti) & 0xff };
+                    let row0 = offset.wrapping_add(stride.wrapping_mul(t0 as u32));
+                    let x0 = ((t0 as u32 & 1) << 2) ^ 3;
+                    for k in 0..n {
+                        let s0 = mask_s!(st_work[k][0] >> 5);
+                        store_splat!(out[k], raw8_row(tm, row0, x0, s0) as i32);
+                    }
+                    return;
+                }
                 for k in 0..n {
                     let [s, tc] = st_work[k];
                     let (s0, t0) = mask_st_pt!(s >> 5, tc >> 5);
                     let row0 = offset.wrapping_add(stride.wrapping_mul(t0 as u32));
                     let x0 = ((t0 as u32 & 1) << 2) ^ 3;
-                    out[k] = [raw8_row(tm, row0, x0, s0) as i32; 4];
+                    store_splat!(out[k], raw8_row(tm, row0, x0, s0) as i32);
                 }
                 return;
             }
             _ => {}
         }
     } else if t.fmt <= FMT_I && !c.tlut_type && t.size <= 1 {
-        prep_coords!();
+        let const_t = prep_coords!();
         let pal = t.palette_hi;
         let is_ci4 = t.size == 0;
+        let lut_ok = if is_ci4 {
+            (c.tlut_pal_uniform & (1u16 << (pal >> 4))) != 0
+        } else {
+            c.tlut_pal_uniform == 0xffff
+        };
+        if lut_ok {
+            if let Some(full_lut) = c.tlut_rgba16.as_deref() {
+                if const_t {
+                    let ti = st_work[0][1] >> 5;
+                    let t0 = if no_mirror { ti & t_ma } else { mask_t!(ti) & 0xff };
+                    let row0 = offset.wrapping_add(stride.wrapping_mul(t0 as u32));
+                    let x0 = ((t0 as u32 & 1) << 2) ^ 3;
+                    if is_ci4 {
+                        let lut = &full_lut[pal as usize..pal as usize + 16];
+                        for k in 0..n {
+                            let s0 = mask_s!(st_work[k][0] >> 5);
+                            let v = load_lut!(lut, ci4_idx(tm, row0, x0, s0));
+                            store_lut!(out[k], v);
+                        }
+                    } else {
+                        for k in 0..n {
+                            let s0 = mask_s!(st_work[k][0] >> 5);
+                            let v = load_lut!(full_lut, ci8_idx(tm, row0, x0, s0));
+                            store_lut!(out[k], v);
+                        }
+                    }
+                    return;
+                }
+                if is_ci4 {
+                    let lut = &full_lut[pal as usize..pal as usize + 16];
+                    for k in 0..n {
+                        let [s, tc] = st_work[k];
+                        let (s0, t0) = mask_st_pt!(s >> 5, tc >> 5);
+                        let row0 = offset.wrapping_add(stride.wrapping_mul(t0 as u32));
+                        let x0 = ((t0 as u32 & 1) << 2) ^ 3;
+                        let v = load_lut!(lut, ci4_idx(tm, row0, x0, s0));
+                        store_lut!(out[k], v);
+                    }
+                } else {
+                    for k in 0..n {
+                        let [s, tc] = st_work[k];
+                        let (s0, t0) = mask_st_pt!(s >> 5, tc >> 5);
+                        let row0 = offset.wrapping_add(stride.wrapping_mul(t0 as u32));
+                        let x0 = ((t0 as u32 & 1) << 2) ^ 3;
+                        let v = load_lut!(full_lut, ci8_idx(tm, row0, x0, s0));
+                        store_lut!(out[k], v);
+                    }
+                }
+                return;
+            }
+        }
         for k in 0..n {
             let [s, tc] = st_work[k];
             let (frac0, frac1) = (s & 31, tc & 31);
@@ -2056,11 +2599,11 @@ pub(super) fn sample_span_rgba(
             let wb = tlut_raw(tm, idx, base_lut, xor);
             let w10 = if f0 != 0 { tlut_raw(tm, idx, 1, xor) } else { wb };
             let w01 = if f1 != 0 { tlut_raw(tm, idx, 2, xor) } else { wb };
-            out[k] = if ((w10 ^ wb) | (w01 ^ wb)) == 0 {
-                convert_rgba16(wb)
+            if ((w10 ^ wb) | (w01 ^ wb)) == 0 {
+                store_rgba16!(out[k], wb);
             } else {
-                bilerp3_rgba16(wb, w10, w01, f0, f1)
-            };
+                store_bilerp3_rgba16!(out[k], wb, w10, w01, f0, f1);
+            }
         }
         return;
     }

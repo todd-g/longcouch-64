@@ -213,6 +213,7 @@ impl Cop0 {
             && self.cause & !CAUSE_DEFINED == 0
     }
 
+    #[inline(never)]
     pub(crate) fn bytes(&self) -> [u8; 36] {
         let mut b = [0; 36];
         b[0..4].copy_from_slice(&self.count.to_be_bytes());
@@ -226,6 +227,7 @@ impl Cop0 {
     }
 
     /// Inverse of [`Cop0::bytes`]; `None` for an unknown flag bit.
+    #[inline(never)]
     pub(crate) fn from_bytes(b: &[u8]) -> Option<Cop0> {
         let word = |i: usize| u32::from_be_bytes(b[i..i + 4].try_into().unwrap());
         let double = |i: usize| u64::from_be_bytes(b[i..i + 8].try_into().unwrap());

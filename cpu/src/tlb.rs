@@ -773,20 +773,14 @@ impl Tlb {
     /// Checkpoint: 32 entries (PageMask, EntryHi, EntryLo0, EntryLo1, G)
     /// then Index, Wired, EntryLo0, EntryLo1, Context, PageMask, BadVAddr,
     /// EntryHi, XContext, Config, LLAddr, TagLo, TagHi, LLbit. Big endian.
+    #[inline(never)]
     pub fn to_bytes(&self) -> [u8; STATE_BYTES] {
         let mut out = [0u8; STATE_BYTES];
-        let mut at = 0;
+        let mut at = encode_entries(&self.entries, &mut out);
         let mut put = |b: &[u8]| {
             out[at..at + b.len()].copy_from_slice(b);
             at += b.len();
         };
-        for e in &self.entries {
-            put(&e.page_mask.to_be_bytes());
-            put(&e.entry_hi.to_be_bytes());
-            put(&e.entry_lo0.to_be_bytes());
-            put(&e.entry_lo1.to_be_bytes());
-            put(&[e.global as u8]);
-        }
         put(&self.index.to_be_bytes());
         put(&self.wired.to_be_bytes());
         put(&self.entry_lo0.to_be_bytes());
@@ -807,23 +801,15 @@ impl Tlb {
 
     /// Restore a checkpoint. Refuses a wrong length, a bool byte other than
     /// 0 or 1, and any bit the hardware could not have stored.
+    #[inline(never)]
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
         if bytes.len() != STATE_BYTES {
             return None;
         }
         let mut r = Reader { bytes, at: 0 };
         let mut t = Tlb::new();
-        for e in t.entries.iter_mut() {
-            *e = TlbEntry {
-                page_mask: r.u32(),
-                entry_hi: r.u64(),
-                entry_lo0: r.u64(),
-                entry_lo1: r.u64(),
-                global: r.bool()?,
-            };
-            if !e.valid_stored() {
-                return None;
-            }
+        if !decode_entries(&mut r, &mut t.entries) {
+            return None;
         }
         t.index = r.u32();
         t.wired = r.u32();
@@ -861,11 +847,48 @@ impl Tlb {
     }
 
     /// FNV-1a 64 over [`Tlb::to_bytes`], starting from `seed`.
+    #[inline(never)]
     pub fn hash_into(&self, seed: u64) -> u64 {
-        self.to_bytes()
-            .iter()
-            .fold(seed, |h, &b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3))
+        crate::fnv(seed, &self.to_bytes())
     }
+}
+
+#[inline(never)]
+fn encode_entries(entries: &[TlbEntry], out: &mut [u8]) -> usize {
+    let mut at = 0;
+    for e in entries {
+        out[at..at + 4].copy_from_slice(&e.page_mask.to_be_bytes());
+        out[at + 4..at + 12].copy_from_slice(&e.entry_hi.to_be_bytes());
+        out[at + 12..at + 20].copy_from_slice(&e.entry_lo0.to_be_bytes());
+        out[at + 20..at + 28].copy_from_slice(&e.entry_lo1.to_be_bytes());
+        out[at + 28] = e.global as u8;
+        at += 29;
+    }
+    at
+}
+
+#[inline(never)]
+fn decode_entries(r: &mut Reader<'_>, entries: &mut [TlbEntry]) -> bool {
+    for e in entries.iter_mut() {
+        let page_mask = r.u32();
+        let entry_hi = r.u64();
+        let entry_lo0 = r.u64();
+        let entry_lo1 = r.u64();
+        let Some(global) = r.bool() else {
+            return false;
+        };
+        *e = TlbEntry {
+            page_mask,
+            entry_hi,
+            entry_lo0,
+            entry_lo1,
+            global,
+        };
+        if !e.valid_stored() {
+            return false;
+        }
+    }
+    true
 }
 
 struct Reader<'a> {
@@ -874,6 +897,7 @@ struct Reader<'a> {
 }
 
 impl Reader<'_> {
+    #[inline(never)]
     fn take<const N: usize>(&mut self) -> [u8; N] {
         let mut b = [0u8; N];
         b.copy_from_slice(&self.bytes[self.at..self.at + N]);

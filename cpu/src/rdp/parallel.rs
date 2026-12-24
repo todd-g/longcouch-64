@@ -59,6 +59,69 @@ const INIT_REG_WORDS: usize = 29;
 /// Number of `u64` words for the full 4 KiB TMEM (2048 `u16`s packed 4 per `u64`).
 const TMEM_PACKED_WORDS: usize = 512;
 
+/// Apply a single pure 1-word register-setting RDP command (`0x2a..=0x2f`, `0x32`, `0x35`,
+/// `0x37..=0x3c`, `0x3e`, `0x3f`) to `rdp`. Returns `true` if any field changed.
+#[inline]
+fn apply_reg_word(rdp: &mut RdpState, op: u8, word: u64) -> bool {
+    let w1 = word as u32;
+    match op {
+        0x2a => if rdp.key_gb != word { rdp.key_gb = word; rdp.scratch.invalidate_ctx(); true } else { false },
+        0x2b => if rdp.key_r != word { rdp.key_r = word; rdp.scratch.invalidate_ctx(); true } else { false },
+        0x2c => if rdp.convert != word { rdp.convert = word; rdp.scratch.invalidate_ctx(); true } else { false },
+        0x2d => if rdp.scissor != word {
+            if (rdp.scissor ^ word) & (1 << 25) != 0 {
+                rdp.scratch.invalidate_ctx();
+            }
+            rdp.scissor = word;
+            true
+        } else {
+            false
+        },
+        0x2e => if rdp.prim_depth != w1 { rdp.prim_depth = w1; rdp.scratch.invalidate_ctx(); true } else { false },
+        0x2f => if rdp.other_modes != word { rdp.other_modes = word; rdp.scratch.invalidate_ctx(); true } else { false },
+        0x32 => {
+            let w0 = (word >> 32) as u32;
+            let tile = ((w1 >> 24) & 7) as usize;
+            let sz = sizes_of(w0, w1);
+            if rdp.tile_sizes[tile] != sz {
+                rdp.tile_sizes[tile] = sz;
+                rdp.scratch.invalidate_tile(tile);
+                true
+            } else {
+                false
+            }
+        }
+        0x35 => {
+            let tile = ((w1 >> 24) & 7) as usize;
+            if rdp.tiles[tile] != word {
+                rdp.tiles[tile] = word;
+                rdp.scratch.invalidate_tile(tile);
+                true
+            } else {
+                false
+            }
+        }
+        0x37 => if rdp.fill != w1 { rdp.fill = w1; rdp.scratch.invalidate_ctx(); true } else { false },
+        0x38 => if rdp.fog != w1 { rdp.fog = w1; rdp.scratch.invalidate_ctx(); true } else { false },
+        0x39 => if rdp.blend != w1 { rdp.blend = w1; rdp.scratch.invalidate_ctx(); true } else { false },
+        0x3a => if rdp.prim != word { rdp.prim = word; rdp.scratch.invalidate_ctx(); true } else { false },
+        0x3b => if rdp.env != w1 { rdp.env = w1; rdp.scratch.invalidate_ctx(); true } else { false },
+        0x3c => if rdp.combine != word { rdp.combine = word; rdp.scratch.invalidate_ctx(); true } else { false },
+        0x3e => {
+            let m = w1 & 0x00ff_ffff;
+            if rdp.mask_image != m {
+                rdp.mask_image = m;
+                rdp.scratch.invalidate_ctx();
+                true
+            } else {
+                false
+            }
+        }
+        0x3f => if rdp.color_image != word { rdp.color_image = word; rdp.scratch.invalidate_ctx(); true } else { false },
+        _ => false,
+    }
+}
+
 #[inline]
 fn sext14(v: u32) -> i32 {
     ((v << 18) as i32) >> 18
@@ -320,13 +383,21 @@ impl RdpWorker {
         {
             use core::arch::wasm32::*;
             let pat = u32x4_splat(fill);
-            let chunks16 = slice.len() / 16;
-            let ptr = slice.as_mut_ptr();
-            for i in 0..chunks16 {
-                unsafe { v128_store(ptr.add(i * 16).cast::<v128>(), pat) };
+            let (chunks32, rem32) = slice.as_chunks_mut::<32>();
+            for c in chunks32 {
+                // SAFETY: `c` is 32 writable bytes; Wasm `v128.store` accepts any alignment.
+                unsafe {
+                    let p = c.as_mut_ptr();
+                    v128_store(p.cast::<v128>(), pat);
+                    v128_store(p.add(16).cast::<v128>(), pat);
+                }
+            }
+            let (chunks16, rem16) = rem32.as_chunks_mut::<16>();
+            for c in chunks16 {
+                unsafe { v128_store(c.as_mut_ptr().cast::<v128>(), pat) };
             }
             let b = fill.to_ne_bytes();
-            for c in slice[chunks16 * 16..].chunks_exact_mut(4) {
+            for c in rem16.chunks_exact_mut(4) {
                 c.copy_from_slice(&b);
             }
         }
@@ -392,7 +463,9 @@ impl RdpWorker {
         if s1 - s0 >= band_workers - 1 {
             return false;
         }
-        let rem = if band_workers == 3 {
+        let rem = if (band_workers & (band_workers - 1)) == 0 {
+            s0 & (band_workers - 1)
+        } else if band_workers == 3 {
             s0 % 3
         } else {
             s0 % band_workers
@@ -425,49 +498,16 @@ impl RdpWorker {
                             i += 1;
                             continue;
                         }
-                        0x2a => { if self.rdp.key_gb != hdr { self.rdp.key_gb = hdr; self.rdp.scratch.invalidate_ctx(); } i += 1; continue; }
-                        0x2b => { if self.rdp.key_r != hdr { self.rdp.key_r = hdr; self.rdp.scratch.invalidate_ctx(); } i += 1; continue; }
-                        0x2c => { if self.rdp.convert != hdr { self.rdp.convert = hdr; self.rdp.scratch.invalidate_ctx(); } i += 1; continue; }
-                        0x2d => {
-                            if (self.rdp.scissor ^ hdr) & (1 << 25) != 0 {
-                                self.rdp.scratch.invalidate_ctx();
-                            }
-                            self.rdp.scissor = hdr;
+                        0x3d => {
+                            self.rdp.tex_image = hdr;
                             i += 1;
                             continue;
                         }
-                        0x2e => { let v = hdr as u32; if self.rdp.prim_depth != v { self.rdp.prim_depth = v; self.rdp.scratch.invalidate_ctx(); } i += 1; continue; }
-                        0x2f => { if self.rdp.other_modes != hdr { self.rdp.other_modes = hdr; self.rdp.scratch.invalidate_ctx(); } i += 1; continue; }
-                        0x32 => {
-                            let w0 = (hdr >> 32) as u32;
-                            let w1 = hdr as u32;
-                            let tile = ((w1 >> 24) & 7) as usize;
-                            let sz = sizes_of(w0, w1);
-                            if self.rdp.tile_sizes[tile] != sz {
-                                self.rdp.tile_sizes[tile] = sz;
-                                self.rdp.scratch.invalidate_tile(tile);
-                            }
+                        0x2a..=0x2f | 0x32 | 0x35 | 0x37..=0x3c | 0x3e | 0x3f => {
+                            apply_reg_word(&mut self.rdp, op, hdr);
                             i += 1;
                             continue;
                         }
-                        0x35 => {
-                            let tile = (((hdr as u32) >> 24) & 7) as usize;
-                            if self.rdp.tiles[tile] != hdr {
-                                self.rdp.tiles[tile] = hdr;
-                                self.rdp.scratch.invalidate_tile(tile);
-                            }
-                            i += 1;
-                            continue;
-                        }
-                        0x37 => { let v = hdr as u32; if self.rdp.fill != v { self.rdp.fill = v; self.rdp.scratch.invalidate_ctx(); } i += 1; continue; }
-                        0x38 => { let v = hdr as u32; if self.rdp.fog != v { self.rdp.fog = v; self.rdp.scratch.invalidate_ctx(); } i += 1; continue; }
-                        0x39 => { let v = hdr as u32; if self.rdp.blend != v { self.rdp.blend = v; self.rdp.scratch.invalidate_ctx(); } i += 1; continue; }
-                        0x3a => { if self.rdp.prim != hdr { self.rdp.prim = hdr; self.rdp.scratch.invalidate_ctx(); } i += 1; continue; }
-                        0x3b => { let v = hdr as u32; if self.rdp.env != v { self.rdp.env = v; self.rdp.scratch.invalidate_ctx(); } i += 1; continue; }
-                        0x3c => { if self.rdp.combine != hdr { self.rdp.combine = hdr; self.rdp.scratch.invalidate_ctx(); } i += 1; continue; }
-                        0x3d => { self.rdp.tex_image = hdr; i += 1; continue; }
-                        0x3e => { let m = (hdr as u32) & 0x00ff_ffff; if self.rdp.mask_image != m { self.rdp.mask_image = m; self.rdp.scratch.invalidate_ctx(); } i += 1; continue; }
-                        0x3f => { if self.rdp.color_image != hdr { self.rdp.color_image = hdr; self.rdp.scratch.invalidate_ctx(); } i += 1; continue; }
                         _ => {}
                     }
                     let need = command_words(op).ok_or(())?;
@@ -517,9 +557,12 @@ impl RdpWorker {
                         self.rdp.scratch.invalidate_tile(tile);
                     }
                     unpack_tmem_packed(
-                        &mut self.rdp.tmem[start..start + count],
+                        &mut std::sync::Arc::make_mut(&mut self.rdp.tmem)[start..start + count],
                         &cmd_buf[i + 2..i + 2 + data_words],
                     );
+                    if start + count > 0x400 {
+                        self.rdp.scratch.invalidate_tmem();
+                    }
                     i += 2 + data_words;
                 }
                 PKT_INIT_STATE => {
@@ -531,7 +574,11 @@ impl RdpWorker {
                     read_state_regs(&mut self.rdp, &cmd_buf[i + 1..i + 1 + INIT_REG_WORDS]);
                     if include_tmem {
                         let base = i + 1 + INIT_REG_WORDS;
-                        unpack_tmem_packed(&mut *self.rdp.tmem, &cmd_buf[base..base + TMEM_PACKED_WORDS]);
+                        unpack_tmem_packed(
+                            &mut std::sync::Arc::make_mut(&mut self.rdp.tmem)[..],
+                            &cmd_buf[base..base + TMEM_PACKED_WORDS],
+                        );
+                        self.rdp.scratch.invalidate_tmem();
                     }
                     i += need;
                 }
@@ -1202,6 +1249,8 @@ impl RdpHostQueue {
 
     /// Replay a tiny unpushed batch (`need_init_fb == true && queued_draws <= TINY_BATCH_MAX_DRAWS`)
     /// directly on Host `rdp` + `ram` so tiny 2D/UI/shadow passes never pay SAB copy or worker sync cost.
+    #[cold]
+    #[inline(never)]
     fn cancel_tiny_batch_on_host(
         &mut self,
         rdp: &mut RdpState,
@@ -1212,7 +1261,8 @@ impl RdpHostQueue {
         // which `self.cmds` clears for packet tagging and `RdpState::hash_into` hashes).
         let final_regs = write_state_regs_array(rdp);
         if self.has_saved_tmem {
-            *rdp.tmem = *self.saved_tmem;
+            *std::sync::Arc::make_mut(&mut rdp.tmem) = *self.saved_tmem;
+            rdp.scratch.invalidate_tmem();
             self.worker_tmem_valid = false;
         }
         let mut scratch = rdp
@@ -1258,35 +1308,16 @@ impl RdpHostQueue {
                         rdp.tile_sizes[tile] = sz;
                         rdp.scratch.invalidate_tile(tile);
                     }
-                    let tm = &mut *rdp.tmem;
-                    #[cfg(target_endian = "little")]
-                    {
-                        // SAFETY: `start + count <= 2048`, `i + 2 + data_words <= total_words`,
-                        // and `data_words * 4 >= count`, so both pointers are valid for `count` u16s.
-                        // @ref LLP 0001#d5
-                        // @ref LLP 0004#d2
-                        unsafe {
-                            core::ptr::copy_nonoverlapping(
-                                self.cmds.as_ptr().add(i + 2).cast::<u16>(),
-                                tm.as_mut_ptr().add(start),
-                                count,
-                            );
-                        }
+                    let tm = std::sync::Arc::make_mut(&mut rdp.tmem);
+                    if start + count > 0x400 {
+                        rdp.scratch.invalidate_tmem();
                     }
-                    #[cfg(not(target_endian = "little"))]
-                    {
-                        let mut dst_idx = start;
-                        let mut rem = count;
-                        for w_off in 0..data_words {
-                            let packed = self.cmds[i + 2 + w_off];
-                            let n = rem.min(4);
-                            for k in 0..n {
-                                tm[dst_idx + k] = (packed >> (k * 16)) as u16;
-                            }
-                            dst_idx += n;
-                            rem -= n;
-                        }
-                    }
+                    // @ref LLP 0001#d5
+                    // @ref LLP 0004#d2
+                    unpack_tmem_packed(
+                        &mut tm[start..start + count],
+                        &self.cmds[i + 2..i + 2 + data_words],
+                    );
                     self.worker_tmem_valid = false;
                     i += 2 + data_words;
                 }
@@ -1623,117 +1654,18 @@ impl RdpHostQueue {
                         break;
                     }
                     out.cmds += 1;
-                    let w1 = w0_64 as u32;
-                    let changed = match op {
-                        0x2d => {
-                            if rdp.scissor != w0_64 {
-                                if (rdp.scissor ^ w0_64) & (1 << 25) != 0 {
-                                    rdp.scratch.invalidate_ctx();
-                                }
-                                rdp.scissor = w0_64;
-                                sc_ylo = (((w0_64 >> 32) as u32) & 0xfff) as i32;
-                                sc_yhi = ((w0_64 as u32) & 0xfff) as i32;
-                                true
-                            } else {
-                                false
-                            }
-                        }
-                        0x2e => {
-                            if rdp.prim_depth != w1 {
-                                rdp.prim_depth = w1;
-                                rdp.scratch.invalidate_ctx();
-                                true
-                            } else {
-                                false
-                            }
-                        }
-                        0x2f => {
-                            if rdp.other_modes != w0_64 {
-                                rdp.other_modes = w0_64;
-                                rdp.scratch.invalidate_ctx();
-                                uses_z = ((w0_64 >> 52) & 3) < 2 && (w0_64 & 0x30) != 0;
-                                true
-                            } else {
-                                false
-                            }
-                        }
-                        0x32 => {
-                            let w0 = (w0_64 >> 32) as u32;
-                            let tile = ((w1 >> 24) & 7) as usize;
-                            let sz = sizes_of(w0, w1);
-                            if rdp.tile_sizes[tile] != sz {
-                                rdp.tile_sizes[tile] = sz;
-                                rdp.scratch.invalidate_tile(tile);
-                            }
-                            let wc = self.worker_tile_sizes[tile] != sz;
-                            self.worker_tile_sizes[tile] = sz;
-                            wc
-                        }
-                        0x35 => {
-                            let tile = ((w1 >> 24) & 7) as usize;
-                            if rdp.tiles[tile] != w0_64 {
-                                rdp.tiles[tile] = w0_64;
-                                rdp.scratch.invalidate_tile(tile);
-                                true
-                            } else {
-                                false
-                            }
-                        }
-                        0x37 => {
-                            if rdp.fill != w1 {
-                                rdp.fill = w1;
-                                rdp.scratch.invalidate_ctx();
-                                true
-                            } else {
-                                false
-                            }
-                        }
-                        0x38 => {
-                            if rdp.fog != w1 {
-                                rdp.fog = w1;
-                                rdp.scratch.invalidate_ctx();
-                                true
-                            } else {
-                                false
-                            }
-                        }
-                        0x39 => {
-                            if rdp.blend != w1 {
-                                rdp.blend = w1;
-                                rdp.scratch.invalidate_ctx();
-                                true
-                            } else {
-                                false
-                            }
-                        }
-                        0x3a => {
-                            if rdp.prim != w0_64 {
-                                rdp.prim = w0_64;
-                                rdp.scratch.invalidate_ctx();
-                                true
-                            } else {
-                                false
-                            }
-                        }
-                        0x3b => {
-                            if rdp.env != w1 {
-                                rdp.env = w1;
-                                rdp.scratch.invalidate_ctx();
-                                true
-                            } else {
-                                false
-                            }
-                        }
-                        _ => {
-                            if rdp.combine != w0_64 {
-                                rdp.combine = w0_64;
-                                rdp.scratch.invalidate_ctx();
-                                true
-                            } else {
-                                false
-                            }
-                        }
-                    };
+                    let mut changed = apply_reg_word(rdp, op, w0_64);
+                    if op == 0x2d && changed {
+                        sc_ylo = (((w0_64 >> 32) as u32) & 0xfff) as i32;
+                        sc_yhi = ((w0_64 as u32) & 0xfff) as i32;
+                    } else if op == 0x2f && changed {
+                        uses_z = ((w0_64 >> 52) & 3) < 2 && (w0_64 & 0x30) != 0;
+                    } else if op == 0x32 {
+                        let tile = (((w0_64 as u32) >> 24) & 7) as usize;
+                        let sz = rdp.tile_sizes[tile];
+                        changed = self.worker_tile_sizes[tile] != sz;
+                        self.worker_tile_sizes[tile] = sz;
+                    }
                     if changed {
                         self.cmds.push(w0_64 & !(3u64 << 62));
                     }
@@ -1930,55 +1862,13 @@ impl RdpHostQueue {
                     return Ok(false);
                 }
                 out.cmds += 1;
-                let changed = match op {
-                    0x2a => if rdp.key_gb != cmd[0] { rdp.key_gb = cmd[0]; rdp.scratch.invalidate_ctx(); true } else { false },
-                    0x2b => if rdp.key_r != cmd[0] { rdp.key_r = cmd[0]; rdp.scratch.invalidate_ctx(); true } else { false },
-                    0x2c => if rdp.convert != cmd[0] { rdp.convert = cmd[0]; rdp.scratch.invalidate_ctx(); true } else { false },
-                    0x2d => if rdp.scissor != cmd[0] {
-                        if (rdp.scissor ^ cmd[0]) & (1 << 25) != 0 {
-                            rdp.scratch.invalidate_ctx();
-                        }
-                        rdp.scissor = cmd[0];
-                        true
-                    } else {
-                        false
-                    },
-                    0x2e => if rdp.prim_depth != w1 { rdp.prim_depth = w1; rdp.scratch.invalidate_ctx(); true } else { false },
-                    0x2f => if rdp.other_modes != cmd[0] { rdp.other_modes = cmd[0]; rdp.scratch.invalidate_ctx(); true } else { false },
-                    0x32 => {
-                        let tile = ((w1 >> 24) & 7) as usize;
-                        let sz = sizes_of(w0, w1);
-                        let c = rdp.tile_sizes[tile] != sz;
-                        if c {
-                            rdp.tile_sizes[tile] = sz;
-                            rdp.scratch.invalidate_tile(tile);
-                        }
-                        if self.active {
-                            let wc = self.worker_tile_sizes[tile] != sz;
-                            self.worker_tile_sizes[tile] = sz;
-                            wc
-                        } else {
-                            c
-                        }
-                    }
-                    0x35 => {
-                        let tile = ((w1 >> 24) & 7) as usize;
-                        if rdp.tiles[tile] != cmd[0] {
-                            rdp.tiles[tile] = cmd[0];
-                            rdp.scratch.invalidate_tile(tile);
-                            true
-                        } else {
-                            false
-                        }
-                    }
-                    0x37 => if rdp.fill != w1 { rdp.fill = w1; rdp.scratch.invalidate_ctx(); true } else { false },
-                    0x38 => if rdp.fog != w1 { rdp.fog = w1; rdp.scratch.invalidate_ctx(); true } else { false },
-                    0x39 => if rdp.blend != w1 { rdp.blend = w1; rdp.scratch.invalidate_ctx(); true } else { false },
-                    0x3a => if rdp.prim != cmd[0] { rdp.prim = cmd[0]; rdp.scratch.invalidate_ctx(); true } else { false },
-                    0x3b => if rdp.env != w1 { rdp.env = w1; rdp.scratch.invalidate_ctx(); true } else { false },
-                    0x3c => if rdp.combine != cmd[0] { rdp.combine = cmd[0]; rdp.scratch.invalidate_ctx(); true } else { false },
-                    _ => unreachable!(),
-                };
+                let mut changed = apply_reg_word(rdp, op, cmd[0]);
+                if op == 0x32 && self.active {
+                    let tile = ((w1 >> 24) & 7) as usize;
+                    let sz = rdp.tile_sizes[tile];
+                    changed = self.worker_tile_sizes[tile] != sz;
+                    self.worker_tile_sizes[tile] = sz;
+                }
                 if self.active && changed {
                     self.cmds.push(cmd[0] & !(3u64 << 62));
                 }

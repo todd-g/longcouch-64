@@ -510,6 +510,7 @@ impl Serial {
         addr & 7 == 0 && addr as usize <= ram_bytes - 64
     }
 
+    #[inline(never)]
     pub(crate) fn bytes(&self) -> [u8; STATE_BYTES] {
         let mut bytes = [0; STATE_BYTES];
         let words = [
@@ -520,9 +521,7 @@ impl Serial {
             self.others[1],
             self.others[2],
         ];
-        for (dst, w) in bytes.chunks_exact_mut(4).zip(words) {
-            dst.copy_from_slice(&w.to_be_bytes());
-        }
+        crate::checkpoint::write_be_u32s(&mut bytes[..24], &words);
         bytes[24..].copy_from_slice(&self.packet);
         bytes
     }
@@ -536,6 +535,7 @@ impl Serial {
         cart || mi.mi_interrupt & MI_SI == 0 || self.packet != [0; 64]
     }
 
+    #[inline(never)]
     pub(crate) fn from_bytes(bytes: &[u8], ram_bytes: usize, cart: bool) -> Option<Self> {
         let word = |i: usize| u32::from_be_bytes(bytes[i..i + 4].try_into().unwrap());
         let addr = word(0);
