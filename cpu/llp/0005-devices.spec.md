@@ -21,3 +21,7 @@ Cartridge SI DMA transfers that invoke PIF command handling (`PIF_WR64B` with a 
 The standalone player reads the first supported gamepad on port 1. Keyboard and touch stay available. Touch provides left, right, Start and A. [The player](../../demo/controls.mjs) translates the right stick and J/L to the [adapter’s](../../sdk/room/rust-n64-adapter.mts) positive-left C axis. Test the resulting N64 button bits in both directions. Connection and status updates must work before loading a ROM and while paused.
 
 Prefer the browser’s standard layout. For raw 8BitDo 64 Bluetooth input (vendor 2dc8, product 3019), use Start on button 11, L/R on 6/7, Z on 8 or 9, C on axes 2/5 and the D-pad hat on axis 9. The layout selector lets users override detection for the current tab. Test all eight hat directions and neutral.
+
+### D5
+
+Cartridge [SI](../src/si.rs) supports deterministic per-port Rumble Pak attachment on Joybus channels `0..3` (default mask `0`, preserving no-pak status `0x02` and inverted bad CRCs). Attached ports report status `[0x05, 0x00, 0x01]`, return `0x80` bytes with valid `data_crc` for probe reads in `0x8000..0x9000` (and `0x00` elsewhere), acknowledge writes with valid `data_crc`, and latch the motor bit only on writes to `0xC000..0xD000` (`data[2] & 1`). Clearing a port's attachment bit clears its motor bit. Verify unit and cartridge Joybus round trips alongside rollback and checkpoint restores.

@@ -394,6 +394,28 @@ pub unsafe extern "C" fn oc_latch_four(m: *mut Machine, a: u32, b: u32, c: u32, 
     i32::from(!unsafe { &mut *m }.latch_four(pads))
 }
 
+/// Configure which controller ports (bits 0..=3) have a Rumble Pak attached.
+/// Clearing a port's bit also clears its active motor state.
+/// # Safety
+/// `m` must be a live handle.
+#[no_mangle]
+pub unsafe extern "C" fn oc_set_rumble_pak_mask(m: *mut Machine, mask: u32) {
+    if !m.is_null() {
+        unsafe { &mut *m }.set_rumble_pak_mask((mask & 0x0F) as u8);
+    }
+}
+
+/// 4-bit bitmask of controller ports whose Rumble Pak motor is currently spinning.
+/// # Safety
+/// `m` must be a live handle.
+#[no_mangle]
+pub unsafe extern "C" fn oc_rumble_state(m: *const Machine) -> u32 {
+    if m.is_null() {
+        return 0;
+    }
+    u32::from(unsafe { &*m }.rumble_state())
+}
+
 /// Why the machine is halted: field 0 kind, 1 program counter, 2 detail,
 /// 3 RSP fault (see `Machine::fault_words`). Zero for other fields.
 /// # Safety

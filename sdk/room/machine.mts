@@ -111,5 +111,7 @@ export interface SystemMachine {
   captureCheckpoint?(): MachineCheckpoint;
   restoreCheckpoint?(checkpoint: MachineCheckpoint): void;
   diagnostics?(): MachineDiagnostics;
+  setRumblePakMask?(mask: number): void;
+  rumbleState?(): number;
   close(): void;
 }
