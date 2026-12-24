@@ -2,7 +2,7 @@
 
 ### D1
 
-[Page snapshots](../src/pages.rs) reuse unchanged pages. Every writer, including DMA and generated code, must report dirty pages. Compare a restore with a full copy across a page boundary.
+[Page snapshots](../src/pages.rs) reuse unchanged pages and may recycle uniquely-owned `Page`/`DenseRam` buffers through bounded thread-local pools while coalescing contiguous zero or dirty runs on restore. Every writer, including DMA and generated code, must report dirty pages. Incremental `sync_hash` updates (including batched multi-page scalar+SIMD128 hashing and all-zero page fast paths in [memory_digest](../src/memory_digest.rs)) must remain 100% bit-exact with `sync_hash_scratch`. Compare a restore with a full copy across a page boundary.
 
 ### D2
 
@@ -24,4 +24,4 @@ Write host patches at frame boundaries through `oc_patch_ram`. A changed byte mu
 
 ### D6
 
-Sequential rewind restores through `restore_pages` may restore only the union of pages dirtied since the target snapshot epoch (`DirtyHistory`), preserving decoded instruction pages, page digest hashes, RSP IMEM LRU entries, and unaffected CPU JIT state across unmodified pages. Any modified page in the delta mask must clear its `code_clean` bit, mark `digest_dirty`, and invalidate CPU JIT whenever an active or pending JIT code page or `COP0.FR` changes; non-contiguous restores fall back to a full RAM copy and full cache invalidation. An unrelated restore must preserve pending code invalidations until the JIT checks the active pages.
+Sequential rewind restores through `restore_pages` may restore only the union of pages dirtied since the target snapshot epoch (`DirtyHistory`), preserving decoded instruction pages, page digest hashes, RSP IMEM LRU entries (invalidating on IMEM mismatch), `RdpScratch` allocations, copy-on-write TMEM, and unaffected CPU JIT state across unmodified pages. Internal opaque `PageSnapshot` restores (`trusted_internal`) may skip redundant FlashRAM zero-scans already validated at creation, while external `restore` / `restore_checkpoint` bytes always run full validation. Any modified page in the delta mask must clear its `code_clean` bit, bump `jit_epoch` when overlapping `jit_watched`, mark `digest_dirty`, and detach CPU JIT whenever `COP0.FR` changes or an active/pending JIT code page's live instructions no longer match its compiled hash (keeping the active module attached when an overlapping delta page still has identical compiled instruction bytes); non-contiguous restores fall back to a full RAM copy and full cache invalidation. Restore-driven JIT invalidation may preserve the last compiled plan and re-offer it at the next frame start only if its live RAM hash and execution mode still match. An unrelated restore must preserve pending code invalidations until the JIT checks the active pages.

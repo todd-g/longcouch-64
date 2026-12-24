@@ -214,6 +214,31 @@ test('reports boundaries and rejects invalid checkpoints', async () => {
   assert.throws(() => machine!.step({ pads: { 0: ZERO_INPUT } }), /closed/i);
 });
 
+test('a halted core says why, and keeps saying it on later steps', async () => {
+  const machine = await openRustN64Machine({
+    wasm: wasmBytes,
+    rom: fourCart,
+    format: 'cartridge',
+    ramMiB: 4,
+    gameId: 'three-frames-late',
+    contentId: 'sunset-four-cart',
+    activeSlots: [0],
+    localSlot: 0,
+    delay: 0,
+    // Far too few instructions for a frame: the core halts on its step budget.
+    stepBudget: 16,
+  });
+  try {
+    const first = /Rust N64 core halted at frame 0 \(fault=budget pc=0x[0-9a-f]+ steps=16, unsupported=0x0\)$/;
+    assert.throws(() => machine.step({ pads: { 0: pad(0) } }), first);
+    // The machine refuses new input while halted. The first reason must survive.
+    assert.throws(() => machine.step({ pads: { 0: pad(1) } }), first);
+    assert.equal(machine.frame, 0);
+  } finally {
+    machine.close();
+  }
+});
+
 test('openRustN64Machine exposes stereo MachineAudio from N64 AI DMA', async () => {
   // Build a tiny synthetic big-endian N64 cartridge that configures a 16x16 VI scanout
   // and starts an AI DMA of 8 stereo frames (32 bytes) at 0x80002000, then spins.
@@ -892,5 +917,296 @@ test('adjacent rollbacks invalidate GPU targets on deep replay and match clean R
   } finally {
     ref.close();
     cand.close();
+  }
+});
+
+test('executed-input ring wraparound, steady-pad reuse, and out-of-order confirmation watermark preserve rollback parity', async () => {
+  const ref = await openRustN64Machine({
+    wasm: wasmBytes,
+    rom: fourCart,
+    format: 'cartridge',
+    ramMiB: 4,
+    gameId: 'three-frames-late',
+    contentId: 'sunset-four-cart',
+    activeSlots: [0, 1],
+    localSlot: 0,
+    delay: 2,
+    rollbackMax: 8,
+    rdpWorkers: 0,
+  });
+  const cand = await openRustN64Machine({
+    wasm: wasmBytes,
+    rom: fourCart,
+    format: 'cartridge',
+    ramMiB: 4,
+    gameId: 'three-frames-late',
+    contentId: 'sunset-four-cart',
+    activeSlots: [0, 1],
+    localSlot: 0,
+    delay: 2,
+    rollbackMax: 8,
+    rdpWorkers: 0,
+  });
+  try {
+    const steadyA = pad(1 << 0, 25, -10);
+    const steerChange = pad(1 << 0, -60, 15);
+    // Run 72 frames (> 64-entry execRingCap) with steady pads, then withhold frames 68..70
+    // and deliver them out of order at frame 71 to exercise ring wraparound + watermark recovery.
+    const held: Array<{ slot: 1; frame: number; pad: PadInput }> = [];
+    for (let f = 0; f < 74; f++) {
+      const p0 = f === 1 ? pad(1 << 0) : steadyA;
+      const p1 = f >= 68 && f <= 70 ? steerChange : steadyA;
+      const rRes = ref.step({ pads: { 0: p0, 1: p1 } });
+      if (f >= 68 && f <= 70) {
+        held.push({ slot: 1, frame: f, pad: p1 });
+        const cRes = cand.step({ pads: { 0: p0 }, arrivals: [] });
+        if (f === 70) assert.equal(cRes.confirmed, false, 'missing applyFrame 70 must report unconfirmed');
+      } else if (f === 71) {
+        // Deliver out of order: 71, 70, 68, 69
+        const cRes = cand.step({
+          pads: { 0: p0 },
+          arrivals: [{ slot: 1, frame: f, pad: p1 }, held[2], held[0], held[1]],
+        });
+        assert.equal(cRes.confirmed, true, 'out-of-order gap fill must restore confirmed=true');
+        assert.equal(cRes.checkpointHash, rRes.checkpointHash);
+      } else {
+        const cRes = cand.step({ pads: { 0: p0 }, arrivals: [{ slot: 1, frame: f, pad: p1 }] });
+        if (f >= 71) assert.equal(cRes.checkpointHash, rRes.checkpointHash);
+      }
+    }
+    assert.equal(cand.diagnostics().rollbacks, 1);
+    assert.equal(cand.diagnostics().failedRollbacks, 0);
+    assert.equal(cand.memory('rdram')!.read32(0x8000f900), ref.memory('rdram')!.read32(0x8000f900));
+    assert.deepEqual(cand.memory('rdram')!.readBytes(), ref.memory('rdram')!.readBytes());
+  } finally {
+    ref.close();
+    cand.close();
+  }
+});
+
+test('high-frame checkpoint (>= 2^31) preserves rollback parity and ignores malformed 2^32 arrivals', async () => {
+  const highFrame = 0x80000000; // 2^31 — exceeds signed 32-bit Int32Array range
+  const ref = await openRustN64Machine({
+    wasm: wasmBytes,
+    rom: fourCart,
+    format: 'cartridge',
+    ramMiB: 4,
+    gameId: 'three-frames-late',
+    contentId: 'sunset-four-cart',
+    activeSlots: [0, 1],
+    localSlot: 0,
+    delay: 2,
+    rollbackMax: 8,
+    rdpWorkers: 0,
+  });
+  const cand = await openRustN64Machine({
+    wasm: wasmBytes,
+    rom: fourCart,
+    format: 'cartridge',
+    ramMiB: 4,
+    gameId: 'three-frames-late',
+    contentId: 'sunset-four-cart',
+    activeSlots: [0, 1],
+    localSlot: 0,
+    delay: 2,
+    rollbackMax: 8,
+    rdpWorkers: 0,
+  });
+  try {
+    // Advance past boot and export a clean checkpoint, then import at frame 2^31 on both peers.
+    for (let f = 0; f < 6; f++) {
+      ref.step({ pads: { 0: f === 1 ? pad(1 << 0) : ZERO_INPUT, 1: ZERO_INPUT } });
+    }
+    const cpBytes = ref.exportCheckpointBytes();
+    ref.importCheckpointBytes(cpBytes, highFrame);
+    cand.importCheckpointBytes(cpBytes, highFrame);
+    assert.equal(ref.frame, highFrame);
+    assert.equal(cand.frame, highFrame);
+
+    const held: Array<{ slot: 1; frame: number; pad: PadInput }> = [];
+    for (let i = 0; i < 12; i++) {
+      const f = highFrame + i;
+      const p0 = pad(1 << 0, i % 2 ? 30 : -20);
+      const p1 = i >= 3 && i <= 5 ? pad(1 << 0, -55, 10) : pad(0, 15);
+      const rRes = ref.step({ pads: { 0: p0, 1: p1 } });
+      if (i >= 3 && i <= 5) {
+        held.push({ slot: 1, frame: f, pad: p1 });
+        // Also feed a malformed 2^32 arrival on i === 4 to ensure it does not alias or crash.
+        const malformed = i === 4 ? [{ slot: 1 as const, frame: 0x1_0000_0000, pad: pad(1 << 1) }] : [];
+        const cRes = cand.step({ pads: { 0: p0 }, arrivals: malformed });
+        assert.equal(cRes.frame, f + 1);
+      } else if (i === 6) {
+        const cRes = cand.step({
+          pads: { 0: p0 },
+          arrivals: [...held, { slot: 1, frame: f, pad: p1 }],
+        });
+        assert.equal(cRes.frame, f + 1);
+        assert.equal(cRes.checkpointHash, rRes.checkpointHash);
+      } else {
+        const cRes = cand.step({ pads: { 0: p0 }, arrivals: [{ slot: 1, frame: f, pad: p1 }] });
+        assert.equal(cRes.frame, f + 1);
+        if (i >= 6) assert.equal(cRes.checkpointHash, rRes.checkpointHash);
+        // Once the window [frame - rollbackMax .. frame) moves past the post-import delay frames,
+        // confirmedWatermark (Float64Array) must advance cleanly at >= 2^31 and report confirmed=true.
+        if (i >= 9) assert.equal(cRes.confirmed, true);
+      }
+    }
+    assert.equal(cand.diagnostics().rollbacks, 1);
+    assert.equal(cand.diagnostics().failedRollbacks, 0);
+    assert.equal(cand.diagnostics().confirmed, true);
+    assert.deepEqual(cand.memory('rdram')!.readBytes(), ref.memory('rdram')!.readBytes());
+  } finally {
+    ref.close();
+    cand.close();
+  }
+});
+
+test('openRustN64Machine bounds rollbackMax, guards invalid arrival slots, and preserves executed-input pruning boundary', async () => {
+  // Oversized rollbackMax must reject instead of overflowing ring allocation.
+  await assert.rejects(
+    openRustN64Machine({
+      wasm: wasmBytes,
+      rom: fourCart,
+      format: 'cartridge',
+      ramMiB: 4,
+      gameId: 'three-frames-late',
+      contentId: 'sunset-four-cart',
+      rollbackMax: 1 << 30,
+      rdpWorkers: 0,
+    }),
+    RangeError,
+  );
+  await assert.rejects(
+    openRustN64Machine({
+      wasm: wasmBytes,
+      rom: fourCart,
+      format: 'cartridge',
+      ramMiB: 4,
+      gameId: 'three-frames-late',
+      contentId: 'sunset-four-cart',
+      rollbackMax: 4097,
+      rdpWorkers: 0,
+    }),
+    RangeError,
+  );
+
+  const m = await openRustN64Machine({
+    wasm: wasmBytes,
+    rom: fourCart,
+    format: 'cartridge',
+    ramMiB: 4,
+    gameId: 'three-frames-late',
+    contentId: 'sunset-four-cart',
+    activeSlots: [0, 1],
+    localSlot: 0,
+    delay: 0,
+    rollbackMax: 4,
+    rdpWorkers: 0,
+  });
+  try {
+    // Non-numeric / out-of-range arrival slots (e.g. 'length') must be ignored cleanly, never TypeError.
+    for (let f = 0; f < 40; f++) {
+      const bogusArrivals =
+        f === 2
+          ? [
+              { slot: 'length' as unknown as 0, frame: 0, pad: pad(1 << 0) },
+              { slot: 99 as unknown as 0, frame: 0, pad: pad(1 << 0) },
+              { slot: -1 as unknown as 0, frame: 0, pad: pad(1 << 0) },
+              { slot: 1.5 as unknown as 0, frame: 0, pad: pad(1 << 0) },
+              { slot: 1 as const, frame: f, pad: ZERO_INPUT },
+            ]
+          : [{ slot: 1 as const, frame: f, pad: ZERO_INPUT }];
+      m.step({ pads: { 0: ZERO_INPUT }, arrivals: bogusArrivals });
+    }
+    assert.equal(m.diagnostics().rollbacks, 0);
+
+    // At frame 40 with rollbackMax=4 (retention threshold rollbackMax + 32 = 36),
+    // executed input for frame 0 has been pruned (< 36 - 4 - 8 = 24), even though the ring capacity is 64.
+    // A late differing arrival for frame 0 must therefore be ignored without throwing an out-of-window rollback error.
+    assert.doesNotThrow(() => {
+      m.step({
+        pads: { 0: ZERO_INPUT },
+        arrivals: [
+          { slot: 1, frame: 0, pad: pad(1 << 0, 50) },
+          { slot: 1, frame: 40, pad: ZERO_INPUT },
+        ],
+      });
+    });
+    assert.equal(m.diagnostics().rollbacks, 0);
+    assert.equal(m.diagnostics().failedRollbacks, 0);
+  } finally {
+    m.close();
+  }
+});
+
+test('custom external GPU renderer receives fresh VI metadata objects that can be frozen and retained', async () => {
+  const seenVi: Array<Record<string, number>> = [];
+  const customGpu = {
+    executeBatch() {},
+    invalidateSurface() {},
+    invalidateAll() {},
+    flush() {},
+    presentFboIfFresh(vi: {
+      origin: number;
+      width: number;
+      ctrl: number;
+      hStart: number;
+      vStart: number;
+      xScale: number;
+      yScale: number;
+    }) {
+      Object.freeze(vi);
+      seenVi.push(vi);
+      return true;
+    },
+    presentRgba() {},
+    setQualityTier() {},
+    getQualityTier() {
+      return 0 as const;
+    },
+    getStats() {
+      return {
+        batches: 0,
+        draws: 0,
+        glDrawCalls: 0,
+        fboPresents: seenVi.length,
+        swFallbacks: 0,
+        readbacks: 0,
+        flushes: 0,
+        fbAttaches: 0,
+        clears: 0,
+        scale: 2 as const,
+        fastTex: false,
+        qualityTier: 0 as const,
+      };
+    },
+    close() {},
+  };
+
+  const m = await openRustN64Machine({
+    wasm: wasmBytes,
+    rom: fourCart,
+    format: 'cartridge',
+    ramMiB: 4,
+    gameId: 'three-frames-late',
+    contentId: 'sunset-four-cart',
+    activeSlots: [0],
+    localSlot: 0,
+    delay: 0,
+    rdpGpuRenderer: customGpu,
+    rdpAdaptiveQuality: false,
+    rdpWorkers: 0,
+  });
+  try {
+    for (let f = 0; f < 4; f++) {
+      m.step({ pads: { 0: ZERO_INPUT } });
+    }
+    assert.equal(seenVi.length, 4);
+    assert.equal(new Set(seenVi).size, 4, 'each frame must hand custom renderer a distinct VI metadata object');
+    for (const vi of seenVi) {
+      assert.equal(Object.isFrozen(vi), true);
+    }
+  } finally {
+    m.close();
   }
 });

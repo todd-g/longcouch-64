@@ -125,6 +125,35 @@ fn frame_without_completion_hits_budget() {
 }
 
 #[test]
+fn hosts_can_read_why_the_machine_halted() {
+    let mut m = Machine::new(&[lui(S0, 0x8000), sw(T0, 2, S0)], BASE);
+    assert_eq!(m.fault_words(), [0; 4]);
+    m.step().unwrap();
+    let f = m.step().unwrap_err();
+    let Fault::Unaligned { pc, addr } = f else {
+        panic!("{f:?}")
+    };
+    assert_eq!(m.fault_words(), [3, pc, addr, 0]);
+    // Stepping again reports Halted but keeps the first fault for the host.
+    assert_eq!(m.step(), Err(Fault::Halted));
+    assert_eq!(m.fault_words(), [3, pc, addr, 0]);
+    assert_eq!(unsafe { ffi::oc_fault(&m, 0) }, 3);
+    assert_eq!(unsafe { ffi::oc_fault(&m, 1) }, pc);
+    assert_eq!(unsafe { ffi::oc_fault(&m, 2) }, addr);
+    assert_eq!(unsafe { ffi::oc_fault(&m, 9) }, 0);
+
+    let mut m = Machine::new(&[0x0000_000C], BASE);
+    m.step().unwrap_err();
+    assert_eq!(m.fault_words()[0], 1);
+    assert_eq!(m.fault_words()[2], 0x0000_000C);
+
+    let mut m = Machine::new(&[j(BASE), NOP], BASE);
+    m.step_frame(Pad::default(), 100).unwrap_err();
+    assert_eq!(m.fault_words()[0], 5);
+    assert_eq!(m.fault_words()[2], 100);
+}
+
+#[test]
 fn synthetic_program_matches_reference_model() {
     let pads = program::script(240);
     let mut m = program::machine();

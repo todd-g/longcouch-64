@@ -616,6 +616,7 @@ impl FlashRam {
         h
     }
 
+    #[inline(never)]
     pub fn write_bytes(&self, out: &mut [u8]) {
         debug_assert_eq!(out.len(), STATE_BYTES);
         out[..HEADER_BYTES].copy_from_slice(&self.header_bytes());
@@ -629,6 +630,7 @@ impl FlashRam {
         out
     }
 
+    #[inline(never)]
     pub fn hash_into(&self, h: u64) -> u64 {
         if !self.is_present()
             && !self.malformed
@@ -658,6 +660,7 @@ impl FlashRam {
         mix64(h, dh)
     }
 
+    #[inline(never)]
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
         if bytes.len() != STATE_BYTES {
             return None;
