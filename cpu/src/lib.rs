@@ -665,7 +665,10 @@ fn resolve_tlb_ram(
     }) else {
         return u32::MAX;
     };
-    if (phys as usize) + size <= ram_len {
+    if (phys as usize)
+        .checked_add(size)
+        .is_some_and(|end| end <= ram_len)
+    {
         phys
     } else {
         u32::MAX
@@ -4974,9 +4977,9 @@ impl Machine {
             26 | 27 | 44 | 45 => {
                 (wb_reg, wb_val) = self.exec_unaligned_dword(op, rt, s.wrapping_add(simm), t)?;
             }
-            // Unaligned word halves: big-endian, RAM only (see `unaligned_word`).
+            // Unaligned word halves: big-endian, RAM only (see `unaligned_ram`).
             34 | 38 => {
-                let (p, k) = self.unaligned_word(s.wrapping_add(simm))?;
+                let (p, k) = self.unaligned_ram::<4>(s.wrapping_add(simm), false)?;
                 if self.rdp_guard_overlaps(p, 4) {
                     return Err(Trap::RdpSyncBarrier);
                 }
@@ -4986,15 +4989,7 @@ impl Machine {
             }
             42 | 46 => {
                 let addr = s.wrapping_add(simm);
-                let (p, k) = self.unaligned_word(addr).map_err(|fault| {
-                    let phys = addr as u32 & 0x1fff_ffff;
-                    if sext32(addr) == addr && Video::decodes(phys) {
-                        if let Some(v) = &mut self.video {
-                            v.unsupported = Some(Unsupported::Write { addr: phys });
-                        }
-                    }
-                    fault
-                })?;
+                let (p, k) = self.unaligned_ram::<4>(addr, true)?;
                 if self.rdp_guard_overlaps(p, 4) {
                     return Err(Trap::RdpSyncBarrier);
                 }
@@ -5194,7 +5189,8 @@ impl Machine {
         addr: u64,
         t: u64,
     ) -> Result<(usize, u64), Trap> {
-        let (p, k) = self.unaligned_dword(addr)?;
+        let is_write = op >= 44;
+        let (p, k) = self.unaligned_ram::<8>(addr, is_write)?;
         if self.rdp_guard_overlaps(p, 8) {
             return Err(Trap::RdpSyncBarrier);
         }
@@ -5279,32 +5275,37 @@ impl Machine {
         Err(Fault::Unmapped { pc, addr }.into())
     }
 
-    /// RAM offset of the aligned word holding `addr`, and `addr`'s byte in it,
-    /// for LWL/LWR/SWL/SWR. Device registers are refused (fail closed): a
-    /// partial word store would need a read-modify-write no device here models.
-    /// A fault names the instruction's own (unaligned) address.
-    fn unaligned_word(&self, addr: u64) -> Result<(usize, u32), Fault> {
-        let fault = Fault::Unmapped {
+    /// Translate the effective address for a partial load or store before
+    /// aligning it, so BadVAddr preserves the offset. An aligned word or
+    /// doubleword fits in one TLB page. Refuse device accesses since they
+    /// need semantics beyond a RAM merge. @ref LLP 0002#d1
+    fn unaligned_ram<const WIDTH: u32>(
+        &mut self,
+        addr: u64,
+        is_write: bool,
+    ) -> Result<(usize, u32), Trap> {
+        let phys = self.translate_mapped(addr, 1, is_write)?;
+        let mask = WIDTH - 1;
+        let p = (phys & !mask) as usize;
+        if p.checked_add(WIDTH as usize)
+            .is_some_and(|end| end <= self.ram.len())
+        {
+            return Ok((p, phys & mask));
+        }
+        if Video::decodes(phys) {
+            if let Some(v) = &mut self.video {
+                v.unsupported = Some(if is_write {
+                    Unsupported::Write { addr: phys }
+                } else {
+                    Unsupported::Read { addr: phys }
+                });
+            }
+        }
+        Err(Fault::Unmapped {
             pc: self.cpu.pc,
             addr,
-        };
-        let p = self.translate(addr & !3, 4).map_err(|_| fault)? as usize;
-        if p + 4 > self.ram.len() {
-            return Err(fault);
         }
-        Ok((p, addr as u32 & 3))
-    }
-
-    fn unaligned_dword(&self, addr: u64) -> Result<(usize, u32), Fault> {
-        let fault = Fault::Unmapped {
-            pc: self.cpu.pc,
-            addr,
-        };
-        let p = self.translate(addr & !7, 8).map_err(|_| fault)? as usize;
-        if p + 8 > self.ram.len() {
-            return Err(fault);
-        }
-        Ok((p, addr as u32 & 7))
+        .into())
     }
 
     // Host peeks and instruction decoding must not drain the SI or take SP_SEMAPHORE.

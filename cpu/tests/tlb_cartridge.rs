@@ -528,3 +528,214 @@ fn tlb_refill_burst_cop0_tlbwr_and_eret_match_single_stepping() {
     assert_eq!(fast.cpu().gpr[S3 as usize], 0, "ERET in ram_burst must clear LLbit");
     assert_eq!(fast.cpu().gpr[S4 as usize], 1, "timer IRQ after ERET must fire once");
 }
+
+#[test]
+fn unaligned_word_and_dword_consult_tlb_and_match_burst_and_exceptions() {
+    // Original regression for TLB-mapped LWL/LWR/SWL/SWR and LDL/LDR/SDL/SDR
+    // (including KSEG3 0xE010_xxxx unaligned word/dword stores, single-step vs
+    // ram_burst parity, dirty-page tracking, V14 checkpoint round-trip, and
+    // architectural TLB Refill / Modified exceptions with exact unaligned
+    // BadVAddr). @ref LLP 0002#d1
+    let lwl = |rt: u32, off: i16, base: u32| (34 << 26) | (base << 21) | (rt << 16) | (off as u16 as u32);
+    let lwr = |rt: u32, off: i16, base: u32| (38 << 26) | (base << 21) | (rt << 16) | (off as u16 as u32);
+    let swl = |rt: u32, off: i16, base: u32| (42 << 26) | (base << 21) | (rt << 16) | (off as u16 as u32);
+    let swr = |rt: u32, off: i16, base: u32| (46 << 26) | (base << 21) | (rt << 16) | (off as u16 as u32);
+
+    // Map KSEG3 0xFFFF_FFFF_E010_C000..0xE010_DFFF:
+    //   even page 0xE010_C000 -> phys 0x0004_0000 (RW: C=3, D=1, V=1, G=1)
+    //   odd  page 0xE010_D000 -> phys 0x0004_1000 (RW: C=3, D=1, V=1, G=1)
+    // Map KSEG3 0xFFFF_FFFF_E010_E000..0xE010_FFFF:
+    //   even page 0xE010_E000 -> phys 0x0004_2000 (RO: C=3, D=0, V=1, G=1) -> TLB Modified on store
+    //   odd page 0xE010_F000 -> phys 0x0004_3000 for separate dirty tracking
+    let pfn_rw0 = (0x40000u32 >> 12) << 6 | 0x1F;
+    let pfn_rw1 = (0x41000u32 >> 12) << 6 | 0x1F;
+    let pfn_ro0 = (0x42000u32 >> 12) << 6 | 0x1B; // D = 0
+
+    let mut c = Vec::new();
+    setup_vi_regs(&mut c);
+
+    // Install general exception handler at 0x8000_0180 (copies 10 words from 0x8000_2100)
+    // and TLB refill handler at 0x8000_0000 (copies 10 words from 0x8000_2000).
+    for (dst, src) in [(0x0000u16, 0x2000u16), (0x0180u16, 0x2100u16)] {
+        c.extend([
+            lui(A0, 0x8000),
+            ori(A0, A0, dst),
+            lui(A1, 0x8000),
+            ori(A1, A1, src),
+            ori(A2, ZERO, 10),
+            lw(T1, 0, A1),
+            sw(T1, 0, A0),
+            addiu(A0, A0, 4),
+            addiu(A1, A1, 4),
+            addiu(A2, A2, -1),
+            bne(A2, ZERO, -6),
+            0,
+        ]);
+    }
+
+    // Install TLB entry 0 (RW KSEG3 0xE010_C000..DFFF) and entry 1 (RO KSEG3 0xE010_E000..EFFF).
+    // Clear BEV so TLB Refill vectors to 0x8000_0000 and General Exception vectors to 0x8000_0180.
+    c.extend([
+        mtc0(ZERO, cop0::STATUS),
+        mtc0(ZERO, tlb::PAGE_MASK),
+        mtc0(ZERO, tlb::INDEX),
+        lui(T0, 0xE010),
+        ori(T0, T0, 0xC000),
+        mtc0(T0, tlb::ENTRY_HI),
+        ori(T0, ZERO, pfn_rw0 as u16),
+        mtc0(T0, tlb::ENTRY_LO0),
+        ori(T0, ZERO, pfn_rw1 as u16),
+        mtc0(T0, tlb::ENTRY_LO1),
+        tlbwi(),
+        ori(T0, ZERO, 1),
+        mtc0(T0, tlb::INDEX),
+        lui(T0, 0xE010),
+        ori(T0, T0, 0xE000),
+        mtc0(T0, tlb::ENTRY_HI),
+        ori(T0, ZERO, pfn_ro0 as u16),
+        mtc0(T0, tlb::ENTRY_LO0),
+        ori(T0, ZERO, pfn_entry(0x43000, true, true, true) as u16),
+        mtc0(T0, tlb::ENTRY_LO1),
+        tlbwi(),
+        // Execute the test from a mapped PC so the fast path enables TLB access.
+        lui(T0, 0xE010),
+        ori(T0, T0, 0xC000),
+        jr(T0),
+        0,
+    ]);
+    let mapped_code = [
+        // Base T0 = 0xE010_D000 (RW odd page, matching KSEG3 0xE010_DBCB pattern)
+        lui(T0, 0xE010),
+        ori(T0, T0, 0xD000),
+        // Build 32-bit pattern 0xA1B2_C3D4 in T1 and 64-bit pattern 0x1122_3344_5566_7788 in T2.
+        lui(T1, 0xA1B2),
+        ori(T1, T1, 0xC3D4),
+        lui(T2, 0x1122),
+        ori(T2, T2, 0x3344),
+        (T2 << 16) | (T2 << 11) | (16 << 6) | 56, // dsll t2, t2, 16
+        ori(T2, T2, 0x5566),
+        (T2 << 16) | (T2 << 11) | (16 << 6) | 56, // dsll t2, t2, 16
+        ori(T2, T2, 0x7788),
+        // Store 32-bit word across unaligned KSEG3 offsets 0xBC9..0xBCC via SWL/SWR, then load back via LWL/LWR.
+        swl(T1, 0x0BC9, T0),
+        swr(T1, 0x0BCC, T0),
+        lwl(S0, 0x0BC9, T0),
+        lwr(S0, 0x0BCC, T0),
+        // Store 64-bit dword across unaligned KSEG3 offsets 0x013..0x01A via SDL/SDR, then load back via LDL/LDR.
+        lui(T0, 0xE010),
+        ori(T0, T0, 0xF000),
+        sdl(T2, 0x0013, T0),
+        sdr(T2, 0x001A, T0),
+        ldl(S1, 0x0013, T0),
+        ldr(S1, 0x001A, T0),
+        // Trigger TLB Modified (ExcCode=1) via SWR to read-only KSEG3 0xE010_E003.
+        // Handler records Cause in S2, BadVAddr in S3, and advances EPC += 4.
+        lui(T3, 0xE010),
+        ori(T3, T3, 0xE000),
+        swr(T1, 3, T3),
+        // Trigger TLB Refill (TLBS, ExcCode=3) via SWL to unmapped KSEG3 0xE011_0005.
+        // Refill handler records Cause in S4, BadVAddr in S5, and advances EPC += 4.
+        lui(T4, 0xE011),
+        swl(T1, 5, T4),
+        // Trigger TLB Refill (TLBL, ExcCode=2) via LDL from unmapped KSEG3 0xE011_0007.
+        // Refill handler records Cause in S6, BadVAddr in S7, and advances EPC += 4.
+        ldl(T5, 7, T4),
+        // Spin until frame completes
+        beq(ZERO, ZERO, -1),
+        0,
+    ];
+
+    // TLB Refill handler (0x8000_0000): shifts previous miss into S4/S5 and stores latest in S6/S7.
+    let refill_10 = [
+        mfc0(K0, cop0::CAUSE),
+        mfc0(K1, tlb::BAD_VADDR),
+        addu(S4, S6, ZERO),
+        addu(S5, S7, ZERO),
+        addu(S6, K0, ZERO),
+        addu(S7, K1, ZERO),
+        mfc0(K0, cop0::EPC),
+        addiu(K0, K0, 4),
+        mtc0(K0, cop0::EPC),
+        ERET,
+    ];
+    let general_10 = [
+        mfc0(S2, cop0::CAUSE),
+        mfc0(S3, tlb::BAD_VADDR),
+        mfc0(K0, cop0::EPC),
+        addiu(K0, K0, 4),
+        mtc0(K0, cop0::EPC),
+        ERET,
+        0,
+        0,
+        0,
+        0,
+    ];
+    let mut bytes = cart_image(&c);
+    for (i, w) in mapped_code.iter().enumerate() {
+        bytes[0x40000 + i * 4..0x40004 + i * 4].copy_from_slice(&w.to_be_bytes());
+    }
+    for (i, w) in refill_10.iter().enumerate() {
+        bytes[0x2000 + i * 4..0x2000 + i * 4 + 4].copy_from_slice(&w.to_be_bytes());
+    }
+    for (i, w) in general_10.iter().enumerate() {
+        bytes[0x2100 + i * 4..0x2100 + i * 4 + 4].copy_from_slice(&w.to_be_bytes());
+    }
+
+    let mut fast = cartridge::load(&bytes, 4).unwrap();
+    let mut single = cartridge::load(&bytes, 4).unwrap();
+    let before = fast.save_pages(None);
+    fast.step_frame_fast(Pad::default(), 200_000).unwrap();
+    single.latch(Pad::default());
+    while single.cpu().steps < fast.cpu().steps {
+        single.step().unwrap();
+    }
+
+    assert_eq!(fast.cpu(), single.cpu(), "burst vs single-step CPU mismatch");
+    assert_eq!(fast.digest(), single.digest(), "burst vs single-step digest mismatch");
+    assert_eq!(fast.cpu().gpr[S0 as usize], 0xFFFF_FFFF_A1B2_C3D4u64);
+    assert_eq!(fast.cpu().gpr[S1 as usize], 0x1122_3344_5566_7788u64);
+    // Physical RDRAM at 0x41BC8..0x41BD0 reflects the unaligned SWL/SWR write.
+    assert_eq!(fast.peek(0x8004_1BC8), Some(0x00A1_B2C3));
+    assert_eq!(fast.peek(0x8004_1BCC), Some(0xD400_0000));
+    // TLB Modified (ExcCode = 1) at exact unaligned virtual address 0xE010_E003.
+    assert_eq!((fast.cpu().gpr[S2 as usize] >> 2) & 0x1F, 1);
+    assert_eq!(fast.cpu().gpr[S3 as usize], 0xFFFF_FFFF_E010_E003);
+    // First refill: SWL -> TLBS (ExcCode = 3) at exact unaligned 0xE011_0005.
+    assert_eq!((fast.cpu().gpr[S4 as usize] >> 2) & 0x1F, 3);
+    assert_eq!(fast.cpu().gpr[S5 as usize], 0xFFFF_FFFF_E011_0005);
+    // Second refill: LDL -> TLBL (ExcCode = 2) at exact unaligned 0xE011_0007.
+    assert_eq!((fast.cpu().gpr[S6 as usize] >> 2) & 0x1F, 2);
+    assert_eq!(fast.cpu().gpr[S7 as usize], 0xFFFF_FFFF_E011_0007);
+
+    // Dirty-page snapshot and V14 portable checkpoint round-trip.
+    let pages = fast.save_pages(Some(&before));
+    fast.restore_pages(&before).unwrap();
+    assert_eq!(fast.peek(0x8004_1BC8), Some(0));
+    assert_eq!(fast.peek(0x8004_3014), Some(0));
+    fast.restore_pages(&pages).unwrap();
+    assert_eq!(fast.peek(0x8004_1BC8), Some(0x00A1_B2C3));
+    assert_eq!(fast.peek(0x8004_3014), Some(0x2233_4455));
+    assert_eq!(fast.digest(), single.digest());
+    let mut cp = vec![0u8; fast.checkpoint_size()];
+    fast.write_checkpoint(&mut cp).unwrap();
+    let mut restored = cartridge::load(&bytes, 4).unwrap();
+    restored.restore_checkpoint(&cp).unwrap();
+    assert_eq!(restored.digest(), fast.digest());
+
+
+    // Unaligned store to a device register (VI_CTRL 0xA440_0001) still fails closed with Unsupported::Write.
+    let dev_rom = cart_image(&[lui(T0, 0xA440), swr(T1, 1, T0)]);
+    let mut dev_m = cartridge::load(&dev_rom, 4).unwrap();
+    dev_m.step().unwrap();
+    assert!(matches!(
+        dev_m.step(),
+        Err(longcouch_64::Fault::Unmapped {
+            addr: 0xFFFF_FFFF_A440_0001,
+            ..
+        })
+    ));
+    assert_eq!(
+        dev_m.unsupported(),
+        Some(longcouch_64::vi::Unsupported::Write { addr: 0x0440_0001 })
+    );
+}
