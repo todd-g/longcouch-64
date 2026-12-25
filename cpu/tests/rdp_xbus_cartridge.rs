@@ -1253,15 +1253,11 @@ fn gpu_idle_spin_rsp_open_batch_dma_readback_invariant_across_checkpoint() {
         sw(ZERO, 0, A2),          // SP_PC = 0
         ori(T1, ZERO, 0x00ad),    // CLR_HALT | CLR_BROKE | CLR_INTR | CLR_SSTEP | CLR_INTBREAK
         sw(T1, 0x10, A1),         // SP_STATUS (start RSP)
-        // Trivial idle spin on SP_STATUS (0xA404_0010 == 0 while RSP runs with HALT/BROKE clear):
-        lw(T2, 0x10, A1),
-        beq(T2, ZERO, -2),
+        // True 2-word `trivial_spin_pc` loop (`b .; nop`) so CPU enters `fold_trivial_spin`
+        // while the RSP opens the GPU batch and DMAs 8 bytes from FB into DMEM[0x200].
+        beq(ZERO, ZERO, -1),
         0,
-        // Read the first word DMA'd from FB into DMEM[0x200] into V0.
-        lw(V0, 0x0200, A0),
     ]);
-    wait_vblank(&mut cpu);
-    cpu.extend_from_slice(&[beq(ZERO, ZERO, -1), 0]);
 
     let mut rom = rom_with_code(&cpu);
     put_u64(&mut rom, l1_start as usize, &list1);
@@ -1309,8 +1305,8 @@ fn gpu_idle_spin_rsp_open_batch_dma_readback_invariant_across_checkpoint() {
     let rb_cp = run_gpu_frame(&mut checkpointed);
     assert_eq!(rb_straight, 1, "straight peer must trigger RSP DMA readback");
     assert_eq!(rb_cp, 1, "checkpoint-restored peer must trigger RSP DMA readback");
-    assert_eq!(straight.cpu().gpr[V0 as usize] as u32, 0xf801_f801);
-    assert_eq!(checkpointed.cpu().gpr[V0 as usize] as u32, 0xf801_f801);
+    assert_eq!(straight.peek(0xa400_0200), Some(0xf801_f801));
+    assert_eq!(checkpointed.peek(0xa400_0200), Some(0xf801_f801));
     assert_eq!(straight.sync_digest(), checkpointed.sync_digest());
     assert_eq!(straight.digest(), checkpointed.digest());
 }

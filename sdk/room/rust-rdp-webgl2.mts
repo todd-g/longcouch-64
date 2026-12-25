@@ -3951,7 +3951,7 @@ export function createWebGl2RdpRenderer(
           lastRow + 1 - matched.viewportClearRows <= 16 &&
           matched.validRows - matched.viewportClearRows <= 16
         ) {
-          matched.needsFullCoverage = false;
+          matched.needsFullCoverage = matched.fullRowCount < matched.height;
         } else {
           if (matched.minYDrawn > 16 || matched.minYDrawn >= matched.validRows) return false;
           const reqLo = Math.max(firstRow, matched.minYDrawn);
@@ -3963,7 +3963,7 @@ export function createWebGl2RdpRenderer(
             }
           }
           if (firstRow <= matched.minYDrawn && lastRow + 1 >= matched.validRows) {
-            matched.needsFullCoverage = false;
+            matched.needsFullCoverage = matched.fullRowCount < matched.height;
           }
         }
       }

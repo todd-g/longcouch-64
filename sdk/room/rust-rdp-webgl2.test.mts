@@ -1132,6 +1132,30 @@ test('WebGL2 renderer preserves invalidatedByHost across cropped VI scans, reall
   );
   assert.equal(r.presentFboIfFresh(vi2), true, 'two contiguous split-screen inset clears (10..119 + 120..229) may present');
 
+  // 4f. Cropped 120-row VI presentation after clearing 0..119 must NOT prematurely release
+  //     needsFullCoverage when a later batch grows validRows to 240 with only rows 237..239 drawn.
+  r.invalidateAll();
+  const viHalf = { ...vi2, vVideo: (0 << 16) | 240 };
+  r.executeBatch(
+    makePacket([...pktInitState({ cycleMode: 3, fill: 0xf801f801 }), fillRectWord(0, 0, 319, 119)]),
+    0x340000,
+    0,
+    false,
+    320,
+    120,
+  );
+  assert.equal(r.presentFboIfFresh(viHalf), true, '120-row VI inside cleared 0..119 may present');
+  r.executeBatch(
+    makePacket([...pktInitState({ cycleMode: 3, fill: 0xf801f801 }), fillRectWord(0, 237, 319, 239)]),
+    0x340000,
+    0,
+    false,
+    320,
+    240,
+  );
+  assert.equal(r.presentFboIfFresh(vi2), false, 'cropped presentation must not release needsFullCoverage for later uncovered rows');
+
+  r.invalidateAll();
   const scInset = (BigInt((0x2d << 24) | ((10 * 4) << 12) | (10 * 4)) << 32n) | BigInt(((310 * 4) << 12) | (230 * 4));
   r.executeBatch(
     makePacket([...pktInitState({ cycleMode: 3, fill: 0xf801f801 }), scInset, fillRectWord(0, 10, 319, 229)]),
