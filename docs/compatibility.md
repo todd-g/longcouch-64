@@ -6,7 +6,7 @@ Use this list to choose a test and report what works on your device. Each row re
 
 [Load a local cartridge](https://lc64.longcouch.com/) in the one-player software renderer. The player uses 8 MiB of emulated RAM. Reloading or restarting clears progress. The touch controls cover left, right, Start and A. Use a controller or keyboard for the other inputs.
 
-On December 23 and 24, 2026, we loaded the 25 cartridges below in Chrome 159 on macOS, offline, with sound off and keyboard controls. Every game below reached a scene where the player was in control. The Build column says which core that scene was seen on. `42b5dd2` is the build before the [launch fixes](https://github.com/todd-g/longcouch-64/commit/29d795b). Its rows were not played again on `29d795b`.
+On December 24, 2026, we loaded the 25 cartridges below in Chrome 159, offline, with sound off and keyboard controls. Every game below reached a scene where the player was in control. The Build column says which core that scene was seen on. `42b5dd2` is the build before the [launch fixes](https://github.com/todd-g/longcouch-64/commit/29d795b). Those games were not played again on `29d795b`, except the Diddy Kong Racing race and Pokémon Stadium menus described in their notes.
 
 On `29d795b`, all 25 also passed a checkpoint replay in the package: 1,200 ticks, a checkpoint, then 180 ticks of button and stick input, restored and played again, with the same picture on every tick and the same final RAM. Later builds, including the renderer changes since then, have not been rechecked.
 
@@ -42,7 +42,7 @@ None of these checks covers finishing a game, sound accuracy, battery saves, phy
 
 ## Four-controller gameplay harness
 
-These [recorded runs](../benchmark/GAMEPLAY.md) used a separate WebGL 2 integration with four Hard CouchBots on one device. On December 25, 2026, each scene ran three times for 360 measured ticks in headless Chrome 159 on an M2 Max at `3121509`, and twice for 360 ticks on a Galaxy S21 and an iPhone at `f9fd5cf`, which ships the same Wasm. Each run checked that all four players moved and that replaying its recorded inputs gave the same final RAM.
+These [recorded runs](../benchmark/GAMEPLAY.md) used a separate WebGL 2 integration with four CouchBots on one device. On December 25, 2026, each scene ran three times for 360 measured ticks in headless Chrome 159 on an M2 Max at `3121509`, and twice for 360 ticks on a Galaxy S21 and an iPhone at `f9fd5cf`, which ships the same Wasm. Each run checked that all four players moved and that inputs, player paths and final RAM repeated.
 
 | Game | Scene reached | Evidence |
 | --- | --- | --- |
