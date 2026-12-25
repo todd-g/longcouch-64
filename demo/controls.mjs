@@ -21,7 +21,14 @@ function dpad(value) {
 const standard = { start: 9, l: 4, r: 5, zLeft: 6, zRight: 6, up: 12, down: 13, left: 14, right: 15 };
 const eightBitDo = { start: 11, l: 6, r: 7, zLeft: 8, zRight: 9 };
 
-export function playerPad(gamepad, down, override) {
+// Clip a ray against the four straight and four diagonal sides of the gate.
+// A unit along either axis is full travel, in the browser's positive-down space.
+export function gate(x, y) {
+  const scale = Math.max(1, Math.abs(x), Math.abs(y), (Math.abs(x) + Math.abs(y)) / Math.SQRT2);
+  return { lx: Math.round(80 * x / scale), ly: Math.round(80 * y / scale) };
+}
+
+export function playerPad(gamepad, down, override, pointer) {
   const raw = gamepad && controllerLayout(gamepad, override) === '8bitdo64';
   const axis = i => Math.round((gamepad?.axes[i] || 0) * 80);
   const map = raw ? eightBitDo : standard;
@@ -32,7 +39,8 @@ export function playerPad(gamepad, down, override) {
     bit(4,'KeyW',map.up) | bit(5,'KeyS',map.down) | bit(6,'KeyA',map.left) | bit(7,'KeyD',map.right) |
     (raw ? dpad(gamepad.axes[9]) : 0);
   const stick = (a,b,i) => (Number(down(a))-Number(down(b))) * 80 || axis(i);
-  return { buttons, lx: stick('ArrowRight','ArrowLeft',0), ly: stick('ArrowDown','ArrowUp',1),
+  return { buttons, lx: pointer?.lx ?? stick('ArrowRight','ArrowLeft',0),
+    ly: pointer?.ly ?? stick('ArrowDown','ArrowUp',1),
     // The adapter uses positive C-X for C-Left, opposite the browser axis.
     cx: -stick('KeyL','KeyJ',2), cy: stick('KeyK','KeyI',raw ? 5 : 3) };
 }

@@ -1,5 +1,5 @@
-import { openRustN64Machine } from '@longcouch/n64';
-import { controllerLayout, playerPad } from './controls.mjs';
+import { openRustN64Machine, padInputToN64Word } from '@longcouch/n64';
+import { controllerLayout, gate, playerPad } from './controls.mjs';
 
 const $ = id => document.getElementById(id);
 const bytes = text => Uint8Array.from(atob(text), c => c.charCodeAt(0));
@@ -7,16 +7,34 @@ let wasm;
 const canvas = document.querySelector('canvas');
 let machine, current, paused = false, busy = false, audio, nextSound = 0, last = 0, debt = 0;
 const keys = new Set(), touches = new Map(), taps = new Set();
-const padButtons = document.querySelectorAll('[data-code]');
+const stick = $('stick'), cap = $('cap');
+const travel = .25; // Full deflection moves the cap a quarter of the well width.
+let stickId, deflection, stickTap;
+// Use the same button bits as the guest, including C thresholds and alternate bindings.
+const padButtons = Array.from(document.querySelectorAll('#pad [data-code]'), button => {
+  const code = button.dataset.code;
+  const mask = padInputToN64Word(playerPad(null, key => key === code));
+  return { button, code, mask };
+});
+function displayPad(pad) {
+  const word = padInputToN64Word(pad);
+  for (const { button, mask } of padButtons) button.classList.toggle('held', Boolean(word & mask));
+  // Keep the cap inside the octagon even when two arrow keys give full X and Y.
+  const { lx, ly } = gate(pad.lx / 80, pad.ly / 80);
+  cap.style.translate = `${lx / 80 * travel * 100}cqw ${ly / 80 * travel * 100}cqw`;
+}
 function clear() {
   keys.clear(); touches.clear(); taps.clear();
-  for (const button of padButtons) button.classList.remove('held');
+  stickId = deflection = stickTap = undefined;
+  displayPad(playerPad(null, () => false));
 }
 function pause(value) {
   paused = value;
   last = debt = 0;
   clear();
   $('pause').textContent = paused ? 'Resume' : 'Pause';
+  $('pad').classList.toggle('paused', paused);
+  $('pad').setAttribute('aria-disabled', String(paused));
   if (paused) audio?.suspend();
   else audio?.resume();
 }
@@ -107,21 +125,46 @@ $('reset').onclick = () => load();
 for (const button of document.querySelectorAll('button,summary')) button.addEventListener('click', e => {
   if (e.detail) button.blur();
 });
-for (const button of padButtons) {
+// A captured pointer suppresses the browser's usual focus change.
+$('pad').onpointerdown = () => {
+  if (document.activeElement?.matches?.('button,summary,a,select')) document.activeElement.blur();
+};
+for (const { button, code } of padButtons) {
   button.onpointerdown = e => {
+    if (e.button !== 0 || paused) return;
     e.preventDefault();
     button.setPointerCapture(e.pointerId);
-    touches.set(e.pointerId, button.dataset.code);
-    taps.add(button.dataset.code);
+    touches.set(e.pointerId, code);
+    taps.add(code);
   };
-  button.onlostpointercapture = e => touches.delete(e.pointerId);
-  button.onclick = e => { if (!e.detail) taps.add(button.dataset.code); };
+  button.onpointerup = button.onpointercancel = button.onlostpointercapture = e => touches.delete(e.pointerId);
+  button.onclick = e => { if (!e.detail && !paused) taps.add(code); };
 }
-const bindings = ['Space','KeyX','KeyZ','ShiftLeft','ShiftRight','Enter','KeyW','KeyS','KeyA','KeyD','KeyQ','KeyE','KeyI','KeyK','KeyJ','KeyL','ArrowLeft','ArrowRight','ArrowUp','ArrowDown'];
+function moveStick(e) {
+  if (e.pointerId !== stickId) return;
+  const { left, top, width, height } = stick.getBoundingClientRect();
+  const radius = width * travel;
+  deflection = gate((e.clientX - left - width / 2) / radius, (e.clientY - top - height / 2) / radius);
+  stickTap = deflection;
+}
+stick.onpointerdown = e => {
+  if (e.button !== 0 || stickId !== undefined || paused) return;
+  e.preventDefault();
+  stick.setPointerCapture(e.pointerId);
+  stickId = e.pointerId;
+  moveStick(e);
+};
+stick.onpointermove = moveStick;
+stick.onpointerup = stick.onpointercancel = stick.onlostpointercapture = e => {
+  if (e.pointerId !== stickId) return;
+  stickId = deflection = undefined;
+  if (e.type !== 'pointerup') stickTap = undefined;
+};
+const bindings = [...padButtons.map(b => b.code), 'KeyX', 'ShiftRight', 'ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'];
 window.onkeydown = e => {
   if (!machine || e.target.matches('select') || e.ctrlKey || e.metaKey || e.altKey || (['Enter','Space'].includes(e.code) && e.target.matches('button,summary,a'))) return;
   if (e.code === 'KeyP' && !e.repeat) pause(!paused);
-  if (!bindings.includes(e.code)) return;
+  if (paused || !bindings.includes(e.code)) return;
   e.preventDefault();
   keys.add(e.code);
   if (!e.repeat) taps.add(e.code);
@@ -170,15 +213,11 @@ function readController() {
   return gamepad;
 }
 function input(gamepad) {
-  const down = k => keys.has(k) || taps.has(k) || [...touches.values()].includes(k);
-  const pad = playerPad(gamepad, down, layout.value);
-  for (const button of padButtons) {
-    const key = button.dataset.code;
-    const held = key === 'Space' ? pad.buttons & 1 : key === 'Enter' ? pad.buttons & 8
-      : key === 'ArrowLeft' ? pad.lx < -32 : pad.lx > 32;
-    button.classList.toggle('held', Boolean(held));
-  }
+  const pressed = new Set([...keys, ...taps, ...touches.values()]);
+  const pad = playerPad(gamepad, key => pressed.has(key), layout.value, deflection ?? stickTap);
+  displayPad(pad);
   taps.clear();
+  stickTap = undefined;
   return pad;
 }
 function tick(now) {
