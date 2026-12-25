@@ -2,7 +2,7 @@
 
 The browser comparison uses the engine Long Couch previously shipped as its baseline. These are measurements of four controller ports on one Mac. The [standalone benchmark](README.md) separately measures four browser instances and three native CPU interpreters.
 
-The [recorded run](results/m2-max-gameplay.json) used LC64 `3121509`. The `engineSha256.lc64Wasm` field identifies the tested binary. Running the current checkout measures a newer build.
+The [recorded run](results/m2-max-gameplay.json) used LC64 `3121509`. The `engineSha256.lc64Wasm` field identifies the tested binary.
 
 ## What we compared
 
@@ -18,30 +18,30 @@ On December 25, 2026, four Hard CouchBots played each scene three times per buil
 
 | Scene | LC64 median / p95 | Optimized Mupen median / p95 | LC64 median time reduction |
 | --- | ---: | ---: | ---: |
-| Mario Kart 64 · Luigi Raceway | 2.92 / 10.36 ms | 5.25 / 6.83 ms | 44% |
-| Diddy Kong Racing · Ancient Lake | 2.84 / 10.93 ms | 4.82 / 9.26 ms | 41% |
-| GoldenEye 007 · Temple | 3.80 / 11.45 ms | 6.06 / 7.43 ms | 37% |
+| Mario Kart 64 · Luigi Raceway | 2.92 / 10.36 ms | 5.25 / 6.84 ms | 44% |
+| Diddy Kong Racing · Ancient Lake | 2.84 / 10.93 ms | 4.81 / 9.26 ms | 41% |
+| GoldenEye 007 · Temple | 3.79 / 11.45 ms | 6.06 / 7.43 ms | 38% |
 | Super Smash Bros. · Dream Land | 4.57 / 6.00 ms | 5.04 / 6.03 ms | 9% |
 
 - **Typical ticks.** LC64 had the lower median across all four scenes. The Kaillera Next core measured 6.91 ms median and 8.10 ms p95 in Smash.
-- **Heavy ticks.** LC64 beat optimized Mupen on p95 in Smash (6.00 ms vs 6.03 ms); optimized Mupen had the lower p95 in the other three scenes. Mean step time favored LC64 in Diddy Kong Racing, GoldenEye and Smash, and Mupen slightly in Mario Kart 64 (5.27 ms vs 5.34 ms). At 60 Hz, LC64 never exceeded the 16.67 ms budget in 4,320 steps (0/4,320) and optimized Mupen exceeded it once (1/4,320).
+- **Heavy ticks.** LC64 and optimized Mupen were about level on p95 in Smash (6.00 ms vs 6.03 ms); optimized Mupen had the lower p95 in the other three scenes. Mean step time favored LC64 in Diddy Kong Racing, GoldenEye and Smash, and Mupen slightly in Mario Kart 64 (5.27 ms vs 5.34 ms). At 60 Hz, LC64 never exceeded the 16.67 ms budget in 4,320 steps (0/4,320) and optimized Mupen exceeded it once (1/4,320).
 - **Variation.** Each column takes the middle of three per-run statistics. We used nearest-rank percentiles and calculated reductions before rounding for display. Runs were short and background load can vary.
 
 ## Late inputs in Smash
 
-On December 25, 2026, we replayed one four-player Dream Land recording on all three engines. Each engine took the first, second and third position once across three rounds. Each round paired a control with a delayed replay starting from the same engine-specific state.
+On December 25, 2026, we replayed one four-player Dream Land recording on all three engines. Each engine took the first, second and third position once across three delayed replay rounds, verified against one on-time control per engine starting from the same engine-specific state.
 
 1. Play the same four recorded controllers on time for 360 measured ticks after 36 warm-up ticks.
-2. Repeat with six interruptions. Hold one remote seat’s changed input for four ticks, then deliver the queued inputs in order. Rotate through the three remote seats.
+2. Repeat three times with six interruptions. Hold one remote seat’s changed input for four ticks, then deliver the queued inputs in order. Rotate through the three remote seats.
 3. Time each correction from the start of the release step through four replayed ticks and the next forward tick. Require six successful corrections, 24 replayed ticks and a final RAM digest matching that engine’s control.
 
 | Browser build | Median correction | Over 16.67 ms | Final RAM matched control |
 | --- | ---: | ---: | ---: |
-| LC64 | 21.05 ms | 18 of 18 | 3 of 3 runs |
-| Optimized Mupen | 26.43 ms | 18 of 18 | 3 of 3 runs |
-| Kaillera Next core | 34.59 ms | 18 of 18 | 3 of 3 runs |
+| LC64 | 21.02 ms | 18 of 18 | 3 of 3 runs |
+| Optimized Mupen | 26.40 ms | 18 of 18 | 3 of 3 runs |
+| Kaillera Next core | 34.57 ms | 18 of 18 | 3 of 3 runs |
 
-LC64 took about 20% less time than optimized Mupen and 39% less than the Kaillera Next core at the median (with worst-case corrections peaking at 25.05 ms vs 32.03 ms and 38.05 ms). All three typically needed more than one 60 Hz tick to recover. A correction can hitch even when the ordinary p95 looks comfortable.
+LC64 took about 20% less time than optimized Mupen and 39% less than the Kaillera Next core at the median (with worst-case corrections peaking at 25.05 ms vs 32.04 ms and 38.06 ms). Every correction needed more than one 60 Hz tick to recover (54 of 54). A correction can hitch even when the ordinary p95 looks comfortable.
 
 The median pools 18 corrections per engine, repeating the same six interruptions in each round. These are simulated delays with no added input buffer. Predicted positions differed during the interruptions. We compared final memory against each engine’s own control because the engines store state differently.
 

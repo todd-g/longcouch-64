@@ -58,7 +58,7 @@ Apple M2 Max, Darwin 25.3.0, 8 MiB emulated RAM. Five trials per configuration, 
 | Mupen64Plus Core | 0.402 ms | 0.423 ms | — | — | — |
 | Gopher64 | 0.646 ms | 0.671 ms | 0.289 ms | 0.247 ms | 3.672 ms |
 
-Mupen64Plus Core had a slightly lower median forward step here (`0.402 ms` vs `0.407 ms`), while LC64 had the fastest single-snapshot save (`0.009 ms` p95), single-snapshot restore (`0.013 ms` p95, vs `0.247 ms` on Gopher64) and lowest four-tick recovery time (`2.123 ms` p95 vs `3.672 ms`). All three produced identical driver records and pixels across the full trace. This is one silent, CPU-drawn game. Renderer-heavy titles, hardware accuracy, compiled CPU backends and full application performance are separate questions.
+Mupen64Plus Core had the lower forward step time here (`0.402 ms` median / `0.423 ms` p95 vs LC64’s `0.407 ms` / `0.458 ms`). Against Gopher64 (the other runner with same-process rewind), LC64 had faster single-snapshot saves (`0.009 ms` p95 vs `0.289 ms`), faster single-snapshot restores (`0.013 ms` p95 vs `0.247 ms`) and lower four-tick recovery time (`2.123 ms` p95 vs `3.672 ms`). All three produced identical driver records and pixels across the full trace. This is one silent, CPU-drawn game. Renderer-heavy titles, hardware accuracy, compiled CPU backends and full application performance are separate questions.
 
 ### How the comparison works
 

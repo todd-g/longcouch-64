@@ -29,18 +29,18 @@ The standalone player takes a local ROM and one controller. The benchmark runs f
 
 ## Benchmark results
 
-**Four players in Chrome, December 25, 2026.** These results record LC64 [`3121509`](benchmark/GAMEPLAY.md). Against Long Couch’s optimized Mupen64Plus-Next browser build, LC64 took **9–44% less time on the median tick**, matched or beat Mupen’s 95th percentile in Smash (Mupen had the lower p95 in the other three games), and had **0 over-budget ticks in 4,320 steps**. Both ran at about 60 ticks/s.
+**Four players in Chrome, December 25, 2026.** These results record LC64 [`3121509`](benchmark/GAMEPLAY.md). Against Long Couch’s optimized Mupen64Plus-Next browser build, LC64 took **9–44% less time on the median tick**, was about level on p95 in Smash (Mupen had the lower p95 in the other three games), and had **0 over-budget ticks in 4,320 steps**. Both ran at about 60 ticks/s.
 
 | Game | LC64 median / p95 | Optimized Mupen median / p95 |
 | --- | ---: | ---: |
-| Mario Kart 64 | 2.92 / 10.36 ms | 5.25 / 6.83 ms |
-| Diddy Kong Racing | 2.84 / 10.93 ms | 4.82 / 9.26 ms |
-| GoldenEye 007 | 3.80 / 11.45 ms | 6.06 / 7.43 ms |
+| Mario Kart 64 | 2.92 / 10.36 ms | 5.25 / 6.84 ms |
+| Diddy Kong Racing | 2.84 / 10.93 ms | 4.81 / 9.26 ms |
+| GoldenEye 007 | 3.79 / 11.45 ms | 6.06 / 7.43 ms |
 | Super Smash Bros. | 4.57 / 6.00 ms | 5.04 / 6.03 ms |
 
 Lower is better. The p95 is the time within which 95% of ticks finished. Three rotated runs per scene on one M2 Max with four bots. [Browser results and test conditions](benchmark/GAMEPLAY.md)
 
-- **Late inputs in Smash.** Median [four-tick correction](benchmark/GAMEPLAY.md#late-inputs-in-smash) took **21.05 ms** on LC64 (max 25.05 ms), **26.43 ms** on optimized Mupen and **34.59 ms** on the Kaillera Next core. All three still exceeded the 16.67 ms budget on 18 of 18 corrections.
+- **Late inputs in Smash.** Median [four-tick correction](benchmark/GAMEPLAY.md#late-inputs-in-smash) took **21.02 ms** on LC64 (max 25.05 ms), **26.40 ms** on optimized Mupen and **34.57 ms** on the Kaillera Next core. Every correction exceeded the 16.67 ms budget (18 of 18 per engine).
 - **Native CPU comparison.** In a separate [CPU-drawn race](benchmark/README.md#recorded-native-results), median step time was **0.407 ms** for LC64, **0.402 ms** for Mupen64Plus Core and **0.646 ms** for Gopher64, with LC64 restoring snapshots in **0.013 ms p95** (vs 0.247 ms on Gopher64) and recovering in **2.123 ms p95** (vs 3.672 ms). All three produced identical pixels and driver records.
 - **[Run the four-player test](benchmark/README.md#run-in-a-browser).** In Chrome and WebKit, all four LC64 instances matched the on-time control after 10 late inputs triggered 30 peer rollbacks and 120 replayed ticks per race, with single-worker correction steps finishing in **7.5 ms p95** (Chrome) and **7.0 ms p95** (WebKit).
 

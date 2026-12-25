@@ -20,19 +20,19 @@
         "lc64": {
           "trials": [
             {
-              "medianMs": 2.918,
+              "medianMs": 2.915,
               "p95Ms": 10.125,
               "meanMs": 5.275,
               "overBudget": 0
             },
             {
-              "medianMs": 3.06,
+              "medianMs": 3.045,
               "p95Ms": 10.68,
               "meanMs": 5.393,
               "overBudget": 0
             },
             {
-              "medianMs": 2.907,
+              "medianMs": 2.895,
               "p95Ms": 10.36,
               "meanMs": 5.344,
               "overBudget": 0
@@ -44,19 +44,19 @@
         "mupen": {
           "trials": [
             {
-              "medianMs": 5.393,
+              "medianMs": 5.39,
               "p95Ms": 7.015,
               "meanMs": 5.468,
               "overBudget": 0
             },
             {
-              "medianMs": 5.117,
+              "medianMs": 5.115,
               "p95Ms": 6.58,
               "meanMs": 5.167,
               "overBudget": 0
             },
             {
-              "medianMs": 5.252,
+              "medianMs": 5.25,
               "p95Ms": 6.835,
               "meanMs": 5.272,
               "overBudget": 0
@@ -70,13 +70,13 @@
         "lc64": {
           "trials": [
             {
-              "medianMs": 2.825,
+              "medianMs": 2.815,
               "p95Ms": 10.925,
               "meanMs": 4.716,
               "overBudget": 0
             },
             {
-              "medianMs": 2.905,
+              "medianMs": 2.89,
               "p95Ms": 10.855,
               "meanMs": 4.802,
               "overBudget": 0
@@ -94,19 +94,19 @@
         "mupen": {
           "trials": [
             {
-              "medianMs": 4.815,
+              "medianMs": 4.81,
               "p95Ms": 9.255,
               "meanMs": 4.911,
               "overBudget": 0
             },
             {
-              "medianMs": 4.672,
+              "medianMs": 4.67,
               "p95Ms": 9.55,
               "meanMs": 4.88,
               "overBudget": 1
             },
             {
-              "medianMs": 4.822,
+              "medianMs": 4.82,
               "p95Ms": 9.255,
               "meanMs": 4.942,
               "overBudget": 0
@@ -120,19 +120,19 @@
         "lc64": {
           "trials": [
             {
-              "medianMs": 3.857,
+              "medianMs": 3.83,
               "p95Ms": 11.82,
               "meanMs": 5.774,
               "overBudget": 0
             },
             {
-              "medianMs": 3.8,
+              "medianMs": 3.785,
               "p95Ms": 11.445,
               "meanMs": 5.537,
               "overBudget": 0
             },
             {
-              "medianMs": 3.748,
+              "medianMs": 3.725,
               "p95Ms": 11.44,
               "meanMs": 5.489,
               "overBudget": 0
@@ -144,7 +144,7 @@
         "mupen": {
           "trials": [
             {
-              "medianMs": 6.24,
+              "medianMs": 6.235,
               "p95Ms": 7.355,
               "meanMs": 6.293,
               "overBudget": 0
@@ -156,7 +156,7 @@
               "overBudget": 0
             },
             {
-              "medianMs": 6.063,
+              "medianMs": 6.06,
               "p95Ms": 7.43,
               "meanMs": 6.264,
               "overBudget": 0
@@ -176,7 +176,7 @@
               "overBudget": 0
             },
             {
-              "medianMs": 4.715,
+              "medianMs": 4.705,
               "p95Ms": 6.695,
               "meanMs": 4.663,
               "overBudget": 0
@@ -200,13 +200,13 @@
               "overBudget": 0
             },
             {
-              "medianMs": 5.038,
+              "medianMs": 5.035,
               "p95Ms": 6.025,
               "meanMs": 5.076,
               "overBudget": 0
             },
             {
-              "medianMs": 5.053,
+              "medianMs": 5.05,
               "p95Ms": 6.07,
               "meanMs": 5.091,
               "overBudget": 0
@@ -218,13 +218,13 @@
         "kaillera": {
           "trials": [
             {
-              "medianMs": 6.942,
+              "medianMs": 6.94,
               "p95Ms": 8.1,
               "meanMs": 7.033,
               "overBudget": 0
             },
             {
-              "medianMs": 6.91,
+              "medianMs": 6.905,
               "p95Ms": 8.15,
               "meanMs": 6.982,
               "overBudget": 0
@@ -252,9 +252,9 @@
       {
         "lc64": {
           "onTime": {
-            "medianMs": 4.59,
-            "p95Ms": 5.86,
-            "meanMs": 4.63,
+            "medianMs": 4.545,
+            "p95Ms": 5.84,
+            "meanMs": 4.644,
             "overBudget": 0
           },
           "correctionMs": [
@@ -270,9 +270,9 @@
         },
         "mupen": {
           "onTime": {
-            "medianMs": 4.947,
-            "p95Ms": 6.025,
-            "meanMs": 4.989,
+            "medianMs": 5.13,
+            "p95Ms": 5.97,
+            "meanMs": 5.122,
             "overBudget": 0
           },
           "correctionMs": [
@@ -288,9 +288,9 @@
         },
         "kaillera": {
           "onTime": {
-            "medianMs": 6.712,
-            "p95Ms": 8.05,
-            "meanMs": 6.786,
+            "medianMs": 6.95,
+            "p95Ms": 8.115,
+            "meanMs": 7.05,
             "overBudget": 0
           },
           "correctionMs": [
@@ -308,9 +308,9 @@
       {
         "mupen": {
           "onTime": {
-            "medianMs": 4.923,
-            "p95Ms": 5.93,
-            "meanMs": 4.887,
+            "medianMs": 5.13,
+            "p95Ms": 5.97,
+            "meanMs": 5.122,
             "overBudget": 0
           },
           "correctionMs": [
@@ -326,9 +326,9 @@
         },
         "kaillera": {
           "onTime": {
-            "medianMs": 6.745,
+            "medianMs": 6.95,
             "p95Ms": 8.115,
-            "meanMs": 6.83,
+            "meanMs": 7.05,
             "overBudget": 0
           },
           "correctionMs": [
@@ -344,9 +344,9 @@
         },
         "lc64": {
           "onTime": {
-            "medianMs": 4.613,
-            "p95Ms": 6.17,
-            "meanMs": 4.562,
+            "medianMs": 4.545,
+            "p95Ms": 5.84,
+            "meanMs": 4.644,
             "overBudget": 0
           },
           "correctionMs": [
@@ -364,9 +364,9 @@
       {
         "kaillera": {
           "onTime": {
-            "medianMs": 6.76,
-            "p95Ms": 8.09,
-            "meanMs": 6.855,
+            "medianMs": 6.95,
+            "p95Ms": 8.115,
+            "meanMs": 7.05,
             "overBudget": 0
           },
           "correctionMs": [
@@ -382,9 +382,9 @@
         },
         "lc64": {
           "onTime": {
-            "medianMs": 4.625,
-            "p95Ms": 6.31,
-            "meanMs": 4.576,
+            "medianMs": 4.545,
+            "p95Ms": 5.84,
+            "meanMs": 4.644,
             "overBudget": 0
           },
           "correctionMs": [
@@ -400,9 +400,9 @@
         },
         "mupen": {
           "onTime": {
-            "medianMs": 4.84,
-            "p95Ms": 5.805,
-            "meanMs": 4.869,
+            "medianMs": 5.13,
+            "p95Ms": 5.97,
+            "meanMs": 5.122,
             "overBudget": 0
           },
           "correctionMs": [
