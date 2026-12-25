@@ -1,8 +1,8 @@
-# Four-player gameplay in Chrome
+# Four-player gameplay in Chrome and on phones
 
-The browser comparison uses the engine Long Couch previously shipped as its baseline. These are measurements of four controller ports on one Mac. The [standalone benchmark](README.md) separately measures four browser instances and three native CPU interpreters.
+The desktop browser comparison uses the engine Long Couch previously shipped as its baseline. The phone comparison adds stock EmulatorJS, Kaillera Next, N64Wasm and n64js on real handheld hardware. The [standalone benchmark](README.md) separately measures four browser instances and three native CPU interpreters.
 
-The [recorded run](results/m2-max-gameplay.json) used LC64 `3121509`. The `engineSha256.lc64Wasm` field identifies the tested binary.
+The [desktop run](results/m2-max-gameplay.json) used LC64 `3121509` and the [phone runs](results/phone-gameplay.json) used LC64 `f9fd5cf`, which shipped the identical Wasm binary (`engineSha256.lc64Wasm`).
 
 ## What we compared
 
@@ -45,8 +45,57 @@ LC64 took about 20% less time than optimized Mupen and 39% less than the Kailler
 
 The median pools 18 corrections per engine, repeating the same six interruptions in each round. These are simulated delays with no added input buffer. Predicted positions differed during the interruptions. We compared final memory against each engine’s own control because the engines store state differently.
 
+## Four-player gameplay on phones
+
+On December 25, 2026, we ran the same four four-player scenes on two phones using a five-engine browser harness in **matched 640 × 480** mode:
+
+- **Samsung Galaxy S21 (`SM-G991U`)** in Android Chrome.
+- **iPhone** in iOS WebKit (iOS does not expose the device model string to browser JavaScript).
+
+### Engines compared on phones
+
+- **LC64 (`f9fd5cf`)** — packaged Rust Wasm + WebGL 2 core, locked at 2× (`640 × 480`) with adaptive graphics turned off (`qualityTicks: [360, 0, 0]` on every pass).
+- **Stock Mupen** — unmodified single-threaded EmulatorJS Mupen64Plus-Next 4.2.3 (`640 × 480` requested).
+- **Kaillera Next** — upstream [Kaillera Next](https://github.com/kwilson21/kaillera-next/tree/44648f3996c13b58ba2e9fa45e254a24afd38291) patched Mupen browser core (`640 × 480` requested).
+- **N64Wasm** — [N64Wasm](https://github.com/nbarkhina/N64Wasm/tree/bfac222f8a27287022844b47000328531834e9c1) with a 512 MiB heap (audio frontend inactive in this adapter).
+- **n64js** — [n64js](https://github.com/hulkholden/n64js/tree/1bb89195e00fdbe542a414a5caf132132913e01b) JS CPU recompiler and WebGL 2 renderer. Omitted on Super Smash Bros. because it stalls before the four-player battle starts.
+
+### Phone test design
+
+Each game ran in **Standard** mode: shuffle the engine order once, run 360 timed ticks per engine at a 60 Hz target after warm-up and four-player movement verification, rest 45 seconds, then run the engines in reverse order (720 measured ticks per engine). Every verified pass replayed its own recorded inputs in a fresh frame and required matching inputs, player paths, final guest RAM and a `640 × 480` WebGL 2 drawing buffer.
+
+Numbers below are the **mean of the two passes’ per-run medians, p95s and simulation rates (`Hz`)**, and the **sum** of steps over 16.67 ms across 720 ticks. Averaging two per-run p95 values differs slightly from a pooled p95; per-pass values, display dimensions and binary checksums are recorded in [phone-gameplay.json](results/phone-gameplay.json).
+
+### Samsung Galaxy S21 (`SM-G991U`, matched 640 × 480)
+
+| Scene | LC64 | Kaillera Next | Stock Mupen | n64js | N64Wasm |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| **Mario Kart 64** | **7.54 / 21.71 ms · 59.8 Hz** (263) | 13.44 / 27.93 ms · 53.9 Hz (285) | 13.15 / 75.83 ms · 42.4 Hz (227) | 25.17 / 76.18 ms · 24.2 Hz (560) | 11.96 / 453.47 ms · 7.1 Hz (336) |
+| **Diddy Kong Racing** | **7.14 / 28.54 ms · 59.9 Hz** (248) | 12.23 / 84.36 ms · 44.3 Hz (242)\* | 12.20 / 145.90 ms · 38.6 Hz (238) | 44.77 / 73.57 ms · 23.9 Hz (664) | 9.10 / 402.11 ms · 7.3 Hz (256) |
+| **GoldenEye 007** | **7.19 / 23.70 ms · 59.8 Hz** (302) | 35.85 / 47.96 ms · 27.6 Hz (657) | 16.64 / 27.82 ms · 49.6 Hz (355) | 67.83 / 81.77 ms · 14.3 Hz (711) | 10.40 / 374.66 ms · 13.5 Hz (293) |
+| **Super Smash Bros.** | **9.07 / 12.08 ms · 59.9 Hz** (0) | 18.11 / 92.78 ms · 35.4 Hz (584) | 15.20 / 113.01 ms · 34.5 Hz (205) | skipped | 220.09 / 238.47 ms · 5.5 Hz (664) |
+
+Format: `median / p95 ms · Hz (over-budget ticks out of 720)`. \*Kaillera Next tripped the harness’s thermal drift flag on Diddy Kong Racing (`+20.8%` p95 increase from pass 1’s `76.40 ms` to pass 2’s `92.32 ms`).
+
+- **Only 60 Hz engine on Galaxy S21.** Across all four games, LC64 was the only tested browser engine to hold ~60 Hz (`59.8–59.9 Hz`), and recorded both the lowest median and lowest p95 in every scene.
+- **Zero over-budget ticks in Smash.** LC64 finished Super Smash Bros. at `9.07 ms` median / `12.08 ms` p95 with `0/720` over-budget ticks and `1.4%` pass-to-pass drift, vs `35.4 Hz` (`92.78 ms` p95) for Kaillera Next and `34.5 Hz` (`113.01 ms` p95) for Stock Mupen.
+- **Room checkpoint recovery.** After Mario Kart 64, LC64 matched **20 of 20** checkpoint memory checks across offsets 0, 1, 5, 20 and 40.
+
+### iPhone (iOS WebKit, matched 640 × 480)
+
+| Scene | LC64 | Stock Mupen | Kaillera Next | N64Wasm | n64js |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| **Mario Kart 64** | **2.85 / 9.66 ms · 59.9 Hz** (0) | 4.20 / 5.47 ms · 59.9 Hz (0) | 3.86 / 4.79 ms · 59.9 Hz (0) | 2.67 / 20.23 ms · 59.9 Hz (96) | 7.19 / 21.37 ms · 59.8 Hz (149) |
+| **Diddy Kong Racing** | **3.56 / 17.05 ms · 60.0 Hz** (42) | 4.64 / 11.23 ms · 59.9 Hz (7) | 4.66 / 9.87 ms · 59.9 Hz (0) | 1.97 / 8.44 ms · 59.9 Hz (0) | 12.30 / 17.75 ms · 59.8 Hz (79) |
+| **GoldenEye 007** | **3.05 / 10.25 ms · 60.0 Hz** (0) | 5.07 / 6.72 ms · 59.9 Hz (0) | 8.40 / 10.09 ms · 59.9 Hz (0) | 4.16 / 9.17 ms · 59.9 Hz (3) | 31.35 / 43.41 ms · 30.4 Hz (700) |
+| **Super Smash Bros.** | **4.52 / 5.82 ms · 59.9 Hz** (0) | 4.39 / 5.29 ms · 59.9 Hz (0) | 4.35 / 5.17 ms · 59.9 Hz (0) | 2.95 / 3.47 ms · 60.0 Hz (0) | skipped |
+
+- **Full-speed across all four games.** LC64 held `59.9–60.0 Hz` in every scene with `0/720` over-budget ticks in Mario Kart 64, GoldenEye 007 and Super Smash Bros., and matched **20 of 20** Mario Kart room recovery checks.
+- **Where other engines were faster on iPhone.** LC64 had lower medians than Stock Mupen and Kaillera Next in Mario Kart 64, Diddy Kong Racing and GoldenEye 007, while Stock Mupen and Kaillera Next had lower p95 in all four scenes and N64Wasm (running without active audio) had lower medians in Mario Kart 64, Diddy Kong Racing and Smash (with 96 over-budget ticks in Mario Kart 64).
+- **iOS multi-engine memory caveat.** During five-engine runs, GoldenEye 007 and Diddy Kong Racing each required one retry after iOS WebKit terminated the tab when starting Kaillera Next following earlier heavy Wasm/JS engines. LC64 completed cleanly on every attempt; only complete, balanced two-pass runs are included above.
+
 ## Scope and reproduction
 
-These measurements came from a separate Long Couch test harness using private cartridges. This repository includes aggregate timings and correction samples. It omits cartridges, save states and controller recordings. The tests don’t establish a universal emulator ranking or predict sustained performance on phones.
+These measurements came from a separate Long Couch test harness using private cartridges. This repository includes aggregate timings, per-pass phone summaries and correction samples. It omits cartridges, save states and controller recordings. The tests don’t establish a universal emulator ranking or predict sustained thermal behavior beyond two mirrored passes.
 
 For a repeatable test with the included game, [run the four-player browser race](README.md#run-in-a-browser) or [compare the native cores](README.md#compare-native-cores). For a live room, follow the [device and network protocol](../NETPLAY.md#how-to-run-a-fair-comparison).
