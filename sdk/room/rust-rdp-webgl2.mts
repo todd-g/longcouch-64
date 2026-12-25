@@ -735,6 +735,8 @@ void main() {
     int xright0, xright1, xright2, xright3;
     int minXl = 0xffff;
     int maxXr = 0;
+    bool allOver = true;
+    bool allUnder = true;
 
     for (int k = 0; k < 4; k++) {
       int ys = ySub + k;
@@ -746,6 +748,8 @@ void main() {
       int l = flip ? xh : xl;
       int r = flip ? xl : xh;
       bool inv = ((l >> 1) > (r >> 1)) || clipY;
+      allOver = allOver && (min(l, r) >= hiSc);
+      allUnder = allUnder && (max(l, r) < loSc);
       int cl = inv ? 0xffff : clamp(l, loSc, hiSc);
       int cr = inv ? 0 : clamp(r, loSc, hiSc);
       minXl = min(minXl, cl);
@@ -758,7 +762,7 @@ void main() {
 
     startX = minXl >> 3;
     endX = maxXr >> 3;
-    if (minXl == 0xffff || px < startX || px > endX) discard;
+    if (minXl == 0xffff || allOver || allUnder || px < startX || px > endX) discard;
 
     covMask = 0u;
     cov = 0;
@@ -841,8 +845,11 @@ void main() {
   bool isInterior = !hiResTri && (covMask == 0xffu);
   int xoff = 0, yoff = 0;
   if (hiResTri) {
-    xoff = 1 + 2 * sub.x;
-    yoff = 1 + 2 * sub.y;
+    // Center 2x2 subpixel attribute offsets symmetrically (-0.25, +0.25) around N64's native
+    // (px, py) interior sample point so 2x HD triangles retain subpixel sharpness without shifting
+    // 3D textures/UI quads by (+0.5, +0.5) native px relative to SW RDP and 1x mode.
+    xoff = 2 * sub.x - 1;
+    yoff = 2 * sub.y - 1;
   } else if (!isInterior) {
     int first = 0;
     uint m = covMask;
@@ -924,7 +931,8 @@ void main() {
     if (hiResTri) {
       sRaw += xoff * (ds >> 2) + yoff * (dstzw_dy.x >> 2);
       tRaw += xoff * (dt >> 2) + yoff * (dstzw_dy.y >> 2);
-      wRaw += xoff * (dw >> 2) + yoff * (dstzw_dy.w >> 2);
+      int wSub = wRaw + xoff * (dw >> 2) + yoff * (dstzw_dy.w >> 2);
+      if (wRaw <= 0 || wSub > 0) wRaw = wSub;
     }
     ivec3 stw = ivec3(sRaw >> 16, tRaw >> 16, wRaw >> 16);
     bool ov = false;
@@ -1011,9 +1019,17 @@ void main() {
   }
   // @ref LLP 0004#d5 — Derive noise from deterministic RDP primitive count (p15.z),
   // never the staging slot index v_prim, so coalesced batches and replays match.
-  int noise = ((usageFlags & 128) != 0)
-    ? int(((uint(px * 1973 + py * 9277 + noiseSeed * 26699) >> 8u) & 0x1fu) << 3u)
-    : 0;
+  // Bit-mix (px, py, noiseSeed) so G_CCMUX_NOISE / alphaDith avoid linear diagonal banding.
+  int noise = 0;
+  if ((usageFlags & 128) != 0) {
+    uint nh = uint(px) * 0x27d4eb2du ^ uint(py) * 0x165667b1u ^ uint(noiseSeed) * 0x9e3779b1u;
+    nh ^= nh >> 15u;
+    nh *= 0x85ebca6bu;
+    nh ^= nh >> 13u;
+    nh *= 0xc2b2ae35u;
+    nh ^= nh >> 16u;
+    noise = int((nh & 0x1fu) << 3u);
+  }
 
   bool alphaCvgSel = ((om1 >> 13u) & 1u) != 0u;
   bool cvgTimesAlpha = ((om1 >> 12u) & 1u) != 0u;
@@ -1054,8 +1070,12 @@ void main() {
   if (alphaCvgSel) expA = modA;
   combined.a = clamp(expA, 0, 255);
 
-  // Alpha test & zero-coverage kill (raster.rs:7394 — only kill zero coverage when AA enabled)
-  if (aa && finalCov == 0) discard;
+  // Alpha test & zero-coverage kill (raster.rs:7748 — kill zero coverage when AA enabled;
+  // pixel.rs:1166,1601 — COLOR_ON_CVG with finalCov == 0 never wraps cur_coverage<=7, so final
+  // cycle outputs modes[2], which is CLR_MEM (discard) when fm == 1).
+  bool colorOnCvg = ((om1 >> 7u) & 1u) != 0u;
+  int fmFinal = multiCycle ? int((om1 >> 20u) & 3u) : int((om1 >> 22u) & 3u);
+  if (finalCov == 0 && (aa || (colorOnCvg && fmFinal == 1))) discard;
   if (alphaTest) {
     bool alphaDith = ((om1 >> 1u) & 1u) != 0u;
     int thresh = alphaDith ? (noise & 0xff) : blendCol.a;
@@ -1130,10 +1150,17 @@ precision highp float;
 uniform sampler2D u_tex;
 uniform vec2 u_uvOffset;
 uniform vec2 u_uvScale;
+uniform float u_invFbHeight;
 in vec2 v_uv;
 out vec4 o;
 void main() {
   vec2 uv = u_uvOffset + v_uv * u_uvScale;
+  // N64 VI scans linear RDRAM stride; horizontal overscan past fb width wraps onto the next row.
+  if (u_invFbHeight > 0.0 && uv.x >= 1.0) {
+    float wrap = floor(uv.x);
+    uv.x -= wrap;
+    uv.y += wrap * u_invFbHeight;
+  }
   o = vec4(texture(u_tex, uv).rgb, 1.0);
 }
 `;
@@ -1202,6 +1229,13 @@ interface ColorTarget {
   cBase: number;
   width: number;
   height: number;
+  rowStrideWords: number;
+  lastWordMask: number;
+  covBits: Uint32Array;
+  rowFull: Uint8Array;
+  fullRowCount: number;
+  zFarRowLo: number;
+  zFarRowHi: number;
   physW: number;
   physH: number;
   tex: WebGLTexture;
@@ -1432,6 +1466,7 @@ export function createWebGl2RdpRenderer(
   const uPresentTex = gl.getUniformLocation(presentProg, 'u_tex');
   const uUvOffset = gl.getUniformLocation(presentProg, 'u_uvOffset');
   const uUvScale = gl.getUniformLocation(presentProg, 'u_uvScale');
+  const uInvFbHeight = gl.getUniformLocation(presentProg, 'u_invFbHeight');
 
   const uF2tSrcTex = gl.getUniformLocation(fbToTmemProg, 'u_srcTex');
   const uF2tP0 = gl.getUniformLocation(fbToTmemProg, 'u_p0');
@@ -1923,10 +1958,30 @@ export function createWebGl2RdpRenderer(
         activeColor = null;
       }
     }
+    const rowStrideWords = (w + 31) >>> 5;
+    const lastWordMask = (w & 31) !== 0 ? ((1 << (w & 31)) - 1) >>> 0 : 0xffffffff;
+    const covBits = new Uint32Array(allocH * rowStrideWords);
+    const rowFull = new Uint8Array(allocH);
+    let fullRowCount = 0;
+    if (prev && preservedValid && prev.width === w) {
+      const copyH = Math.min(prev.height, allocH);
+      covBits.set(prev.covBits.subarray(0, copyH * rowStrideWords));
+      rowFull.set(prev.rowFull.subarray(0, copyH));
+      for (let y = 0; y < copyH; y++) {
+        if (rowFull[y] !== 0) fullRowCount++;
+      }
+    }
     const ct: ColorTarget = {
       cBase,
       width: w,
       height: allocH,
+      rowStrideWords,
+      lastWordMask,
+      covBits,
+      rowFull,
+      fullRowCount,
+      zFarRowLo: prev && preservedValid && prev.width === w ? prev.zFarRowLo : 0,
+      zFarRowHi: prev && preservedValid && prev.width === w ? Math.min(prev.zFarRowHi, allocH) : 0,
       physW,
       physH,
       tex,
@@ -2034,6 +2089,86 @@ export function createWebGl2RdpRenderer(
     return fbo;
   }
 
+  function resetTargetCoverage(ct: ColorTarget): void {
+    ct.valid = false;
+    ct.fullRowCount = 0;
+    ct.zFarRowLo = 0;
+    ct.zFarRowHi = 0;
+    ct.rowFull.fill(0);
+    ct.covBits.fill(0);
+  }
+
+  function markZFarRows(ct: ColorTarget, y0: number, y1: number): void {
+    const lo = Math.max(0, Math.min(ct.height, y0));
+    const hi = Math.max(0, Math.min(ct.height, y1));
+    if (hi <= lo) return;
+    if (ct.zFarRowHi <= ct.zFarRowLo) {
+      ct.zFarRowLo = lo;
+      ct.zFarRowHi = hi;
+    } else if (lo <= ct.zFarRowHi && hi >= ct.zFarRowLo) {
+      if (lo < ct.zFarRowLo) ct.zFarRowLo = lo;
+      if (hi > ct.zFarRowHi) ct.zFarRowHi = hi;
+    } else if (hi - lo > ct.zFarRowHi - ct.zFarRowLo) {
+      ct.zFarRowLo = lo;
+      ct.zFarRowHi = hi;
+    }
+  }
+
+  function markOpaqueSpan(ct: ColorTarget, y: number, x0: number, x1: number): void {
+    if (y < 0 || y >= ct.height || ct.fullRowCount >= ct.height || ct.rowFull[y] !== 0) return;
+    const lx = x0 < 0 ? 0 : x0;
+    const rx = x1 > ct.width ? ct.width : x1;
+    if (rx <= lx) return;
+    if (lx === 0 && rx === ct.width) {
+      ct.rowFull[y] = 1;
+      ct.fullRowCount++;
+      return;
+    }
+    const rowOff = y * ct.rowStrideWords;
+    const w0 = lx >>> 5;
+    const w1 = (rx - 1) >>> 5;
+    const loMask = (0xffffffff << (lx & 31)) >>> 0;
+    const hiBits = rx & 31;
+    const hiMask = hiBits === 0 ? 0xffffffff : ((1 << hiBits) - 1) >>> 0;
+    if (w0 === w1) {
+      ct.covBits[rowOff + w0] = (ct.covBits[rowOff + w0] | (loMask & hiMask)) >>> 0;
+    } else {
+      ct.covBits[rowOff + w0] = (ct.covBits[rowOff + w0] | loMask) >>> 0;
+      for (let wi = w0 + 1; wi < w1; wi++) ct.covBits[rowOff + wi] = 0xffffffff;
+      ct.covBits[rowOff + w1] = (ct.covBits[rowOff + w1] | hiMask) >>> 0;
+    }
+    const lastWi = ct.rowStrideWords - 1;
+    let full = ((ct.covBits[rowOff + lastWi] & ct.lastWordMask) >>> 0) === ct.lastWordMask;
+    for (let wi = 0; full && wi < lastWi; wi++) {
+      if (ct.covBits[rowOff + wi] !== 0xffffffff) full = false;
+    }
+    if (full) {
+      ct.rowFull[y] = 1;
+      ct.fullRowCount++;
+    }
+  }
+
+  function markOpaqueRect(ct: ColorTarget, x0: number, y0: number, x1: number, y1: number): void {
+    if (ct.fullRowCount >= ct.height) return;
+    const ly = y0 < 0 ? 0 : y0;
+    const hy = y1 > ct.height ? ct.height : y1;
+    const lx = x0 < 0 ? 0 : x0;
+    const rx = x1 > ct.width ? ct.width : x1;
+    if (hy <= ly || rx <= lx) return;
+    if (lx === 0 && rx === ct.width) {
+      for (let y = ly; y < hy; y++) {
+        if (ct.rowFull[y] === 0) {
+          ct.rowFull[y] = 1;
+          ct.fullRowCount++;
+        }
+      }
+      return;
+    }
+    for (let y = ly; y < hy; y++) {
+      markOpaqueSpan(ct, y, lx, rx);
+    }
+  }
+
   function bindTarget(cBase: number, zBase: number, hasZ: boolean, w: number, h: number): void {
     const ct = getColorTarget(cBase, w, h);
     if (primCount > primBase && activeColor !== null && activeColor !== ct) {
@@ -2077,6 +2212,7 @@ export function createWebGl2RdpRenderer(
         gl.clear(gl.DEPTH_BUFFER_BIT);
         stats.clears = (stats.clears ?? 0) + 1;
         dt.initialized = true;
+        markZFarRows(ct, 0, ct.height);
       }
       if (dt.lastClearSeq < zClearSeq) {
         for (let k = 0; k < pzcLen; k++) {
@@ -2109,6 +2245,9 @@ export function createWebGl2RdpRenderer(
     gl.clear(gl.DEPTH_BUFFER_BIT);
     stats.clears = (stats.clears ?? 0) + 1;
     setScissor(false);
+    if (depth >= 0.999 && x0 <= 0 && x1 >= ct.width - 1) {
+      markZFarRows(ct, y0, y1 + 1);
+    }
   }
 
   function clearColorRect(
@@ -2134,6 +2273,7 @@ export function createWebGl2RdpRenderer(
     stats.clears = (stats.clears ?? 0) + 1;
     setScissor(false);
     ct.valid = true;
+    markOpaqueRect(ct, x0, y0, x1 + 1, y1 + 1);
     ct.lastTouchedFrame = frameSeq;
   }
 
@@ -2819,6 +2959,22 @@ export function createWebGl2RdpRenderer(
       vb[vo + 12] = rx0; vb[vo + 13] = yTop; vb[vo + 14] = zConst; vb[vo + 15] = pIdx;
       vb[vo + 16] = rx1; vb[vo + 17] = yBot; vb[vo + 18] = zConst; vb[vo + 19] = pIdx;
       vb[vo + 20] = rx0; vb[vo + 21] = yBot; vb[vo + 22] = zConst;
+      const ex0 = Math.max(scXMin, xh >> 15);
+      const ex1 = Math.min(scXMax, (xl >> 15) + 1);
+      // Only opaque non-blended, non-alpha-tested, non-Z-compared rectangles establish
+      // pixel coverage; translucent fades or partial strips must not mark stale pixels valid.
+      if (activeColor.fullRowCount < activeColor.height) {
+        const opaqueRect =
+          cycleMode === 3 ||
+          (cycleMode === 2 && (om1 & 1) === 0) ||
+          (cycleMode < 2 && (pKey >>> 4) === 0 && (om1 & 0x1081) === 0);
+        if (opaqueRect && ex1 > ex0) {
+          const zCmp = (pKey & 1) !== 0;
+          const ry0 = zCmp ? Math.max(yTop, activeColor.zFarRowLo) : yTop;
+          const ry1 = zCmp ? Math.min(yBot, activeColor.zFarRowHi) : yBot;
+          if (ry1 > ry0) markOpaqueRect(activeColor, ex0, ry0, ex1, ry1);
+        }
+      }
       vertCount += 6;
     }
     stats.draws++;
@@ -3009,10 +3165,14 @@ export function createWebGl2RdpRenderer(
         dzDx = i32[at2];
       }
       const zMode = (om1 >>> 10) & 3;
-      const decalBias =
-        zMode === 3
-          ? Math.max(Math.min(Math.abs(dzDx >> 13) + Math.abs(dzDy >> 13), 128), 16) / 262144.0
-          : 0.0;
+      let decalBias = 0.0;
+      if (zMode === 3) {
+        // Match N64 ZMODE_DEC dz tolerance (pixel.rs:1113): hardware rounds dz up and
+        // doubles memory_dz for precision < 3, so sloped decals need >128 18-bit Z units.
+        const dz18 = Math.abs(dzDx >> 13) + Math.abs(dzDy >> 13);
+        const tol18 = Math.min(Math.max(dz18 * 2, 128), 4096);
+        decalBias = tol18 / 262144.0;
+      }
       const primDepthMode = (om1 & 4) !== 0;
       const z0Unwrapped = z0i < -0x40000000 ? z0i + 4294967296.0 : z0i;
       if (primDepthMode || (dzDx === 0 && dzDe === 0 && dzDy === 0)) {
@@ -3107,6 +3267,36 @@ export function createWebGl2RdpRenderer(
     const lStart = yTop > (yBot < yMidLine + 1 ? yBot : yMidLine + 1) ? yTop : (yBot < yMidLine + 1 ? yBot : yMidLine + 1);
     if (yBot > lStart) {
       emitLinearBand(lStart, yBot, xh, dxhdy, yhBase, xl, dxldy, yMidSub, pIdx);
+    }
+    if (activeColor.fullRowCount < activeColor.height) {
+      const opaqueTri =
+        triCycle === 3 ||
+        (triCycle === 2 && (om1 & 1) === 0) ||
+        (triCycle < 2 && (pKey >>> 4) === 0 && (om1 & 0x1081) === 0);
+      if (opaqueTri) {
+        const zCmp = (pKey & 1) !== 0;
+        const ty0 = zCmp ? Math.max(yTop, activeColor.zFarRowLo) : yTop;
+        const ty1 = zCmp ? Math.min(yBot, activeColor.zFarRowHi) : yBot;
+        for (let y = ty0; y < ty1; y++) {
+          if (activeColor.rowFull[y] !== 0) continue;
+          const sub = (y << 2) + 2;
+          if (sub < yh || sub >= yl) continue;
+          const xMajRaw = xh + (sub - yhBase) * dxhdy;
+          const xMinRaw = sub < yMidSub ? xm + (sub - yhBase) * dxmdy : xl + (sub - yMidSub) * dxldy;
+          if (
+            xMajRaw >= 0x400_0000 || xMajRaw < -0x400_0000 ||
+            xMinRaw >= 0x400_0000 || xMinRaw < -0x400_0000
+          ) {
+            continue;
+          }
+          const left = (flip ? xMajRaw : xMinRaw) * INV_32768;
+          const right = (flip ? xMinRaw : xMajRaw) * INV_32768;
+          if (right <= left) continue;
+          const lx = Math.max(scXMin, Math.ceil(left - 0.5));
+          const rx = Math.min(scXMax, Math.ceil(right - 0.5));
+          if (rx > lx) markOpaqueSpan(activeColor, y, lx, rx);
+        }
+      }
     }
     stats.draws++;
   }
@@ -3410,7 +3600,9 @@ export function createWebGl2RdpRenderer(
             const x1 = Math.min(fbW - 1, Math.min(xl, scXhi) >> 2);
             const y0 = Math.max(yh, scYlo) >> 2;
             const y1 = (Math.min(yl, scYhi) - 1) >> 2;
-            if (x1 >= x0 && y1 >= y0) {
+            // Match SW RDP `span()` (`all_over` / `all_under` / `inv` in `raster.rs:905-915`):
+            // reject FillRects wholly at or past `scXhi`, before `scXlo`, or inverted (`xh > xl`).
+            if (xh < scXhi && xl >= scXlo && xh <= xl && x1 >= x0 && y1 >= y0) {
               const maskImage = regs[R_MASK_IMAGE];
               const fill = regs[R_FILL];
               const rowBytes = fbW * 2;
@@ -3601,7 +3793,9 @@ export function createWebGl2RdpRenderer(
     stats.readbacks++;
     for (let i = 0; i < colorTargetList.length; i++) {
       const ct = colorTargetList[i];
-      if (ct.cBase === cBase) ct.valid = false;
+      if (ct.cBase === cBase) {
+        resetTargetCoverage(ct);
+      }
     }
   }
 
@@ -3611,7 +3805,7 @@ export function createWebGl2RdpRenderer(
     activeDepth = null;
     pipelineKeyDirty = true;
     for (let i = 0; i < colorTargetList.length; i++) {
-      colorTargetList[i].valid = false;
+      resetTargetCoverage(colorTargetList[i]);
     }
     for (let i = 0; i < depthTargetList.length; i++) {
       const dt = depthTargetList[i];
@@ -3637,15 +3831,15 @@ export function createWebGl2RdpRenderer(
     const yStep = vi.yScale & 0xfff;
     if (xStep === 0 || yStep === 0) return false;
 
-    // Match VI origin to the closest valid GPU FBO (smallest non-negative byte delta handles
-    // tightly packed double buffers like Banjo 292x217 where fb1 sits inside fb0's 240-row FBO).
+    // Match VI origin to the closest GPU FBO (including invalidated targets so an invalidated
+    // fb1 never falls through to an earlier overlapping fb0's unused rows at rowOffset >= 216!).
     let matched: ColorTarget | null = null;
     let bestDelta = Infinity;
     let rowOffset = 0;
     let colOffset = 0;
     for (let i = 0; i < colorTargetList.length; i++) {
       const ct = colorTargetList[i];
-      if (!ct.valid || ct.width !== vi.width) continue;
+      if (ct.width !== vi.width) continue;
       const delta = vi.origin - ct.cBase;
       const rowBytes = ct.width * 2;
       if (delta >= 0 && delta < rowBytes * ct.height && (delta & 1) === 0 && delta < bestDelta) {
@@ -3656,19 +3850,35 @@ export function createWebGl2RdpRenderer(
         colOffset = pxDelta - rowOffset * ct.width;
       }
     }
-    if (!matched) return false;
-    knownColorBases.add(matched.cBase);
-    knownZBases.delete(matched.cBase);
+    if (!matched || !matched.valid) return false;
 
     const outW = Math.min(640, Math.max(1, hEnd - hStart));
     const outH = Math.min(480, Math.max(1, (vEnd - vStart) >> 1));
     const xStart = (vi.xScale >>> 16) & 0xfff;
     const yStart = (vi.yScale >>> 16) & 0xfff;
 
+    // Require every sampled scanline (including horizontal stride wrap across the right edge)
+    // to have proven 100% opaque pixel coverage across all `matched.width` columns.
+    const firstV = rowOffset + yStart / 1024.0;
+    const lastU = colOffset + (xStart + (outW - 1) * xStep) / 1024.0;
+    const wrapRows = Math.floor(lastU / matched.width);
+    const lastV = rowOffset + (yStart + (outH - 1) * yStep) / 1024.0 + wrapRows;
+    const firstRow = Math.floor(firstV);
+    const lastRow = Math.floor(lastV);
+    if (firstRow < 0 || lastRow >= matched.height) return false;
+    if (matched.fullRowCount < matched.height) {
+      for (let r = firstRow; r <= lastRow; r++) {
+        if (matched.rowFull[r] === 0) return false;
+      }
+    }
+
     const uOff = (colOffset + xStart / 1024.0) / matched.width;
     const vOff = (rowOffset + yStart / 1024.0) / matched.height;
     const uScale = (outW * xStep) / (1024.0 * matched.width);
     const vScale = (outH * yStep) / (1024.0 * matched.height);
+
+    knownColorBases.add(matched.cBase);
+    knownZBases.delete(matched.cBase);
 
     setFbo(null);
     setViewport(canvas.width, canvas.height);
@@ -3680,6 +3890,7 @@ export function createWebGl2RdpRenderer(
     gl.bindTexture(gl.TEXTURE_2D, matched.tex);
     gl.uniform2f(uUvOffset, uOff, vOff);
     gl.uniform2f(uUvScale, uScale, vScale);
+    gl.uniform1f(uInvFbHeight, 1.0 / matched.height);
     setVao(emptyVao);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
     stats.fboPresents++;
@@ -3708,6 +3919,7 @@ export function createWebGl2RdpRenderer(
     }
     gl.uniform2f(uUvOffset, 0.0, 0.0);
     gl.uniform2f(uUvScale, 1.0, 1.0);
+    gl.uniform1f(uInvFbHeight, 0.0);
     setVao(emptyVao);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
     stats.swFallbacks++;

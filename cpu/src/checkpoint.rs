@@ -291,12 +291,24 @@ impl Machine {
             let tlb_end = V10.ram + crate::tlb::STATE_BYTES;
             let rdp_end = tlb_end + crate::rdp::STATE_BYTES;
             bytes[V10.ram..tlb_end].copy_from_slice(&cart.tlb.to_bytes());
-            cart.rdp.write_bytes(&mut bytes[tlb_end..rdp_end]);
-            cart.flash.write_bytes(&mut bytes[rdp_end..V14.ram]);
-        } else if let Some(regs) = &self.fpr {
-            write_be_u32s(&mut bytes[V5.ram..V6.ram], regs.as_ref());
+            if cart.rdp_queue.has_deferred_state() {
+                let mut tmp_rdp = cart.rdp.clone();
+                let mut tmp_ram = self.ram.clone();
+                cart.rdp_queue.project_shadows_onto(&mut tmp_rdp, &mut tmp_ram);
+                tmp_rdp.write_bytes(&mut bytes[tlb_end..rdp_end]);
+                cart.flash.write_bytes(&mut bytes[rdp_end..V14.ram]);
+                bytes[layout.ram..layout.checksum].copy_from_slice(&tmp_ram);
+            } else {
+                cart.rdp.write_bytes(&mut bytes[tlb_end..rdp_end]);
+                cart.flash.write_bytes(&mut bytes[rdp_end..V14.ram]);
+                bytes[layout.ram..layout.checksum].copy_from_slice(&self.ram);
+            }
+        } else {
+            if let Some(regs) = &self.fpr {
+                write_be_u32s(&mut bytes[V5.ram..V6.ram], regs.as_ref());
+            }
+            bytes[layout.ram..layout.checksum].copy_from_slice(&self.ram);
         }
-        bytes[layout.ram..layout.checksum].copy_from_slice(&self.ram);
         let h = crate::memory_digest::hash(FNV_SEED, &bytes[..layout.ram]);
         let checksum = crate::memory_digest::hash(h, &bytes[layout.ram..layout.checksum]);
         bytes[layout.checksum..].copy_from_slice(&checksum.to_be_bytes());
@@ -442,6 +454,7 @@ impl Machine {
             } else {
                 None
             },
+            gpu_shadows: None,
             serial: if layout.format >= V5.format {
                 Some(
                     crate::si::Serial::from_bytes(

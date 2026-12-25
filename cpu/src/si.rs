@@ -507,16 +507,16 @@ impl Serial {
         ram: &mut [u8],
         dirty: &crate::pages::DirtyPages,
         mi: &mut ViState,
-    ) -> bool {
+    ) -> (bool, Option<(usize, usize)>) {
         if self.remaining == 0 {
-            return false;
+            return (false, None);
         }
         self.remaining -= 1;
         if self.remaining != 0 {
-            return false;
+            return (false, None);
         }
-        self.finish(ram, dirty, mi);
-        true
+        let written = self.finish(ram, dirty, mi);
+        (true, written)
     }
 
     // A CPU access on the same PIF bus serializes with the transfer.
@@ -526,9 +526,9 @@ impl Serial {
         ram: &mut [u8],
         dirty: &crate::pages::DirtyPages,
         mi: &mut ViState,
-    ) {
+    ) -> Option<(usize, usize)> {
         self.remaining = 0;
-        match self.direction {
+        let written = match self.direction {
             Direction::ToPif => {
                 // The PIF acts on the control byte and clears it. Without a
                 // cartridge it is always 0x01 (Joybus), so only that path runs.
@@ -538,21 +538,30 @@ impl Serial {
                 }
                 self.raw_read = control & CONTROL_JOYBUS == 0;
                 self.packet[63] = 0;
+                None
             }
             Direction::ToRam => {
                 let at = self.addr as usize;
                 ram[at..at + 64].copy_from_slice(&self.packet);
                 dirty.mark_range(at, 64);
+                Some((at, 64))
             }
             Direction::Idle => unreachable!(),
-        }
+        };
         self.direction = Direction::Idle;
         mi.mi_interrupt |= MI_SI;
+        written
     }
 
     #[inline]
     pub(crate) fn remaining(&self) -> u32 {
         self.remaining
+    }
+
+    /// True if the active SI DMA writes into RDRAM (`PIF -> RDRAM`).
+    #[inline]
+    pub(crate) fn dma_writes_dram(&self) -> bool {
+        self.remaining > 0 && self.direction == Direction::ToRam
     }
 
     /// RDRAM byte range `(start, len)` accessed by the active SI DMA, if any.

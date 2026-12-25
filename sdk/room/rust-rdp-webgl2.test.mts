@@ -145,6 +145,7 @@ function makeMockCanvas() {
     uniform1i: (_loc: { name: string } | null, v: number) => {
       ops.push({ op: 'uniform1i', args: [_loc?.name ?? null, v] });
     },
+    uniform1f: () => {},
     uniform2f: () => {},
     uniform4i: () => {},
     viewport: () => {},
@@ -742,5 +743,193 @@ test('WebGL2 renderer evaluates targetIsKnownZ at batch start for parity with ma
   r.flush!();
   assert.equal(mock.primUploads.length, 0, 'Z-clear via batch-start targetIsKnownZ must not emit a color prim');
   assert.equal(mock.ops.filter((o) => o.op === 'drawArrays').length, 0);
+  r.close();
+});
+
+test('WebGL2 renderer rejects presentation when closest target is invalidated or outside validRows', () => {
+  const mock = makeMockCanvas();
+  const r = createWebGl2RdpRenderer(mock.canvas, { qualityTier: 1 })!;
+
+  // Draw two closely-packed 292x217 targets: fb0 at 0x200000 and fb1 at 0x21ef00 (overlapping fb0's 240-row span).
+  const fb0 = 0x200000;
+  const fb1 = 0x21ef00;
+  r.executeBatch(
+    makePacket([...pktInitState({ cycleMode: 3, fill: 0xf801f801 }), fillRectWord(0, 0, 291, 216)]),
+    fb0,
+    0,
+    false,
+    292,
+    217,
+  );
+  r.executeBatch(
+    makePacket([...pktInitState({ cycleMode: 3, fill: 0x07c107c1 }), fillRectWord(0, 0, 291, 216)]),
+    fb1,
+    0,
+    false,
+    292,
+    217,
+  );
+  const viFb1 = { origin: fb1, width: 292, ctrl: 2, hVideo: 292, vVideo: 434, xScale: 1024, yScale: 1024 };
+  assert.equal(r.presentFboIfFresh(viFb1), true, 'valid fb1 must present');
+
+  // Invalidate fb1 (e.g. CPU overwrite): presentFboIfFresh MUST return false rather than
+  // falling through to fb0's unused lower rows!
+  r.invalidateSurface(fb1, 0, false);
+  assert.equal(r.presentFboIfFresh(viFb1), false, 'invalidated closest fb1 must not fall through to fb0');
+
+  // Scanning 240 rows on a 230-row target must reject presentation (no 5% slack!).
+  const fbShort = 0x300000;
+  r.executeBatch(
+    makePacket([...pktInitState({ cycleMode: 3, fill: 0x003f003f }), fillRectWord(0, 0, 319, 229)]),
+    fbShort,
+    0,
+    false,
+    320,
+    230,
+  );
+  const viTall = { origin: fbShort, width: 320, ctrl: 2, hVideo: 320, vVideo: 480, xScale: 1024, yScale: 1024 };
+  assert.equal(r.presentFboIfFresh(viTall), false, 'VI scan past validRows (240 vs 230) must fall back to SW');
+
+  // After invalidating a full 240-row target, a 3-row redraw must NOT present a 240-row VI scan!
+  const fbPartial = 0x380000;
+  r.executeBatch(
+    makePacket([...pktInitState({ cycleMode: 3, fill: 0xf801f801 }), fillRectWord(0, 0, 319, 239)]),
+    fbPartial,
+    0,
+    false,
+    320,
+    240,
+  );
+  const viPartial = { origin: fbPartial, width: 320, ctrl: 2, hVideo: 320, vVideo: 480, xScale: 1024, yScale: 1024 };
+  assert.equal(r.presentFboIfFresh(viPartial), true, 'full 240-row clear must present');
+  r.invalidateSurface(fbPartial, 0, false);
+  r.executeBatch(
+    makePacket([...pktInitState({ cycleMode: 3, fill: 0x07c107c1 }), fillRectWord(0, 0, 319, 2)]),
+    fbPartial,
+    0,
+    false,
+    320,
+    240,
+  );
+  assert.equal(r.presentFboIfFresh(viPartial), false, '3-row top redraw after invalidation must not present 240 rows');
+
+  // Redrawing only bottom rows 230..239 (or 237..239) after invalidation must NOT present 240 rows!
+  r.invalidateSurface(fbPartial, 0, false);
+  r.executeBatch(
+    makePacket([...pktInitState({ cycleMode: 3, fill: 0x07c107c1 }), fillRectWord(0, 230, 319, 239)]),
+    fbPartial,
+    0,
+    false,
+    320,
+    240,
+  );
+  assert.equal(r.presentFboIfFresh(viPartial), false, 'bottom-strip redraw after invalidation must not present 240 rows');
+
+  // Redrawing only narrow columns 1..3 (full height) after invalidation must NOT present 320x240!
+  r.invalidateSurface(fbPartial, 0, false);
+  r.executeBatch(
+    makePacket([...pktInitState({ cycleMode: 3, fill: 0x07c107c1 }), fillRectWord(1, 0, 3, 239)]),
+    fbPartial,
+    0,
+    false,
+    320,
+    240,
+  );
+  assert.equal(r.presentFboIfFresh(viPartial), false, 'narrow-column redraw after invalidation must not present 320x240');
+
+  // Astra #6: Two full-height triangles spanning x=0..150 and x=170..320 (20-col hole) must NOT present!
+  r.invalidateSurface(fbPartial, 0, false);
+  r.executeBatch(
+    makePacket([
+      ...pktInitState({ cycleMode: 0 }),
+      ...nonShadedTriangleWords(0, 150, 0, 240),
+      ...nonShadedTriangleWords(170, 320, 0, 240),
+    ]),
+    fbPartial,
+    0,
+    false,
+    320,
+    240,
+  );
+  assert.equal(r.presentFboIfFresh(viPartial), false, 'triangles with 20-col gap after invalidation must not present');
+
+  // Positive control: two gapless full-height opaque triangles covering 0..160 + 160..320 prove 100% coverage.
+  r.invalidateSurface(fbPartial, 0, false);
+  r.executeBatch(
+    makePacket([
+      ...pktInitState({ cycleMode: 0 }),
+      ...nonShadedTriangleWords(0, 160, 0, 240),
+      ...nonShadedTriangleWords(160, 320, 0, 240),
+    ]),
+    fbPartial,
+    0,
+    false,
+    320,
+    240,
+  );
+  assert.equal(r.presentFboIfFresh(viPartial), true, 'gapless opaque triangles covering full 320x240 must present');
+
+  // Opus non-blocking #2: A full-width blended/translucent rectangle after invalidation must NOT present!
+  r.invalidateSurface(fbPartial, 0, false);
+  const omBlended = (BigInt(0x2f << 24) << 32n) | 0x0c18_4870n; // 1-cycle forceBlend + imageRead (translucent)
+  const texRectFull = [
+    (BigInt(0x24 << 24) << 32n) | (BigInt(319 * 4) << 44n) | (BigInt(239 * 4) << 32n),
+    (4n << 26n) | (1n << 10n),
+  ];
+  r.executeBatch(
+    makePacket([...pktInitState({ cycleMode: 0 }), omBlended, ...texRectFull]),
+    fbPartial,
+    0,
+    false,
+    320,
+    240,
+  );
+  assert.equal(r.presentFboIfFresh(viPartial), false, 'translucent full-width rect after invalidation must not present');
+  r.close();
+});
+
+test('WebGL2 renderer clips FillRect against left and right scissor bounds', () => {
+  const mock = makeMockCanvas();
+  const r = createWebGl2RdpRenderer(mock.canvas, { qualityTier: 1 })!;
+
+  // Scissor [16, 304) x [0, 240):
+  // 1) FillRect entirely past right edge (x0=304..319) must produce 0 draws.
+  // 2) FillRect entirely before left edge (x0=0..15) must produce 0 draws.
+  const scClip = (BigInt((0x2d << 24) | ((16 * 4) << 12)) << 32n) | BigInt(((304 * 4) << 12) | (240 * 4));
+  r.executeBatch(
+    makePacket([
+      ...pktInitState({ cycleMode: 3, fill: 0xf801f801 }),
+      scClip,
+      fillRectWord(304, 10, 319, 40),
+      fillRectWord(0, 10, 15, 40),
+    ]),
+    0x300000,
+    0,
+    false,
+    320,
+    240,
+  );
+  r.flush!();
+  assert.equal(mock.primUploads.length, 0, 'out-of-scissor FillRects must be culled');
+  assert.equal(mock.ops.filter((o) => o.op === 'clear').length, 0, 'out-of-scissor FillRects must not clear');
+
+  // 3) FillRect straddling right edge (x0=280..319) must clamp gl.scissor to [280..=304] (w=25).
+  mock.clearOps();
+  r.executeBatch(
+    makePacket([
+      ...pktInitState({ cycleMode: 3, fill: 0xf801f801 }),
+      scClip,
+      fillRectWord(280, 10, 319, 40),
+    ]),
+    0x300000,
+    0,
+    false,
+    320,
+    240,
+  );
+  r.flush!();
+  const scissors = mock.ops.filter((o) => o.op === 'scissor');
+  assert.equal(scissors.length, 1, 'straddling FillRect must emit 1 scissored clear');
+  assert.deepEqual(scissors[0].args, [280, 10, 25, 31], 'straddling FillRect must clamp right edge to scXhi');
   r.close();
 });

@@ -632,6 +632,24 @@ pub unsafe extern "C" fn oc_rdp_gpu_enable(m: *mut Machine, enabled: u32) -> i32
     i32::from(unsafe { &mut *m }.rdp_gpu_enable(enabled != 0))
 }
 
+/// Deterministically materialize all retained closed GPU shadows into RDRAM (used before
+/// portable checkpoint export so exporter and late-joining peers share canonical RDRAM).
+/// # Safety
+/// `m` must be a live handle.
+#[no_mangle]
+pub unsafe extern "C" fn oc_rdp_materialize_shadows(m: *mut Machine) {
+    unsafe { &mut *m }.rdp_materialize_shadows();
+}
+
+/// Mark GPU worker TMEM stale so the next batch sends full 4 KiB TMEM without discarding
+/// retained GPU shadow state (used when resuming GPU submission mid-rollback).
+/// # Safety
+/// `m` must be a live handle.
+#[no_mangle]
+pub unsafe extern "C" fn oc_rdp_reset_worker_tmem(m: *mut Machine) {
+    unsafe { &mut *m }.rdp_reset_worker_tmem();
+}
+
 /// Replay the currently queued unpushed GPU batch synchronously on Host software RDP
 /// into RDRAM (used when `oc_rdp_batch_meta(m, 6) != 0`). Returns 0 on success, -1 on error.
 /// # Safety
@@ -664,6 +682,14 @@ pub unsafe extern "C" fn oc_vi_scan_now(m: *mut Machine) {
 #[no_mangle]
 pub unsafe extern "C" fn oc_vi_meta(m: *const Machine, field: u32) -> u32 {
     unsafe { &*m }.vi_meta(field)
+}
+
+/// Poll one GPU color target base invalidated by host CPU/DMA RDRAM writes (`0xFFFF_FFFF` when empty).
+/// # Safety
+/// `m` must be a live handle.
+#[no_mangle]
+pub unsafe extern "C" fn oc_rdp_gpu_poll_invalidated(m: *mut Machine) -> u32 {
+    unsafe { &mut *m }.rdp_gpu_poll_invalidated()
 }
 
 /// Begin a yielding parallel-RDP frame (`fold_idle != 0` matches `oc_step_frame_fast`).

@@ -2812,6 +2812,12 @@ impl Rsp {
         Some((plan.dram, last_row - plan.dram))
     }
 
+    /// True when the active SP DMA writes from SP DMEM/IMEM into RDRAM (`DmaDir::ToDram`).
+    #[inline]
+    pub fn dma_writes_dram(&self) -> bool {
+        self.dma_remaining > 0 && self.dma_dir == DmaDir::ToDram
+    }
+
     // ---- CPU-side SP memory ----
 
     fn bank(&self, phys: u32) -> Option<(&[u8; 4096], usize)> {

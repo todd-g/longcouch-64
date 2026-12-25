@@ -214,6 +214,39 @@ async function runRealWebGl2Tests(browser) {
         if ((i & 3) === 0 && bufA[i] > 0) nonZero++;
       }
       if (nonZero < 1000) throw Error('expected non-trivial noise output, got nonZero=' + nonZero);
+
+      // 6. COLOR_ON_CVG zero-coverage discard: CVG_X_ALPHA=1, ALPHA_CVG_SEL=0, COLOR_ON_CVG=1,
+      // BL_M=MEMORY (bit 22 = 1), force_blend=0, prim alpha=0 must discard instead of overwriting green background with red!
+      const omColorOnCvg = (1n << 22n) | (1n << 12n) | (1n << 7n); // BL_M=MEMORY | CVG_X_ALPHA | COLOR_ON_CVG
+      const initColorOnCvg = pktInit({ cycleMode: 0, combine: COMB_PRIM, primColor: 0xff000000 });
+      initColorOnCvg[1] = omColorOnCvg;
+      rA.executeBatch(makePacket([...pktInit({ cycleMode: 3, fill: 0x07c107c1 }), fillRect(0, 0, 319, 239)]), 0x300000, 0, false, 320, 240);
+      rA.executeBatch(makePacket([...initColorOnCvg, ...triRect(80, 80, 160, 160)]), 0x300000, 0, false, 320, 240);
+      if (!rA.presentFboIfFresh(vi)) throw Error('COLOR_ON_CVG present failed');
+      expectColor(readPixel(rA.gl, 120, 120), [0, 255, 0], 'COLOR_ON_CVG zero-coverage alpha=0 must discard');
+
+      // 7. ZMODE_DEC coplanar decal depth bias: equal-depth ZMODE_DEC (bits 11:10 = 3) passes over opaque base!
+      const initBaseZ = pktInit({ cycleMode: 0, zCmp: true, zUpd: true, primDepthEn: true, primDepth: 0x3000 << 16, combine: COMB_PRIM, primColor: 0x0000ffff });
+      const initDecZ = pktInit({ cycleMode: 0, zCmp: true, zUpd: false, primDepthEn: true, primDepth: 0x3000 << 16, combine: COMB_PRIM, primColor: 0xffff00ff });
+      initDecZ[1] |= 3n << 10n; // ZMODE_DEC
+      rA.executeBatch(makePacket([...pktInit({ cycleMode: 3, fill: 0xfffcfffc, maskImage: 0x280000 }), fillRect(0, 0, 319, 239)]), 0x280000, 0, false, 320, 240);
+      rA.executeBatch(makePacket([...initBaseZ, ...triRect(40, 40, 200, 200), ...initDecZ, ...triRect(80, 80, 160, 160)]), 0x300000, 0x280000, true, 320, 240);
+      if (!rA.presentFboIfFresh(vi)) throw Error('ZMODE_DEC present failed');
+      expectColor(readPixel(rA.gl, 120, 120), [255, 255, 0], 'ZMODE_DEC coplanar decal must pass over equal-depth base');
+
+      // 8. FillRect right-scissor clipping and VI linear horizontal stride wrap
+      const scRight = (BigInt(0x2d << 24) << 32n) | BigInt(((300 * 4) << 12) | (240 * 4));
+      rA.executeBatch(makePacket([...pktInit({ cycleMode: 3, fill: 0x00000000 }), fillRect(0, 0, 319, 239)]), 0x300000, 0, false, 320, 240);
+      rA.executeBatch(makePacket([...pktInit({ cycleMode: 3, fill: 0xf801f801 }), scRight, fillRect(0, 0, 319, 239)]), 0x300000, 0, false, 320, 240);
+      if (!rA.presentFboIfFresh(vi)) throw Error('FillRect scissor present failed');
+      expectColor(readPixel(rA.gl, 290, 120), [255, 0, 0], 'inside right scissor must be red');
+      expectColor(readPixel(rA.gl, 310, 120), [0, 0, 0], 'outside right scissor must remain black');
+
+      // VI linear wrap: fill full 320x240 cyan, then present with hVideo=332 (> width=320), vVideo=476 (238 rows): rightmost pixel wraps to next row (cyan, not black)
+      rA.executeBatch(makePacket([...pktInit({ cycleMode: 3, fill: 0x07ff07ff }), fillRect(0, 0, 319, 239)]), 0x300000, 0, false, 320, 240);
+      if (!rA.presentFboIfFresh({ origin: 0x300000, width: 320, ctrl: 2, hVideo: 332, vVideo: 476, xScale: 1024, yScale: 1024 })) throw Error('VI wrap present failed');
+      expectColor(readPixel(rA.gl, 318, 120), [0, 255, 255], 'VI horizontal stride wrap must not turn black');
+
       rA.close();
       rB.close();
     });
