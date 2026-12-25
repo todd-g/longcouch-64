@@ -1063,7 +1063,32 @@ test('WebGL2 renderer preserves invalidatedByHost across cropped VI scans, reall
     320,
     240,
   );
-  assert.equal(r.presentFboIfFresh(vi2), false, 'deep-rollback target with only 3 drawn rows must not present');
+  assert.equal(r.presentFboIfFresh(vi2), false, 'deep-rollback target with only 3 top rows must not present');
+
+  // 4b. Bottom-only 3-row strip (rows 237..239) must NOT satisfy coverage after invalidateAll().
+  r.invalidateAll();
+  r.executeBatch(
+    makePacket([...pktInitState({ cycleMode: 3, fill: 0xf801f801 }), fillRectWord(0, 237, 319, 239)]),
+    0x340000,
+    0,
+    false,
+    320,
+    240,
+  );
+  assert.equal(r.presentFboIfFresh(vi2), false, 'deep-rollback target with only bottom strip (rows 237..239) must not present');
+
+  // 4c. Asymmetric partial clear (rows 0..203 = 85% height, missing 36 bottom rows) must NOT present.
+  r.invalidateAll();
+  r.executeBatch(
+    makePacket([...pktInitState({ cycleMode: 3, fill: 0xf801f801 }), fillRectWord(0, 0, 319, 203)]),
+    0x340000,
+    0,
+    false,
+    320,
+    240,
+  );
+  assert.equal(r.presentFboIfFresh(vi2), false, 'asymmetric partial clear (rows 0..203) must not bypass post-rollback coverage');
+
   const scInset = (BigInt((0x2d << 24) | ((10 * 4) << 12) | (10 * 4)) << 32n) | BigInt(((310 * 4) << 12) | (230 * 4));
   r.executeBatch(
     makePacket([...pktInitState({ cycleMode: 3, fill: 0xf801f801 }), scInset, fillRectWord(0, 10, 319, 229)]),

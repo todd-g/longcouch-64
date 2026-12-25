@@ -2317,8 +2317,10 @@ export function createWebGl2RdpRenderer(
     ct.valid = true;
     if (y0 < ct.minYDrawn) ct.minYDrawn = Math.max(0, y0);
     if (
-      x1 + 1 - x0 >= Math.floor(ct.width * 0.85) &&
-      y1 + 1 - y0 >= Math.floor(ct.validRows * 0.85)
+      x0 <= 16 &&
+      ct.width - (x1 + 1) <= 16 &&
+      y0 <= 16 &&
+      ct.validRows - (y1 + 1) <= 16
     ) {
       ct.hasViewportClear = true;
     }
@@ -3016,8 +3018,10 @@ export function createWebGl2RdpRenderer(
       if (
         !activeColor.hasViewportClear &&
         (cycleMode >= 2 || ((pKey >>> 4) === 0 && (pKey & 1) === 0)) &&
-        ex1 - ex0 >= Math.floor(activeColor.width * 0.85) &&
-        yBot - yTop >= Math.floor(activeColor.validRows * 0.85)
+        ex0 <= 16 &&
+        activeColor.width - ex1 <= 16 &&
+        yTop <= 16 &&
+        activeColor.validRows - yBot <= 16
       ) {
         activeColor.hasViewportClear = true;
       }
@@ -3948,7 +3952,7 @@ export function createWebGl2RdpRenderer(
         if (matched.hasViewportClear) {
           matched.needsFullCoverage = false;
         } else {
-          if (matched.minYDrawn >= matched.validRows) return false;
+          if (matched.minYDrawn > 16 || matched.minYDrawn >= matched.validRows) return false;
           const reqLo = Math.max(firstRow, matched.minYDrawn);
           const reqHi = Math.min(lastRow, matched.validRows - 1);
           if (reqHi < reqLo) return false;

@@ -801,3 +801,346 @@ fn gpu_invalidation_full_span_vs_partial_and_adjacent() {
     assert_eq!(m.rdp_gpu_poll_invalidated(), FB);
     assert_eq!(m.rdp_gpu_poll_invalidated(), u32::MAX, "invalidation must consume gpu_written bits");
 }
+
+#[test]
+fn gpu_tmem_poison_white_texture_and_pending_prefix_replay_invariants() {
+    use longcouch_64::{Pad, RDP_CHUNK_DONE, RDP_CHUNK_PUSH, RDP_CHUNK_SYNC};
+
+    // Regression test covering two Rule 3 replay bugs:
+    //  B1: Active closed-target R2T hint followed by an all-0xFFFF white texture load into the
+    //      same TMEM region + COPY TexRect + CPU readback (old XOR-0xFFFF poison trimmed white).
+    //  B2: Inactive closed-target R2T hint -> ordinary green texture load -> closed-target R2T
+    //      hint + Set_Tile_Size before batch open + COPY TexRect + CPU readback (old replay
+    //      applied the stale pending green PKT_TMEM_PATCH over canonical TMEM).
+    const FB_A: u32 = 0x0010_0000;
+    const FB_B: u32 = 0x0014_0000;
+    const TEX_WHITE: u32 = 0x0002_0000;
+    const TEX_GREEN: u32 = 0x0002_1000;
+
+    let set_scissor = (0x2du64 << 56) | ((320u64 << 2) << 12) | (240u64 << 2);
+    let mode_fill = (0x2fu64 << 56) | (3u64 << 52);
+    let mode_copy = (0x2fu64 << 56) | (2u64 << 52);
+    let set_c = |addr: u32| (0x3fu64 << 56) | (2u64 << 51) | (319u64 << 32) | u64::from(addr);
+    let set_ti = |addr: u32, w: u64| (0x3du64 << 56) | (2u64 << 51) | ((w - 1) << 32) | u64::from(addr);
+    let set_tile0 = (0x35u64 << 56) | (2u64 << 51) | (4u64 << 41); // RGBA5551, 16px/row, tmem=0
+    let load_tile_16x16 = (0x34u64 << 56) | ((15u64 << 2) << 12) | (15u64 << 2);
+    let set_tile_size_8x8 = (0x32u64 << 56) | ((7u64 << 2) << 12) | (7u64 << 2);
+    let set_fill = |c: u32| (0x37u64 << 56) | u64::from(c);
+    let fill_full = (0x36u64 << 56) | ((319u64 << 2) << 44) | ((239u64 << 2) << 32);
+    let tex_rect_0 = (0x24u64 << 56) | ((15u64 << 2) << 44) | ((15u64 << 2) << 32);
+    let tex_rect_1 = (0x1000u64 << 16) | 0x0400u64;
+    let sync_full = 0x29u64 << 56;
+
+    // Frame 1: GPU draws red into FB_A (320x240, closed target; RDRAM at FB_A stays 0x0000).
+    let list1 = [set_scissor, mode_fill, set_c(FB_A), set_fill(0xf801_f801), fill_full, sync_full];
+    // Frame 2 (B1): Open active batch on FB_B, load from closed FB_A (stale 0s + GPU hint),
+    // then load all-0xFFFF white texture into same TMEM, draw COPY TexRect at (0,0).
+    // Omit SyncFull so the batch stays OPEN when CPU executes `lhu` (forcing host replay!).
+    let list2 = [
+        set_c(FB_B),
+        mode_fill,
+        set_fill(0x0001_0001),
+        fill_full,
+        set_tile0,
+        set_ti(FB_A, 320),
+        load_tile_16x16,
+        set_ti(TEX_WHITE, 16),
+        load_tile_16x16,
+        mode_copy,
+        tex_rect_0,
+        tex_rect_1,
+    ];
+    // Frame 3 (B2): While inactive, load closed FB_A -> load TEX_GREEN -> load closed FB_A ->
+    // Set_Tile_Size 8x8 -> open GPU batch on FB_B with COPY TexRect (no SyncFull -> CPU readback).
+    // Canonical TMEM at batch open holds 0x0000 (from FB_A), NOT TEX_GREEN (0x07c1)!
+    let list3 = [
+        set_c(FB_B),
+        set_tile0,
+        set_ti(FB_A, 320),
+        load_tile_16x16,
+        set_ti(TEX_GREEN, 16),
+        load_tile_16x16,
+        set_ti(FB_A, 320),
+        load_tile_16x16,
+        set_tile_size_8x8,
+        mode_copy,
+        tex_rect_0,
+        tex_rect_1,
+    ];
+
+    let l1_start = 0x2000u16;
+    let l1_end = l1_start + (list1.len() * 8) as u16;
+    let l2_start = 0x2200u16;
+    let l2_end = l2_start + (list2.len() * 8) as u16;
+    let l3_start = 0x2400u16;
+    let l3_end = l3_start + (list3.len() * 8) as u16;
+
+    let wait_vblank = |out: &mut Vec<u32>| {
+        out.extend_from_slice(&[
+            ori(T4, ZERO, 480),
+            lw(T2, 0x10, T0),
+            sltu(T3, T2, T4),
+            bne(T3, ZERO, -3),
+            0,
+            ori(T4, ZERO, 100),
+            lw(T2, 0x10, T0),
+            sltu(T3, T2, T4),
+            beq(T3, ZERO, -3),
+            0,
+        ]);
+    };
+    let mut cpu = vec![
+        lui(T0, 0xa440),
+        ori(T1, ZERO, 0x0002),
+        sw(T1, 0x00, T0),
+        lui(T1, 0x0010),
+        sw(T1, 0x04, T0),
+        ori(T1, ZERO, 320),
+        sw(T1, 0x08, T0),
+        ori(T1, ZERO, 525),
+        sw(T1, 0x18, T0),
+        ori(T1, ZERO, 320),
+        sw(T1, 0x24, T0),
+        ori(T1, ZERO, 480),
+        sw(T1, 0x28, T0),
+        ori(T1, ZERO, 1024),
+        sw(T1, 0x30, T0),
+        ori(T1, ZERO, 1024),
+        sw(T1, 0x34, T0),
+        lui(S0, 0xa410),
+        // Frame 1: draw closed FB_A
+        ori(T1, ZERO, l1_start),
+        sw(T1, 0, S0),
+        ori(T1, ZERO, l1_end),
+        sw(T1, 4, S0),
+    ];
+    wait_vblank(&mut cpu);
+    // Frame 2 (B1): draw list2 onto FB_B, then CPU-read FB_B[0] (forces host replay!)
+    cpu.extend_from_slice(&[
+        ori(T1, ZERO, l2_start),
+        sw(T1, 0, S0),
+        ori(T1, ZERO, l2_end),
+        sw(T1, 4, S0),
+        lui(A1, 0x8014),
+        0x94a0_0000 | (V0 << 16), // lhu v0, 0(a1)
+    ]);
+    wait_vblank(&mut cpu);
+    // Frame 3 (B2): draw list3 onto FB_B, then CPU-read FB_B[0] (forces host replay!)
+    cpu.extend_from_slice(&[
+        ori(T1, ZERO, l3_start),
+        sw(T1, 0, S0),
+        ori(T1, ZERO, l3_end),
+        sw(T1, 4, S0),
+        lui(A1, 0x8014),
+        0x94a0_0000 | (V1 << 16), // lhu v1, 0(a1)
+    ]);
+    wait_vblank(&mut cpu);
+    cpu.extend_from_slice(&[beq(ZERO, ZERO, -1), 0]);
+
+    let mut rom = rom_with_code(&cpu);
+    put_u64(&mut rom, l1_start as usize, &list1);
+    put_u64(&mut rom, l2_start as usize, &list2);
+    put_u64(&mut rom, l3_start as usize, &list3);
+
+    let seed_textures = |m: &mut Machine| {
+        for p in 0..(16 * 16) {
+            assert!(m.patch_ram((TEX_WHITE as usize) + p * 2, 2, 0xffff));
+            assert!(m.patch_ram((TEX_GREEN as usize) + p * 2, 2, 0x07c1));
+        }
+    };
+    let run_gpu_frame = |m: &mut Machine| {
+        assert!(m.rdp_begin_frame(Pad::default(), 2_000_000, true));
+        loop {
+            match m.rdp_step_chunk() {
+                RDP_CHUNK_DONE => break,
+                RDP_CHUNK_PUSH => m.rdp_queue_clear(),
+                RDP_CHUNK_SYNC => {
+                    if m.rdp_batch_meta(6) != 0 {
+                        assert!(m.rdp_replay_on_host());
+                    } else {
+                        m.rdp_sync_done(0, 0, 0, 0);
+                    }
+                }
+                other => panic!("unexpected chunk {other}"),
+            }
+        }
+    };
+    let make_gpu = || {
+        let mut m = cartridge::load(&rom, 4).unwrap();
+        assert!(m.rdp_gpu_enable(true));
+        m.set_skip_vi(true);
+        seed_textures(&mut m);
+        m
+    };
+
+    let mut straight = make_gpu();
+    let mut invalidated = make_gpu();
+    let mut rolled_back = make_gpu();
+    let mut checkpointed = make_gpu();
+
+    for frame in 1..=3 {
+        run_gpu_frame(&mut straight);
+        run_gpu_frame(&mut invalidated);
+        run_gpu_frame(&mut rolled_back);
+        run_gpu_frame(&mut checkpointed);
+
+        let ram_slice = |m: &Machine| -> &[u8] {
+            unsafe { core::slice::from_raw_parts(m.ram_ptr(), m.ram_bytes()) }
+        };
+        let d_ref = straight.digest();
+        let s_ref = straight.sync_digest();
+        for (name, peer) in [
+            ("invalidated", &invalidated),
+            ("rolled_back", &rolled_back),
+            ("checkpointed", &checkpointed),
+        ] {
+            assert_eq!(peer.sync_digest(), s_ref, "{name} sync_digest diverged on frame {frame}");
+            assert_eq!(peer.digest(), d_ref, "{name} digest diverged on frame {frame}");
+            assert_eq!(ram_slice(peer), ram_slice(&straight), "{name} RDRAM diverged on frame {frame}");
+        }
+
+        // Reset at each frame boundary: invalidate, snapshot restore, checkpoint restore.
+        assert!(invalidated.rdp_gpu_enable(true));
+        let snap = rolled_back.save_pages(None);
+        rolled_back.restore_pages(&snap).unwrap();
+        let mut cp = vec![0u8; checkpointed.checkpoint_size()];
+        checkpointed.write_checkpoint(&mut cp).unwrap();
+        checkpointed = make_gpu();
+        checkpointed.restore_checkpoint(&cp).unwrap();
+    }
+
+    assert_eq!(straight.cpu().gpr[V0 as usize], 0xffff, "B1: white 0xFFFF texture must not be trimmed after R2T poison");
+    assert_eq!(straight.cpu().gpr[V1 as usize], 0x0000, "B2: pending green patch must not overwrite canonical closed-target TMEM on replay");
+}
+
+#[test]
+fn gpu_readback_retains_present_target_for_subsequent_full_cpu_overwrite() {
+    use longcouch_64::{Pad, RDP_CHUNK_DONE, RDP_CHUNK_PUSH, RDP_CHUNK_SYNC};
+
+    // Regression test for B3: a readback replay on an active GPU color target must NOT mark
+    // `gpu_written` (no false self-invalidation) AND must retain `gpu_present_targets` so a
+    // subsequent full-span CPU overwrite still invalidates the live WebGL2 FBO.
+    const FB: u32 = 0x0010_0000;
+    const FB_BYTES: u32 = 320 * 240 * 2;
+    let set_scissor = (0x2du64 << 56) | ((320u64 << 2) << 12) | (240u64 << 2);
+    let mode_fill = (0x2fu64 << 56) | (3u64 << 52);
+    let set_c = (0x3fu64 << 56) | (2u64 << 51) | (319u64 << 32) | u64::from(FB);
+    let set_fill_red = (0x37u64 << 56) | 0xf801_f801u64;
+    let set_fill_blue = (0x37u64 << 56) | 0x003f_003fu64;
+    let fill_full = (0x36u64 << 56) | ((319u64 << 2) << 44) | ((239u64 << 2) << 32);
+    let fill_hud = (0x36u64 << 56) | ((31u64 << 2) << 44) | ((15u64 << 2) << 32);
+    let sync_full = 0x29u64 << 56;
+
+    let list1 = [set_scissor, mode_fill, set_c, set_fill_red, fill_full, sync_full];
+    // Omit SyncFull on list2 so the HUD batch stays OPEN when CPU reads FB[0] (forcing readback replay).
+    let list2 = [set_c, mode_fill, set_fill_blue, fill_hud];
+    let l1_start = 0x2000u16;
+    let l1_end = l1_start + (list1.len() * 8) as u16;
+    let l2_start = 0x2200u16;
+    let l2_end = l2_start + (list2.len() * 8) as u16;
+
+    let wait_vblank = |out: &mut Vec<u32>| {
+        out.extend_from_slice(&[
+            ori(T4, ZERO, 480),
+            lw(T2, 0x10, T0),
+            sltu(T3, T2, T4),
+            bne(T3, ZERO, -3),
+            0,
+            ori(T4, ZERO, 100),
+            lw(T2, 0x10, T0),
+            sltu(T3, T2, T4),
+            beq(T3, ZERO, -3),
+            0,
+        ]);
+    };
+    let mut cpu = vec![
+        lui(T0, 0xa440),
+        ori(T1, ZERO, 0x0002),
+        sw(T1, 0x00, T0),
+        lui(T1, 0x0010),
+        sw(T1, 0x04, T0),
+        ori(T1, ZERO, 320),
+        sw(T1, 0x08, T0),
+        ori(T1, ZERO, 525),
+        sw(T1, 0x18, T0),
+        ori(T1, ZERO, 320),
+        sw(T1, 0x24, T0),
+        ori(T1, ZERO, 480),
+        sw(T1, 0x28, T0),
+        ori(T1, ZERO, 1024),
+        sw(T1, 0x30, T0),
+        ori(T1, ZERO, 1024),
+        sw(T1, 0x34, T0),
+        lui(S0, 0xa410),
+        // Frame 1: full GPU draw to FB.
+        ori(T1, ZERO, l1_start),
+        sw(T1, 0, S0),
+        ori(T1, ZERO, l1_end),
+        sw(T1, 4, S0),
+    ];
+    wait_vblank(&mut cpu);
+    // Frame 2: partial GPU HUD draw on FB followed immediately by CPU readback of FB[0].
+    cpu.extend_from_slice(&[
+        ori(T1, ZERO, l2_start),
+        sw(T1, 0, S0),
+        ori(T1, ZERO, l2_end),
+        sw(T1, 4, S0),
+        lui(A0, 0x8010),
+        0x9480_0000 | (V0 << 16), // lhu v0, 0(a0) -> triggers readback replay!
+    ]);
+    wait_vblank(&mut cpu);
+    // Frame 3: full-span CPU overwrite across every interior 4 KiB page of FB.
+    let mut p = 0u32;
+    while p < FB_BYTES {
+        let addr = 0x8000_0000u32 | (FB + p);
+        cpu.extend_from_slice(&[
+            lui(A1, (addr >> 16) as u16),
+            ori(A1, A1, addr as u16),
+            ori(T1, ZERO, 0x1234),
+            sw(T1, 0, A1),
+        ]);
+        p += 4096;
+    }
+    wait_vblank(&mut cpu);
+    cpu.extend_from_slice(&[beq(ZERO, ZERO, -1), 0]);
+
+    let mut rom = rom_with_code(&cpu);
+    put_u64(&mut rom, l1_start as usize, &list1);
+    put_u64(&mut rom, l2_start as usize, &list2);
+
+    let run_gpu_frame = |m: &mut Machine| -> usize {
+        assert!(m.rdp_begin_frame(Pad::default(), 2_000_000, true));
+        let mut readbacks = 0;
+        loop {
+            match m.rdp_step_chunk() {
+                RDP_CHUNK_DONE => break,
+                RDP_CHUNK_PUSH => m.rdp_queue_clear(),
+                RDP_CHUNK_SYNC => {
+                    if m.rdp_batch_meta(6) != 0 {
+                        readbacks += 1;
+                        assert!(m.rdp_replay_on_host());
+                    } else {
+                        m.rdp_sync_done(0, 0, 0, 0);
+                    }
+                }
+                other => panic!("unexpected chunk {other}"),
+            }
+        }
+        readbacks
+    };
+
+    let mut m = cartridge::load(&rom, 4).unwrap();
+    assert!(m.rdp_gpu_enable(true));
+    m.set_skip_vi(true);
+
+    assert_eq!(run_gpu_frame(&mut m), 0);
+    assert_eq!(m.rdp_gpu_poll_invalidated(), u32::MAX);
+
+    assert_eq!(run_gpu_frame(&mut m), 1, "Frame 2 CPU readback must trigger host replay");
+    assert_eq!(m.cpu().gpr[V0 as usize], 0x003f, "CPU readback must observe blue HUD pixel");
+    assert_eq!(m.rdp_gpu_poll_invalidated(), u32::MAX, "readback replay must NOT invalidate live FBO");
+
+    assert_eq!(run_gpu_frame(&mut m), 0);
+    assert_eq!(m.rdp_gpu_poll_invalidated(), FB, "full CPU overwrite after readback MUST invalidate live FBO");
+    assert_eq!(m.rdp_gpu_poll_invalidated(), u32::MAX);
+}

@@ -515,6 +515,40 @@ impl DirtyPages {
         }
     }
 
+    /// Record RDRAM pages modified by a GPU readback host replay (`oc_rdp_replay_on_host`).
+    /// Updates `digest_dirty`, `snap_dirty`, `code_clean`, and `jit_watched` without marking
+    /// `words` or `gpu_written` so presentation never mistakes GPU-already-drawn replay writes
+    /// for a subsequent CPU overwrite.
+    #[inline]
+    pub(crate) fn mark_gpu_replay_range(&self, start: usize, len: usize) {
+        if len == 0 {
+            return;
+        }
+        let end_incl = start + len - 1;
+        let first = start >> 12;
+        let last = end_incl >> 12;
+        for page in first..=last {
+            let idx = (page >> 6) & (MAX_DIRTY_WORDS - 1);
+            let mask = 1u64 << (page & 63);
+            self.digest_dirty[idx].set(self.digest_dirty[idx].get() | mask);
+            self.snap_dirty[idx].set(self.snap_dirty[idx].get() | mask);
+            if (self.jit_watched[idx].get() & mask) != 0 {
+                let page_base = page << 12;
+                let lo_b = if page == first { start - page_base } else { 0 };
+                let hi_b = if page == last { end_incl - page_base } else { 4095 };
+                if self.jit_range_hit(page, lo_b, hi_b) {
+                    self.bump_jit_epoch();
+                }
+            }
+            let cc = &self.code_clean[idx];
+            let v = cc.get();
+            if (v & mask) != 0 {
+                cc.set(v & !mask);
+                self.bump_code_epoch();
+            }
+        }
+    }
+
     /// Clear `gpu_written` (and drain `words` into `digest_dirty`/`snap_dirty`) for all 4 KiB
     /// pages strictly interior to `[start, end)` on a full GPU overwrite.
     pub(crate) fn clear_gpu_written_range(&self, start: usize, end: usize) {

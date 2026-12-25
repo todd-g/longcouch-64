@@ -1201,8 +1201,9 @@ export async function openRustN64Machine(options: RustN64OpenOptions): Promise<R
           const batchRows = parExports.oc_rdp_batch_meta(handle, 4) >>> 0;
           // Execute the display-target batch on the GPU BEFORE `oc_rdp_replay_on_host` consumes
           // the queue, so if subsequent HUD draws target `cBase` they composite onto complete 3D
-          // geometry instead of a stale FBO. Still invalidate `cBase` so if a CPU write follows
-          // without further RDP draws, VI falls back cleanly to exact software RDRAM scanout.
+          // geometry instead of a stale FBO. Rust keeps `gpu_present_targets` registered without
+          // marking the replay's own writes as `gpu_written`, so a subsequent full-span CPU
+          // overwrite still invalidates this FBO cleanly via `oc_rdp_gpu_poll_invalidated`.
           if (!skipGpu && fbW >= 256) {
             const ptr = parExports.oc_rdp_queue_ptr(handle) >>> 0;
             const len = parExports.oc_rdp_queue_len(handle) >>> 0;
@@ -1708,8 +1709,7 @@ export async function openRustN64Machine(options: RustN64OpenOptions): Promise<R
         if (f > target) saveSnapshotAt(f);
         if (gpuRenderer && gpuReplayFrom > target && f === gpuReplayFrom) {
           // Force a full TMEM resync when GPU submission resumes after skipped replay frames
-          // so incremental `PKT_TMEM_PATCH` packets never patch stale GPU TMEM (without
-          // discarding restored GPU shadows).
+          // so incremental `PKT_TMEM_PATCH` packets never patch stale GPU TMEM.
           exports.oc_rdp_reset_worker_tmem?.(handle);
         }
         executeSingleFrame(f, true, f < gpuReplayFrom);

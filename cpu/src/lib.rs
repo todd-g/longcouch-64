@@ -5588,11 +5588,11 @@ impl Machine {
                 let serial = self.serial.as_mut().unwrap();
                 if serial.remaining() != 0 {
                     let v = self.video.as_mut().unwrap();
-                if let Some((at, len)) = serial.finish(&mut self.ram, &self.dirty, &mut v.state) {
-                    if let Some(cart) = self.cartridge.as_deref_mut() {
-                        cart.rdp_queue.invalidate_gpu_fb_range(at, len);
+                    if let Some((at, len)) = serial.finish(&mut self.ram, &self.dirty, &mut v.state) {
+                        if let Some(cart) = self.cartridge.as_deref_mut() {
+                            cart.rdp_queue.invalidate_gpu_fb_range(at, len);
+                        }
                     }
-                }
                     drive_ip2(v, self.system.as_mut().unwrap());
                 }
             } else if p == rsp::SP_SEMAPHORE && size == 4 {

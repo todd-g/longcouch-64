@@ -58,6 +58,9 @@ const PKT_FB_TO_TMEM: u64 = 3;
 /// skips the hint and guest `rdp.tmem` never depends on transient `gpu_fb_targets`.
 const PKT_FB_TO_TMEM_HINT: u64 = 1u64 << 60;
 const FB_TO_TMEM_WORDS: usize = 6;
+/// Hard cap on queued display-only `pending_fb_tmem` words (~16 KiB) so long stretches of
+/// inactive TMEM uploads without a batchable draw never grow memory unboundedly.
+const MAX_PENDING_FB_TMEM_WORDS: usize = 4 * (2 + TMEM_PACKED_WORDS);
 
 /// Number of `u64` register words serialized in `PKT_INIT_STATE` (excluding header and optional TMEM).
 const INIT_REG_WORDS: usize = 29;
@@ -690,6 +693,10 @@ pub struct RdpHostQueue {
     /// Mirror of what workers currently hold in TMEM + `tile_sizes`, allowing `PKT_TMEM_PATCH`
     /// to trim unchanged leading/trailing 64-bit chunks and skip redundant uploads completely.
     worker_tmem: Box<[u16; 2048]>,
+    /// 512-bit chunk poison mask matching `worker_tmem.as_chunks::<4>()`: set on chunks written
+    /// by `PKT_FB_TO_TMEM` so subsequent CPU `PKT_TMEM_PATCH` loads into those chunks are never
+    /// diff-trimmed away (even when the new texels equal old or inverted words).
+    worker_tmem_poison: [u64; 8],
     worker_tile_sizes: [u64; 8],
     /// Live RGBA5551 color targets rendered on WebGL2 GPU (presentation-only hints for
     /// `PKT_FB_TO_TMEM` closed-target R2T; never alters guest RDRAM/TMEM/batch cuts).
@@ -713,6 +720,16 @@ pub struct RdpHostQueue {
     /// Display-only `PKT_FB_TO_TMEM` hints (and any trailing `PKT_TMEM_PATCH`) queued while
     /// `active == false`, drained after `PKT_INIT_STATE` when the next GPU batch opens.
     pending_fb_tmem: Vec<u64>,
+    /// 512-bit chunk poison mask accumulated by `pending_fb_tmem` hints/patches while inactive,
+    /// merged into `worker_tmem_poison` after `PKT_INIT_STATE` drains `pending_fb_tmem`.
+    pending_tmem_poison: [u64; 8],
+    /// Bitmask of tiles whose `tile_sizes` were touched by `pending_fb_tmem`, so batch open can
+    /// restore current canonical `rdp.tile_sizes[tile]` on GPU after draining the display prefix.
+    pending_fb_tmem_tiles: u8,
+    /// Word slice `[lo, hi)` inside `self.cmds` holding the drained display-only `pending_fb_tmem`
+    /// prefix (skipped during Host cancellation replay because `PKT_INIT_STATE` / `saved_tmem`
+    /// already holds exact canonical `rdp.tmem` and `rdp.tile_sizes` at batch open).
+    pending_prefix_words: (usize, usize),
 }
 
 impl Default for RdpHostQueue {
@@ -761,6 +778,7 @@ impl RdpHostQueue {
             saved_tmem: Box::new([0u16; 2048]),
             has_saved_tmem: false,
             worker_tmem: Box::new([0u16; 2048]),
+            worker_tmem_poison: [0u64; 8],
             worker_tile_sizes: [0u64; 8],
             gpu_fb_targets: [GpuFbTarget::default(); 8],
             gpu_present_targets: [GpuFbTarget::default(); 8],
@@ -775,7 +793,40 @@ impl RdpHostQueue {
             canonical_batch_words: 0,
             cancelled_on_host: false,
             pending_fb_tmem: Vec::new(),
+            pending_tmem_poison: [0u64; 8],
+            pending_fb_tmem_tiles: 0,
+            pending_prefix_words: (0, 0),
         }
+    }
+
+    #[inline]
+    fn poison_tmem_span(mask: &mut [u64; 8], off_u16: usize, span_u16: usize) {
+        let mut k = 0usize;
+        while k < span_u16 {
+            let w = (off_u16 + k) & 0x7ff;
+            let c = w >> 2;
+            mask[c >> 6] |= 1u64 << (c & 63);
+            k += 4 - (w & 3);
+        }
+    }
+
+    #[inline]
+    fn clear_tmem_poison(mask: &mut [u64; 8], first4: usize, last4: usize) {
+        for c in first4..last4 {
+            mask[c >> 6] &= !(1u64 << (c & 63));
+        }
+    }
+
+    #[inline(always)]
+    fn is_tmem_poisoned(mask: &[u64; 8], chunk: usize) -> bool {
+        (mask[chunk >> 6] & (1u64 << (chunk & 63))) != 0
+    }
+
+    #[inline]
+    fn clear_pending_fb_tmem(&mut self) {
+        self.pending_fb_tmem.clear();
+        self.pending_tmem_poison = [0u64; 8];
+        self.pending_fb_tmem_tiles = 0;
     }
 
     fn record_target_slot(targets: &mut [GpuFbTarget; 8], base: usize, width: u32, rows: u32) {
@@ -841,12 +892,16 @@ impl RdpHostQueue {
         Self::record_target_slot(&mut self.gpu_present_targets, base, width, present_rows);
     }
 
-    fn evict_gpu_fb(&mut self, base: usize) {
+    fn evict_gpu_fb_hint(&mut self, base: usize) {
         for slot in &mut self.gpu_fb_targets {
             if slot.valid && slot.base == base {
                 slot.valid = false;
             }
         }
+    }
+
+    fn evict_gpu_fb(&mut self, base: usize) {
+        self.evict_gpu_fb_hint(base);
         for slot in &mut self.gpu_present_targets {
             if slot.valid && slot.base == base {
                 slot.valid = false;
@@ -1023,8 +1078,20 @@ impl RdpHostQueue {
         Some((is_block, tile, ti_width, tmem_off_words, tmem_stride_words, vram_addr, width, height, dxt, sz))
     }
 
+    fn fb_to_tmem_span_u16(
+        is_block: bool,
+        tmem_stride_words: u32,
+        width: u32,
+        height: u32,
+    ) -> usize {
+        if is_block || tmem_stride_words == 0 {
+            (width as usize).min(2048)
+        } else {
+            ((height as usize) * (width as usize).max(tmem_stride_words as usize)).min(2048)
+        }
+    }
+
     fn encode_fb_to_tmem_pkt(
-        &mut self,
         rdp_tex_image: u64,
         w0: u32,
         w1: u32,
@@ -1041,17 +1108,6 @@ impl RdpHostQueue {
         dxt: u32,
         sz: u64,
     ) -> [u64; FB_TO_TMEM_WORDS] {
-        // Poison worker_tmem over the GPU-written TMEM span so any subsequent CPU TMEM load
-        // into the same words is guaranteed not to be diff-trimmed away!
-        let span = if is_block || tmem_stride_words == 0 {
-            (width as usize).min(2048)
-        } else {
-            ((height as usize) * (width as usize).max(tmem_stride_words as usize)).min(2048)
-        };
-        let off = (tmem_off_words as usize) & 0x7ff;
-        for k in 0..span {
-            self.worker_tmem[(off + k) & 0x7ff] ^= 0xffff;
-        }
         let hdr = (PKT_FB_TO_TMEM << 62)
             | (u64::from(is_block) << 61)
             | if hint { PKT_FB_TO_TMEM_HINT } else { 0 }
@@ -1104,7 +1160,9 @@ impl RdpHostQueue {
             width: self.fb_w,
             valid: true,
         };
-        Some(self.encode_fb_to_tmem_pkt(
+        let span = Self::fb_to_tmem_span_u16(is_block, tmem_stride_words, width, height);
+        Self::poison_tmem_span(&mut self.worker_tmem_poison, tmem_off_words as usize, span);
+        Some(Self::encode_fb_to_tmem_pkt(
             rdp.tex_image,
             w0,
             w1,
@@ -1126,17 +1184,19 @@ impl RdpHostQueue {
     /// Build a display-only `PKT_FB_TO_TMEM` hint packet (bit 60 set) when a texture load
     /// reads from a closed GPU ColorTarget in `gpu_fb_targets`. Never mutates `rdp` state
     /// (the caller has already executed the canonical software `tmem::load` / `tmem::load_range`).
+    /// Returns `(packet, tile, tmem_off_words, span_u16)`.
     fn try_build_closed_fb_to_tmem_hint(
-        &mut self,
+        &self,
         rdp: &RdpState,
         op: u8,
         w0: u32,
         w1: u32,
-    ) -> Option<[u64; FB_TO_TMEM_WORDS]> {
+    ) -> Option<([u64; FB_TO_TMEM_WORDS], usize, usize, usize)> {
         let (is_block, tile, ti_width, tmem_off_words, tmem_stride_words, vram_addr, width, height, dxt, sz) =
             Self::parse_fb_to_tmem(rdp, op, w0, w1)?;
         let fb = self.find_closed_gpu_fb(vram_addr)?;
-        Some(self.encode_fb_to_tmem_pkt(
+        let span = Self::fb_to_tmem_span_u16(is_block, tmem_stride_words, width, height);
+        let pkt = Self::encode_fb_to_tmem_pkt(
             rdp.tex_image,
             w0,
             w1,
@@ -1152,7 +1212,8 @@ impl RdpHostQueue {
             height,
             dxt,
             sz,
-        ))
+        );
+        Some((pkt, tile, tmem_off_words as usize, span))
     }
 
     /// Invalidate worker state (called on snapshot/checkpoint restore or enable toggle).
@@ -1164,6 +1225,7 @@ impl RdpHostQueue {
         self.need_init_fb = false;
         self.no_new_batch = false;
         self.worker_tmem_valid = false;
+        self.worker_tmem_poison = [0u64; 8];
         self.c_base = 0;
         self.c_end = 0;
         self.z_base = 0;
@@ -1193,7 +1255,8 @@ impl RdpHostQueue {
         self.batch_max_row = 0;
         self.canonical_batch_words = 0;
         self.cancelled_on_host = false;
-        self.pending_fb_tmem.clear();
+        self.pending_prefix_words = (0, 0);
+        self.clear_pending_fb_tmem();
     }
 
     /// True if `rdp_step_chunk` must yield to JS (`SYNC_BARRIER` or `PUSH_CHUNK`).
@@ -1231,6 +1294,7 @@ impl RdpHostQueue {
     pub fn clear_staged_cmds(&mut self) {
         self.batch_bytes_sent += self.cmds.len() * 8;
         self.cmds.clear();
+        self.pending_prefix_words = (0, 0);
         self.want_push = false;
         self.need_init_fb = false;
         self.has_saved_tmem = false;
@@ -1341,6 +1405,7 @@ impl RdpHostQueue {
         self.batch_rows = 0;
         self.queued_draws = 0;
         self.batch_bytes_sent = 0;
+        self.pending_prefix_words = (0, 0);
         self.cmds.clear();
     }
 
@@ -1520,13 +1585,69 @@ impl RdpHostQueue {
         ram: &mut [u8],
         dirty: &crate::pages::DirtyPages,
     ) -> Result<(), ()> {
-        if self.gpu_mode && self.active {
+        let was_gpu_active = self.gpu_mode && self.active;
+        let replay_color = was_gpu_active && self.batch_has_color_draw;
+        let c_base = self.c_base;
+        let fb_w = self.fb_w;
+        let rows = self.batch_max_row.clamp(1, self.batch_rows.max(1));
+        let present_rows = if replay_color {
+            self.compute_present_rows(rows, ram.len())
+        } else {
+            0
+        };
+        let full_clear = self.batch_starts_full_clear;
+        if was_gpu_active {
             self.gpu_readback_count = self.gpu_readback_count.wrapping_add(1);
         }
         let mut out = Run::default();
         self.cancel_tiny_batch_on_host(rdp, ram, &mut out)?;
         for &(lo, hi) in out.finish().dirty_ranges() {
-            dirty.mark_range(lo, hi - lo);
+            if was_gpu_active {
+                dirty.mark_gpu_replay_range(lo, hi - lo);
+            } else {
+                dirty.mark_range(lo, hi - lo);
+            }
+        }
+        if replay_color {
+            let row_bytes = (fb_w as usize) * 2;
+            let clear_end = c_base.saturating_add(row_bytes * (rows as usize));
+            let present_end = c_base.saturating_add(row_bytes * (present_rows as usize));
+            if full_clear {
+                self.scan_present_invalidated(dirty);
+                let prev_end = self
+                    .gpu_present_targets
+                    .iter()
+                    .find(|s| s.valid && s.base == c_base)
+                    .map_or(0, |s| s.end)
+                    .max(
+                        self.gpu_invalidated_bases[..self.gpu_invalidated_len]
+                            .iter()
+                            .find(|&&(b, _)| b == c_base as u32)
+                            .map_or(0, |&(_, e)| e),
+                    );
+                if clear_end >= prev_end {
+                    dirty.clear_gpu_written_range(c_base, clear_end);
+                    let b32 = c_base as u32;
+                    if let Some(pos) = self.gpu_invalidated_bases[..self.gpu_invalidated_len]
+                        .iter()
+                        .position(|&(x, inv_end)| x == b32 && clear_end >= inv_end)
+                    {
+                        self.gpu_invalidated_len -= 1;
+                        self.gpu_invalidated_bases[pos] =
+                            self.gpu_invalidated_bases[self.gpu_invalidated_len];
+                    }
+                }
+            } else {
+                let existing = self
+                    .gpu_present_targets
+                    .iter()
+                    .any(|s| s.valid && s.base == c_base);
+                if !existing && dirty.all_gpu_written_in_range(c_base, present_end) {
+                    self.push_gpu_invalidated(c_base, present_end);
+                    dirty.clear_gpu_written_range(c_base, present_end);
+                }
+            }
+            Self::record_target_slot(&mut self.gpu_present_targets, c_base, fb_w, present_rows);
         }
         Ok(())
     }
@@ -1556,9 +1677,17 @@ impl RdpHostQueue {
             .unwrap_or_else(|| Box::new(SpanScratch::new()));
         let mut dummy_out = Run::default();
         let total_words = self.cmds.len();
+        let (prefix_lo, prefix_hi) = self.pending_prefix_words;
         let mut i = 0usize;
         let mut res = Ok(());
         while i < total_words {
+            if i == prefix_lo && prefix_hi > prefix_lo && prefix_hi <= total_words {
+                // Skip the entire display-only `pending_fb_tmem` prefix (hints, trailing patches,
+                // and tile-size restores): `PKT_INIT_STATE` + `saved_tmem` already hold exact
+                // canonical `rdp.tmem` and `rdp.tile_sizes` at batch open.
+                i = prefix_hi;
+                continue;
+            }
             let hdr = self.cmds[i];
             let tag = hdr >> 62;
             match tag {
@@ -1661,7 +1790,10 @@ impl RdpHostQueue {
             out.dirty.mark(lo, hi - lo);
         }
         if self.gpu_mode {
-            self.evict_gpu_fb(self.c_base);
+            // Keep `gpu_present_targets` alive because the WebGL2 adapter executes and retains
+            // the GPU FBO before calling Host readback replay; evict only the R2T hint slot so
+            // subsequent loads see freshly materialized RDRAM unless a later GPU draw re-registers it.
+            self.evict_gpu_fb_hint(self.c_base);
             self.cancelled_on_host = true;
         }
         self.finish_sync();
@@ -1729,10 +1861,14 @@ impl RdpHostQueue {
         let tile = ((w1 >> 24) & 7) as usize;
         let (tm4, _) = rdp.tmem.as_chunks::<4>();
         let (wtm4, _) = self.worker_tmem.as_chunks_mut::<4>();
+        let poison = self.worker_tmem_poison;
         #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
         {
             use core::arch::wasm32::*;
-            while first4 + 2 <= last4 {
+            while first4 + 2 <= last4
+                && !Self::is_tmem_poisoned(&poison, first4)
+                && !Self::is_tmem_poisoned(&poison, first4 + 1)
+            {
                 let eq = unsafe {
                     let a = v128_load(tm4.as_ptr().add(first4).cast::<v128>());
                     let b = v128_load(wtm4.as_ptr().add(first4).cast::<v128>());
@@ -1743,7 +1879,10 @@ impl RdpHostQueue {
                 }
                 first4 += 2;
             }
-            while last4 >= first4 + 2 {
+            while last4 >= first4 + 2
+                && !Self::is_tmem_poisoned(&poison, last4 - 2)
+                && !Self::is_tmem_poisoned(&poison, last4 - 1)
+            {
                 let eq = unsafe {
                     let a = v128_load(tm4.as_ptr().add(last4 - 2).cast::<v128>());
                     let b = v128_load(wtm4.as_ptr().add(last4 - 2).cast::<v128>());
@@ -1755,10 +1894,13 @@ impl RdpHostQueue {
                 last4 -= 2;
             }
         }
-        while first4 < last4 && tm4[first4] == wtm4[first4] {
+        while first4 < last4 && !Self::is_tmem_poisoned(&poison, first4) && tm4[first4] == wtm4[first4] {
             first4 += 1;
         }
-        while last4 > first4 && tm4[last4 - 1] == wtm4[last4 - 1] {
+        while last4 > first4
+            && !Self::is_tmem_poisoned(&poison, last4 - 1)
+            && tm4[last4 - 1] == wtm4[last4 - 1]
+        {
             last4 -= 1;
         }
         let new_sz = rdp.tile_sizes[tile];
@@ -1767,11 +1909,17 @@ impl RdpHostQueue {
             let mut split_gap = None;
             if first4 < 256 && last4 > 256 {
                 let mut lo_end = 256usize;
-                while lo_end > first4 && tm4[lo_end - 1] == wtm4[lo_end - 1] {
+                while lo_end > first4
+                    && !Self::is_tmem_poisoned(&poison, lo_end - 1)
+                    && tm4[lo_end - 1] == wtm4[lo_end - 1]
+                {
                     lo_end -= 1;
                 }
                 let mut hi_start = 256usize;
-                while hi_start < last4 && tm4[hi_start] == wtm4[hi_start] {
+                while hi_start < last4
+                    && !Self::is_tmem_poisoned(&poison, hi_start)
+                    && tm4[hi_start] == wtm4[hi_start]
+                {
                     hi_start += 1;
                 }
                 if hi_start.saturating_sub(lo_end) >= 8 {
@@ -1781,6 +1929,8 @@ impl RdpHostQueue {
             if let Some((lo_end, hi_start)) = split_gap {
                 wtm4[first4..lo_end].copy_from_slice(&tm4[first4..lo_end]);
                 wtm4[hi_start..last4].copy_from_slice(&tm4[hi_start..last4]);
+                Self::clear_tmem_poison(&mut self.worker_tmem_poison, first4, lo_end);
+                Self::clear_tmem_poison(&mut self.worker_tmem_poison, hi_start, last4);
                 let lo_words = lo_end - first4;
                 let hi_words = last4 - hi_start;
                 self.cmds.reserve(4 + lo_words + hi_words);
@@ -1803,6 +1953,7 @@ impl RdpHostQueue {
             } else {
                 if first4 < last4 {
                     wtm4[first4..last4].copy_from_slice(&tm4[first4..last4]);
+                    Self::clear_tmem_poison(&mut self.worker_tmem_poison, first4, last4);
                 }
                 let first = first4 * 4;
                 let count = (last4 - first4) * 4;
@@ -1823,7 +1974,10 @@ impl RdpHostQueue {
             }
         }
         if self.gpu_mode {
-            if let Some(pkt) = self.try_build_closed_fb_to_tmem_hint(rdp, op, w0, w1) {
+            if let Some((pkt, _tile, off_u16, span_u16)) =
+                self.try_build_closed_fb_to_tmem_hint(rdp, op, w0, w1)
+            {
+                Self::poison_tmem_span(&mut self.worker_tmem_poison, off_u16, span_u16);
                 self.cmds.extend_from_slice(&pkt);
             }
         }
@@ -2265,26 +2419,52 @@ impl RdpHostQueue {
                     let ci0 = (rdp.color_image >> 32) as u32;
                     let ci_batchable =
                         ((ci0 >> 19) & 3) == 2 && ((ci0 >> 21) & 7) == 0 && ((ci0 & 1023) + 1) >= 256;
-                    if self.gpu_mode && ci_batchable {
-                        if let Some(pkt) = self.try_build_closed_fb_to_tmem_hint(rdp, op, w0, w1) {
-                            self.pending_fb_tmem.extend_from_slice(&pkt);
-                            return Ok(true);
+                    if self.gpu_mode {
+                        if ci_batchable {
+                            if let Some((pkt, tile, off_u16, span_u16)) =
+                                self.try_build_closed_fb_to_tmem_hint(rdp, op, w0, w1)
+                            {
+                                if self.pending_fb_tmem.len() + FB_TO_TMEM_WORDS
+                                    > MAX_PENDING_FB_TMEM_WORDS
+                                {
+                                    self.clear_pending_fb_tmem();
+                                }
+                                Self::poison_tmem_span(
+                                    &mut self.pending_tmem_poison,
+                                    off_u16,
+                                    span_u16,
+                                );
+                                self.pending_fb_tmem_tiles |= 1u8 << tile;
+                                self.pending_fb_tmem.extend_from_slice(&pkt);
+                                return Ok(true);
+                            }
                         }
                         if !self.pending_fb_tmem.is_empty() && first4 < last4 {
-                            // Preserve chronological order on GPU when a host TMEM load follows
-                            // a pending closed-target R2T hint.
-                            let tile = ((w1 >> 24) & 7) as usize;
-                            let new_sz = rdp.tile_sizes[tile];
-                            let (tm4, _) = rdp.tmem.as_chunks::<4>();
-                            let first = first4 * 4;
-                            let count = (last4 - first4) * 4;
-                            let hdr = (PKT_TMEM_PATCH << 62)
-                                | ((tile as u64) << 56)
-                                | ((first as u64) << 16)
-                                | (count as u64);
-                            self.pending_fb_tmem.push(hdr);
-                            self.pending_fb_tmem.push(new_sz);
-                            push_tmem_packed(&mut self.pending_fb_tmem, &tm4[first4..last4]);
+                            let patch_words = 2 + (last4 - first4);
+                            if self.pending_fb_tmem.len() + patch_words > MAX_PENDING_FB_TMEM_WORDS {
+                                self.clear_pending_fb_tmem();
+                            } else {
+                                // Preserve chronological order on GPU when a host TMEM load follows
+                                // a pending closed-target R2T hint.
+                                let tile = ((w1 >> 24) & 7) as usize;
+                                let new_sz = rdp.tile_sizes[tile];
+                                let (tm4, _) = rdp.tmem.as_chunks::<4>();
+                                let first = first4 * 4;
+                                let count = (last4 - first4) * 4;
+                                let hdr = (PKT_TMEM_PATCH << 62)
+                                    | ((tile as u64) << 56)
+                                    | ((first as u64) << 16)
+                                    | (count as u64);
+                                self.pending_fb_tmem.push(hdr);
+                                self.pending_fb_tmem.push(new_sz);
+                                push_tmem_packed(&mut self.pending_fb_tmem, &tm4[first4..last4]);
+                                Self::clear_tmem_poison(
+                                    &mut self.pending_tmem_poison,
+                                    first4,
+                                    last4,
+                                );
+                                self.pending_fb_tmem_tiles |= 1u8 << tile;
+                            }
                         }
                     }
                     Ok(true)
@@ -2352,7 +2532,7 @@ impl RdpHostQueue {
                 return Ok(false);
             }
             if !self.pending_fb_tmem.is_empty() {
-                self.pending_fb_tmem.clear();
+                self.clear_pending_fb_tmem();
                 self.worker_tmem_valid = false;
             }
             Self::exec_sync_on_host(rdp, ram, cmd, out)?;
@@ -2426,7 +2606,7 @@ impl RdpHostQueue {
         // so WebGL2 clears its FBO color/depth buffers without writing RDRAM.
         if empty || self.no_new_batch || (!self.gpu_mode && op == 0x36 && cycle == 3) {
             if !empty && !self.pending_fb_tmem.is_empty() {
-                self.pending_fb_tmem.clear();
+                self.clear_pending_fb_tmem();
                 self.worker_tmem_valid = false;
             }
             Self::exec_sync_on_host(rdp, ram, cmd, out)?;
@@ -2447,7 +2627,7 @@ impl RdpHostQueue {
             && (last_line as u32) < MAX_BATCH_ROWS;
         if !batchable {
             if !self.pending_fb_tmem.is_empty() {
-                self.pending_fb_tmem.clear();
+                self.clear_pending_fb_tmem();
                 self.worker_tmem_valid = false;
             }
             Self::exec_sync_on_host(rdp, ram, cmd, out)?;
@@ -2500,7 +2680,7 @@ impl RdpHostQueue {
             || (fb_w as usize) * batch_rows > MAX_BATCH_PIXELS
         {
             if !self.pending_fb_tmem.is_empty() {
-                self.pending_fb_tmem.clear();
+                self.clear_pending_fb_tmem();
                 self.worker_tmem_valid = false;
             }
             Self::exec_sync_on_host(rdp, ram, cmd, out)?;
@@ -2569,6 +2749,7 @@ impl RdpHostQueue {
         self.worker_tile_sizes = rdp.tile_sizes;
         if include_tmem {
             *self.worker_tmem = *rdp.tmem;
+            self.worker_tmem_poison = [0u64; 8];
             let (tm4, _) = rdp.tmem.as_chunks::<4>();
             push_tmem_packed(&mut self.cmds, tm4);
             self.worker_tmem_valid = true;
@@ -2577,9 +2758,24 @@ impl RdpHostQueue {
             && op == 0x36
             && cycle == 3
             && (c_base == z_base || self.is_gpu_known_z(c_base));
+        self.pending_prefix_words = (0, 0);
         if self.gpu_mode && !self.pending_fb_tmem.is_empty() {
+            let prefix_start = self.cmds.len();
             self.cmds.extend_from_slice(&self.pending_fb_tmem);
-            self.pending_fb_tmem.clear();
+            // Restore current canonical `tile_sizes` on GPU for any tile touched while inactive
+            // (in case `Set_Tile_Size` ran between the queued load and this first draw).
+            let mut touched = self.pending_fb_tmem_tiles;
+            while touched != 0 {
+                let t = touched.trailing_zeros() as usize;
+                touched &= touched - 1;
+                self.cmds.push((PKT_TMEM_PATCH << 62) | ((t as u64) << 56));
+                self.cmds.push(rdp.tile_sizes[t]);
+            }
+            self.pending_prefix_words = (prefix_start, self.cmds.len());
+            for k in 0..8 {
+                self.worker_tmem_poison[k] |= self.pending_tmem_poison[k];
+            }
+            self.clear_pending_fb_tmem();
         }
 
         // Queue this draw command.
