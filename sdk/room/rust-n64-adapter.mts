@@ -90,6 +90,9 @@ export interface RustN64WasmExports {
   oc_cpu_jit_buf_ptr?(m: number): number;
   oc_cpu_jit_attach?(m: number, tableIdx: number): number;
   oc_rdp_gpu_enable?(m: number, enabled: number): number;
+  oc_rdp_gpu_poll_invalidated?(m: number): number;
+  oc_rdp_materialize_shadows?(m: number): void;
+  oc_rdp_reset_worker_tmem?(m: number): void;
   oc_rdp_replay_on_host?(m: number): number;
   oc_set_skip_vi?(m: number, skip: number): void;
   oc_vi_scan_now?(m: number): void;
@@ -1396,6 +1399,13 @@ export async function openRustN64Machine(options: RustN64OpenOptions): Promise<R
         };
       }
       const tP0 = perfNow();
+      if (exports.oc_rdp_gpu_poll_invalidated) {
+        for (;;) {
+          const invBase = exports.oc_rdp_gpu_poll_invalidated(handle) >>> 0;
+          if (invBase === 0xffff_ffff) break;
+          gpuRenderer.invalidateSurface(invBase, 0, false);
+        }
+      }
       if (gpuRenderer.presentFboIfFresh(vi)) {
         const dtP = perfNow() - tP0;
         lastStepGpuMs += dtP;
@@ -1708,8 +1718,9 @@ export async function openRustN64Machine(options: RustN64OpenOptions): Promise<R
         if (f > target) saveSnapshotAt(f);
         if (gpuRenderer && gpuReplayFrom > target && f === gpuReplayFrom) {
           // Force a full TMEM resync when GPU submission resumes after skipped replay frames
-          // so incremental `PKT_TMEM_PATCH` packets never patch stale GPU TMEM.
-          exports.oc_rdp_gpu_enable?.(handle, 1);
+          // so incremental `PKT_TMEM_PATCH` packets never patch stale GPU TMEM (without
+          // discarding restored GPU shadows).
+          exports.oc_rdp_reset_worker_tmem?.(handle);
         }
         executeSingleFrame(f, true, f < gpuReplayFrom);
         replayFrames++;

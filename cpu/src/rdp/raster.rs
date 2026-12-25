@@ -488,14 +488,23 @@ impl Ctx {
             self.convert_one = false;
         }
         // When cycle 0 only references texel1 inside `(a - b) * lod_frac` and cycle 1
-        // never reads cycle 0's texel1 (which cycle 1 sees as selector 1), sampling
-        // tile1 is provably dead whenever `lod_frac == 0`.
+        // never reads cycle 0's texel1 (which cycle 1 sees as selector 1 / alpha selector 8),
+        // sampling tile1 is provably dead whenever `lod_frac == 0`.
         if self.multi_cycle && self.uses_texel1 && !self.uses_pipelined_texel1 && !self.convert_one {
             let c0 = self.comb[0];
             let c1 = self.comb[1];
-            let rgb0_ok = c0[3] != 2 && ((c0[0] != 2 && c0[1] != 2 && c0[2] != 2) || c0[2] == 13);
+            let rgb0_ok = c0[3] != 2
+                && ((c0[0] != 2 && c0[1] != 2 && c0[2] != 2 && c0[2] != 9) || c0[2] == 13);
             let a0_ok = c0[7] != 2 && ((c0[4] != 2 && c0[5] != 2 && c0[6] != 2) || c0[6] == 0);
-            let cyc1_no_t1 = c1.iter().all(|&sel| sel != 1);
+            let cyc1_no_t1 = c1[0] != 1
+                && c1[1] != 1
+                && c1[2] != 1
+                && c1[2] != 8
+                && c1[3] != 1
+                && c1[4] != 1
+                && c1[5] != 1
+                && c1[6] != 1
+                && c1[7] != 1;
             self.texel1_only_when_lod_nonzero = rgb0_ok && a0_ok && cyc1_no_t1;
         }
     }
@@ -1782,6 +1791,92 @@ fn draw(
     let need_mem_color = cache.need_mem_color;
     let read_color_for_z = cache.read_color_for_z;
     let fast_kernel = cache.fast_kernel;
+
+    // Fast deterministic Z-only materialization path for CPU Z-buffer reads in GPU mode:
+    // executes Z-clears (`ctx.fill` on `z_only_base`) and Z-updating primitives into
+    // `z_only_base` only, never mutating color RDRAM. Opaque primitives skip all
+    // color/texture/combiner work; alpha-tested / `cvg_times_alpha` primitives evaluate exact
+    // `shade_pixel_with` so cutout depth writes match software RDP.
+    if s.scratch.z_only {
+        let z_target = s.scratch.z_only_base;
+        let c_base_addr = (s.color_image as u32) & 0x00ff_ffff;
+        let z_base_addr = s.mask_image & 0x00ff_ffff;
+        if ctx.fill {
+            if c_base_addr != z_target {
+                return Ok(());
+            }
+        } else {
+            if !ctx.z_update || z_base_addr != z_target || ctx.copy {
+                return Ok(());
+            }
+            let need_alpha = ctx.alpha_test || ctx.cvg_times_alpha;
+            let tmem = &*s.tmem;
+            let hidden = &mut s.hidden;
+            for y in first_band_y..=last_line {
+                let sp = span(&setup, &attr, &sc, y);
+                if !sp.valid {
+                    continue;
+                }
+                let x0 = sp.start_x.max(0);
+                let x1 = sp.end_x.min(fb.width as i32 - 1);
+                if x1 < x0 {
+                    continue;
+                }
+                let next_sp = if need_alpha && ctx.uses_pipelined_texel1 {
+                    Some(span(&setup, &attr, &sc, y + 1))
+                } else {
+                    None
+                };
+                let d_row = fb.depth_index.wrapping_add(fb.width * y as u32) as usize;
+                let max_left = sp.xleft[0].max(sp.xleft[1]).max(sp.xleft[2]).max(sp.xleft[3]);
+                let min_right = sp.xright[0].min(sp.xright[1]).min(sp.xright[2]).min(sp.xright[3]);
+                let inner_x0 = ((u32::from(max_left) + 7) >> 3) as i32;
+                let inner_x1 = if min_right > 6 { ((u32::from(min_right) - 7) >> 3) as i32 } else { -1 };
+                for x in x0..=x1 {
+                    let is_interior = x >= inner_x0 && x <= inner_x1;
+                    let (cov_mask, mut cov_count) = if is_interior {
+                        (0xffu32, 8)
+                    } else {
+                        let m = compute_coverage(&sp.xleft, &sp.xright, x);
+                        if !ctx.aa {
+                            if (m & 1) == 0 {
+                                continue;
+                            }
+                            (0xffu32, 8)
+                        } else {
+                            if m == 0 {
+                                continue;
+                            }
+                            (m, m.count_ones() as i32)
+                        }
+                    };
+                    let z = compute_z(&sp, &attr, x - sp.base_x, cov_mask, is_interior);
+                    if need_alpha {
+                        let Some(shaded) = shade_pixel_with(
+                            ctx,
+                            tmem,
+                            &setup,
+                            &attr,
+                            &sp,
+                            next_sp.as_ref(),
+                            x,
+                            y,
+                            prim_index,
+                            cov_mask,
+                            cov_count,
+                            is_interior,
+                            z,
+                        ) else {
+                            continue;
+                        };
+                        cov_count = shaded.coverage;
+                    }
+                    pixel::z_only_test_write(ctx, hidden, ram, d_row + x as usize, z, cov_count, dirty);
+                }
+            }
+            return Ok(());
+        }
+    }
 
     let flip = setup.flags & FLIP != 0;
     let mut px = Px::default();
@@ -8867,5 +8962,56 @@ mod tests {
         };
         let meta = stepper.compute_batch(2, 0, false, true, &mut scratch);
         assert!(meta.first_t0 < 8);
+    }
+
+    #[test]
+    fn two_cycle_texel1_alpha_samples_tile1_when_lod_zero() {
+        // 2-cycle outlined-glyph combiner referencing TEXEL1_ALPHA (c0[2]=9) in cycle 0
+        // and TEXEL0_ALPHA (c1[2]=8) in cycle 1 with tex_lod=false (lod_frac=0):
+        // tile 1 MUST be sampled even when lod_frac == 0.
+        let mut s = RdpState::new();
+        s.color_image = (0x3fu64 << 56) | (2u64 << 51) | (63u64 << 32); // RGBA5551, w=64, addr=0
+        s.scissor = (0x2du64 << 56) | ((64 * 4) << 12) | (64 * 4);
+        // 2-cycle (cycle=1), bi_lerp0=1 (bit 43), bi_lerp1=1 (bit 42), force_blend=0, no Z
+        s.other_modes = (0x2fu64 << 56) | (1u64 << 52) | (1u64 << 43) | (1u64 << 42);
+        // Tile 0 at TMEM 0: IA16 (fmt=3, size=2) with pixel = 0x00FF (intensity=0, alpha=255)
+        // Tile 1 at TMEM 8: IA16 (fmt=3, size=2) with pixel = 0xFFFF (intensity=255, alpha=255)
+        s.tiles[0] = (0x35u64 << 56) | (3u64 << 53) | (2u64 << 51) | (1u64 << 41);
+        s.tiles[1] = (0x35u64 << 56) | (3u64 << 53) | (2u64 << 51) | (1u64 << 41) | (1u64 << 32);
+        s.tile_sizes[0] = crate::rdp::sizes_of(0, ((7 * 4) << 12) | (7 * 4));
+        s.tile_sizes[1] = crate::rdp::sizes_of(0, ((7 * 4) << 12) | (7 * 4));
+        {
+            let tm = std::sync::Arc::make_mut(&mut s.tmem);
+            for w in &mut tm[0..4] {
+                *w = 0x00FF;
+            }
+            for w in &mut tm[4..8] {
+                *w = 0xFFFF;
+            }
+        }
+        // Cycle 0: color = (PRIM - ENV) * TEXEL1_ALPHA + ENV (a=3, b=5, c=9, d=5), alpha = TEXEL0 (d=1)
+        // Cycle 1: color = (0 - 0) * 0 + COMBINED (a=15, b=15, c=31, d=0), alpha = COMBINED (d=0)
+        // PRIM = green (0x00FF00FF), ENV = red (0xFF0000FF) -> with tile1 alpha=255, output MUST be green!
+        s.prim = 0x00FF_00FF;
+        s.env = 0xFF00_00FF;
+        let comb_hi: u32 = (3 << 20) | (9 << 15) | (7 << 12) | (7 << 9) | (15 << 5) | 31;
+        let comb_lo: u32 = (5 << 28) | (5 << 15) | (7 << 12) | (1 << 9) | (15 << 24) | (0 << 6) | 0;
+        s.combine = (0x3cu64 << 56) | (u64::from(comb_hi) << 32) | u64::from(comb_lo);
+
+        let mut ram = vec![0u8; 64 * 64 * 2];
+        let mut dirty = Dirty::default();
+        let mut scratch = SpanScratch::new();
+        let rect = [
+            ((16 * 4) << 12) | (16 * 4),
+            (4 * 4) << 12 | (4 * 4),
+            0,
+            0,
+        ];
+        texture_rectangle(&mut s, &mut ram, rect, false, &mut dirty, &mut scratch).unwrap();
+        let px_off = (8 * 64 + 8) * 2;
+        let px = u16::from_be_bytes([ram[px_off], ram[px_off + 1]]);
+        let r5 = (px >> 11) & 31;
+        let g5 = (px >> 6) & 31;
+        assert!(g5 >= 28 && r5 <= 2, "expected green from tile1 TEXEL1_ALPHA, got r5={r5} g5={g5} (px=0x{px:04x})");
     }
 }
