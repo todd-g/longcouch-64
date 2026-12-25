@@ -78,6 +78,10 @@ pub(crate) struct DirtyPages {
     /// from `words` by `sync_hash`. Allows `sync_hash` to clear `words` so unchanged pages are
     /// never re-hashed across frames, while keeping incremental snapshot capture 100% exact.
     snap_dirty: [Cell<u64>; MAX_DIRTY_WORDS],
+    /// Pages written by CPU/DMA/SW-RDP since the last GPU color target cleared its range
+    /// (`clear_gpu_written_range`), accumulating bits drained from `words` so GPU FBOs can
+    /// detect host RDRAM overwrites (e.g. CPU blanking or 2D splash draws) at zero store cost.
+    gpu_written: [Cell<u64>; MAX_DIRTY_WORDS],
     /// Cached per-page 64-bit hashes for `Machine::sync_digest`, refreshed lazily for dirty pages only.
     digest_hashes: Box<[Cell<u64>]>,
     /// Bounded ring of recent incremental `(from_epoch, to_epoch, dirty_words)` transitions for
@@ -110,6 +114,7 @@ impl DirtyPages {
             jit_word_masks: RefCell::new(Vec::new()),
             digest_dirty: std::array::from_fn(|_| Cell::new(u64::MAX)),
             snap_dirty: std::array::from_fn(|_| Cell::new(0)),
+            gpu_written: std::array::from_fn(|_| Cell::new(0)),
             digest_hashes: vec![Cell::new(0); pages].into_boxed_slice(),
             history: Box::new(RefCell::new(DirtyHistory::new())),
             word_count,
@@ -172,6 +177,7 @@ impl DirtyPages {
         for i in 0..self.word_count {
             self.words[i].set(0);
             self.snap_dirty[i].set(0);
+            self.gpu_written[i].set(0);
             let m = changed_mask[i];
             if m != 0 {
                 self.digest_dirty[i].set(self.digest_dirty[i].get() | m);
@@ -212,6 +218,7 @@ impl DirtyPages {
             if w != 0 {
                 any_words_cleared = true;
                 self.snap_dirty[wi].set(self.snap_dirty[wi].get() | w);
+                self.gpu_written[wi].set(self.gpu_written[wi].get() | w);
             }
             let mut mask = self.digest_dirty[wi].replace(0) | w;
             while mask != 0 {
@@ -481,6 +488,7 @@ impl DirtyPages {
         for i in 0..self.word_count {
             self.words[i].set(0);
             self.snap_dirty[i].set(0);
+            self.gpu_written[i].set(0);
             self.code_clean[i].set(0);
             self.digest_dirty[i].set(u64::MAX);
         }
@@ -496,6 +504,7 @@ impl DirtyPages {
                 let w = self.words[i].replace(0);
                 if w != 0 {
                     self.digest_dirty[i].set(self.digest_dirty[i].get() | w);
+                    self.gpu_written[i].set(self.gpu_written[i].get() | w);
                 }
                 self.snap_dirty[i].set(0);
             }
@@ -504,6 +513,125 @@ impl DirtyPages {
         } else {
             self.epoch.set(0);
         }
+    }
+
+    /// Record RDRAM pages modified by read-only GPU shadow materialization.
+    /// Updates `digest_dirty`, `snap_dirty`, `code_clean`, and `jit_watched` without marking
+    /// `words` or `gpu_written` so presentation never mistakes shadow replay for a CPU overwrite.
+    #[inline]
+    pub(crate) fn mark_shadow_range(&self, start: usize, len: usize) {
+        if len == 0 {
+            return;
+        }
+        let end_incl = start + len - 1;
+        let first = start >> 12;
+        let last = end_incl >> 12;
+        for page in first..=last {
+            let idx = (page >> 6) & (MAX_DIRTY_WORDS - 1);
+            let mask = 1u64 << (page & 63);
+            self.digest_dirty[idx].set(self.digest_dirty[idx].get() | mask);
+            self.snap_dirty[idx].set(self.snap_dirty[idx].get() | mask);
+            if (self.jit_watched[idx].get() & mask) != 0 {
+                let page_base = page << 12;
+                let lo_b = if page == first { start - page_base } else { 0 };
+                let hi_b = if page == last { end_incl - page_base } else { 4095 };
+                if self.jit_range_hit(page, lo_b, hi_b) {
+                    self.bump_jit_epoch();
+                }
+            }
+            let cc = &self.code_clean[idx];
+            let v = cc.get();
+            if (v & mask) != 0 {
+                cc.set(v & !mask);
+                self.bump_code_epoch();
+            }
+        }
+    }
+
+    /// Clear `gpu_written` (and drain `words` into `digest_dirty`/`snap_dirty`) for all 4 KiB
+    /// pages strictly interior to `[start, end)` on a full GPU overwrite. Strictly interior
+    /// bounds avoid clearing or reading shared boundary pages owned by adjacent memory (e.g.
+    /// OS low memory or adjacent framebuffers); byte-exact boundary writes are caught by
+    /// `RdpHostQueue::invalidate_gpu_fb_range`.
+    pub(crate) fn clear_gpu_written_range(&self, start: usize, end: usize) {
+        if start >= end {
+            return;
+        }
+        let first = start.saturating_add(PAGE - 1) >> 12;
+        let last_excl = (end >> 12).min(self.word_count * 64);
+        if first >= last_excl {
+            return;
+        }
+        let mut cleared_words = false;
+        let mut p = first;
+        while p < last_excl {
+            let wi = p >> 6;
+            let lo = p & 63;
+            let end_in_word = ((wi + 1) * 64).min(last_excl);
+            let width = end_in_word - p;
+            let mask = if width == 64 {
+                u64::MAX
+            } else {
+                ((1u64 << width) - 1) << lo
+            };
+            let w = self.words[wi].get();
+            let hit = w & mask;
+            if hit != 0 {
+                self.words[wi].set(w & !mask);
+                self.digest_dirty[wi].set(self.digest_dirty[wi].get() | hit);
+                self.snap_dirty[wi].set(self.snap_dirty[wi].get() | hit);
+                cleared_words = true;
+            }
+            let gw = self.gpu_written[wi].get();
+            if (gw & mask) != 0 {
+                self.gpu_written[wi].set(gw & !mask);
+            }
+            p = end_in_word;
+        }
+        if cleared_words {
+            self.bump_safe_store_gen();
+        }
+    }
+
+    /// Returns `true` if a single 4 KiB page `page` was written by CPU/DMA/SW-RDP.
+    #[inline]
+    pub(crate) fn is_gpu_written_page(&self, page: usize) -> bool {
+        let wi = page >> 6;
+        if wi >= self.word_count {
+            return false;
+        }
+        let bit = 1u64 << (page & 63);
+        ((self.words[wi].get() | self.gpu_written[wi].get()) & bit) != 0
+    }
+
+    /// Returns `true` if any 4 KiB page strictly interior to `[start, end)` was written by
+    /// CPU/DMA/SW-RDP since the last `clear_gpu_written_range` for that range.
+    pub(crate) fn any_gpu_written_in_range(&self, start: usize, end: usize) -> bool {
+        if start >= end {
+            return false;
+        }
+        let first = start.saturating_add(PAGE - 1) >> 12;
+        let last_excl = (end >> 12).min(self.word_count * 64);
+        if first >= last_excl {
+            return false;
+        }
+        let mut p = first;
+        while p < last_excl {
+            let wi = p >> 6;
+            let lo = p & 63;
+            let end_in_word = ((wi + 1) * 64).min(last_excl);
+            let width = end_in_word - p;
+            let mask = if width == 64 {
+                u64::MAX
+            } else {
+                ((1u64 << width) - 1) << lo
+            };
+            if ((self.words[wi].get() | self.gpu_written[wi].get()) & mask) != 0 {
+                return true;
+            }
+            p = end_in_word;
+        }
+        false
     }
 }
 
@@ -1315,6 +1443,7 @@ impl Pages {
                     let w = dirty.words[i].replace(0);
                     if w != 0 {
                         dirty.digest_dirty[i].set(dirty.digest_dirty[i].get() | w);
+                        dirty.gpu_written[i].set(dirty.gpu_written[i].get() | w);
                     }
                     let bits = w | dirty.snap_dirty[i].replace(0);
                     words[i] = bits;
@@ -1547,6 +1676,24 @@ pub struct PageDigest {
 
 impl PageSnapshot {
     pub fn begin_digest(&self) -> PageDigest {
+        if let (Some(gq), Some(rdp_box)) =
+            (self.state.gpu_shadows.as_ref(), self.state.rdp.as_deref())
+        {
+            if gq.has_deferred_state() {
+                let mut tmp_ram = vec![0u8; self.state.ram.bytes()];
+                self.state.ram.restore_into(&mut tmp_ram);
+                let mut tmp_rdp = rdp_box.clone();
+                gq.project_into(&mut tmp_rdp, &mut tmp_ram);
+                let hash = self.state.digest_header_with_rdp(Some(&tmp_rdp));
+                return PageDigest {
+                    hash,
+                    source: DigestSource::Dense {
+                        raw: DenseRam::copy_from(&tmp_ram),
+                        offset: 0,
+                    },
+                };
+            }
+        }
         let source = match &self.state.ram {
             Pages::Sparse(v) => DigestSource::Sparse(v.clone().into_iter()),
             Pages::Dense(raw) => DigestSource::Dense {

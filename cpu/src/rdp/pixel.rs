@@ -1656,6 +1656,50 @@ fn depth_test(
     }
 }
 
+/// Bit-exact Z-only depth test and 16-bit compressed Z writeback used by deterministic
+/// GPU Z-shadow materialization (`RdpScratch::z_only`). Never reads or writes color RDRAM.
+#[inline(always)]
+pub(super) fn z_only_test_write(
+    c: &Ctx,
+    hidden: &mut Hidden,
+    ram: &mut [u8],
+    d_idx: usize,
+    z: i32,
+    mut coverage: i32,
+    dirty: &mut Dirty,
+) {
+    let at = d_idx.wrapping_mul(2);
+    if at + 2 > ram.len() {
+        return;
+    }
+    let word = u16::from_be_bytes([ram[at], ram[at + 1]]) as i32;
+    let h = i32::from(hidden.get(d_idx));
+    let cur_depth = (word >> 2) & 0x3fff;
+    let cur_dz = ((word & 3) << 2) | (h & 3);
+    let out = depth_test(
+        z,
+        c.dz,
+        c.dz_compressed,
+        cur_depth,
+        cur_dz,
+        &mut coverage,
+        7,
+        c.z_compare,
+        c.z_mode,
+        c.force_blend,
+        c.aa,
+    );
+    if !out.pass {
+        return;
+    }
+    let zc = z_compress(z);
+    let dzc = c.dz_compressed & 0xf;
+    let new_word = (((zc & 0x3fff) << 2) | ((dzc >> 2) & 3)) as u16;
+    ram[at..at + 2].copy_from_slice(&new_word.to_be_bytes());
+    hidden.set(d_idx, (dzc & 3) as u8);
+    dirty.mark(at, 2);
+}
+
 /// blender.h `blender`, one cycle (inlined SIMD fast path for `blend_rgba5551_pack`).
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
