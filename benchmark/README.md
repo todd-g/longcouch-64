@@ -1,6 +1,6 @@
 # Four-player benchmarks
 
-For LC64 versus Long Couch’s previous browser engine and Kaillera Next, see [four-player gameplay and late inputs](GAMEPLAY.md).
+For LC64 versus Long Couch’s previous browser engine, Kaillera Next and other browser emulators on Mac and phones, see [four-player gameplay and late inputs](GAMEPLAY.md).
 
 The two reproducible tests below use the included [Three Frames Late race](../sunset/four.c). The browser test asks whether four independent copies recover from late steering. The native test asks how long three CPU interpreters take to run the same game logic and draw the same pixels.
 
