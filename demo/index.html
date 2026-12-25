@@ -8,16 +8,16 @@
 *{box-sizing:border-box}
 [hidden]{display:none!important}
 body{margin:auto;width:min(640px,94vw,calc(122vh - 280px));min-width:min(94vw,350px);padding:clamp(10px,3vh,32px) 0;color:#182c28;background:#f4f2e9;font:15px/1.45 system-ui,sans-serif}
-header,nav,footer,#pad{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+header,nav,footer{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 header,footer{justify-content:space-between}
 h1{margin:0;font-size:clamp(21px,4vw,27px);letter-spacing:-1px}
 b{color:#be422a}
 button{font:inherit;font-weight:600;font-size:14px;border:1px solid #bbbeb2;background:#fffdf6;color:inherit;padding:9px 13px;border-radius:8px;cursor:pointer}
 button:hover{border-color:#20483e}
-button:active,button.held{transform:translateY(1px);background:#d4e8d8}
+header button:active,nav button:active{transform:translateY(1px);background:#d4e8d8}
 button:disabled{opacity:.55}
-#change,#pad button:last-child{background:#17483f;color:white;border-color:#17483f}
-#change:hover,#pad button.held:last-child{background:#226e58}
+#change{background:#17483f;color:white;border-color:#17483f}
+#change:hover{background:#226e58}
 /* @ref LLP 0004#d10 — the N64 scanout can have non-square samples. */
 canvas{display:block;position:absolute;inset:0;width:100%;height:100%;object-fit:fill;image-rendering:pixelated}
 section{box-sizing:content-box;aspect-ratio:4/3;position:relative;overflow:hidden;background:#18132e;border:6px solid #162b26;border-radius:12px;margin:14px 0}
@@ -29,9 +29,77 @@ section{box-sizing:content-box;aspect-ratio:4/3;position:relative;overflow:hidde
 #formats{position:absolute;top:calc(50% + clamp(55px,8vw,72px));color:#d2e7d9;font:14px ui-monospace,monospace;letter-spacing:.05em}
 #layout{margin-left:6px;font:inherit;padding:5px;border-radius:6px;background:#fffdf6;color:inherit}
 nav{gap:6px}nav button{flex:1;white-space:nowrap;padding:8px}
-#pad{margin:12px 0;flex-wrap:nowrap}
-#pad button{font-size:18px;flex:1;touch-action:none;user-select:none;-webkit-user-select:none}
-#pad button:last-child{flex:1.5}
+/* @ref LLP 0005#d4 — the shell stretches, while the controls keep their proportions. */
+#pad{position:relative;container-type:inline-size;max-width:560px;height:216px;margin:16px auto;
+  touch-action:none;user-select:none;-webkit-user-select:none;-webkit-touch-callout:none;transition:opacity .15s}
+#pad.paused{opacity:.55;filter:saturate(.65)}
+#pad.paused button,#pad.paused #stick{cursor:default}
+.shell{width:100%;height:100%;filter:drop-shadow(0 4px 3px #372e1c25)}
+#pad button,#stick{position:absolute;left:50%;top:50%;translate:-50% -50%;touch-action:none;
+  -webkit-tap-highlight-color:transparent;display:flex;align-items:center;justify-content:center}
+#pad button{--face:#515654;--edge:#2d312f;flex-direction:column;gap:2px;padding:0;border:0;border-radius:50%;
+  width:46px;aspect-ratio:1;color:white;font:800 17px/1 system-ui,sans-serif;
+  background:linear-gradient(#ffffff0c,transparent 65%),var(--face);
+  box-shadow:inset 0 1px 1px #ffffff80,0 2px 0 var(--edge),0 1px 0 3px #aaa99e,0 2px 0 4px #fff9}
+#pad button:hover{outline:1px solid #182c2870}
+#pad button.held{transform:translateY(2px);filter:brightness(.8);
+  box-shadow:inset 0 2px 5px #0007,0 0 0 2px var(--edge)}
+#pad button:focus-visible{z-index:1;outline:3px solid #17483f;outline-offset:4px}
+#pad kbd{font:700 11px/14px system-ui,sans-serif;min-width:15px;text-align:center;
+  background:#fffdf6;color:#182c28;border-radius:3px;padding:0 3px;box-shadow:0 1px 1px #0003}
+#pad .shoulder,#pad .trigger{flex-direction:row;gap:7px;aspect-ratio:auto;width:21%;height:30px;top:18px;
+  border-radius:18px 18px 9px 9px;font-size:15px}
+#pad .left{left:18%}
+#pad .right{left:82%}
+#pad .trigger{top:190px;width:68px;border-radius:9px 9px 17px 17px}
+#pad .start{--face:#be422a;--edge:#802411;top:41px;width:46px;font-size:11px}
+#pad .start kbd{font-size:10px;line-height:13px}
+#pad .a{--face:#1d52b0;--edge:#0c347b;top:122px;left:69%;width:56px;z-index:1}
+#pad .a kbd{font-size:10px;line-height:13px}
+#pad .b{--face:#1b7343;--edge:#104529;top:76px;left:62%}
+.cluster{position:absolute;translate:-50% -50%;width:clamp(92px,20cqw,106px);aspect-ratio:1;
+  display:grid;place-items:center;left:18%;top:95px;border-radius:50%;background:#d1cec2;
+  box-shadow:inset 0 2px 4px #423c2a40,0 1px 1px #fff;pointer-events:none}
+.cluster button{pointer-events:auto}
+.dpad:before,.dpad:after{content:"";width:34%;height:94%;background:#343937;border-radius:6px;
+  position:absolute;box-shadow:0 2px 1px #171a18}
+.dpad:after{rotate:90deg;box-shadow:2px 0 1px #171a18}
+.dpad span{width:19%;aspect-ratio:1;z-index:1;border-radius:50%;background:#303431;box-shadow:inset 0 1px 3px #0008,0 1px 1px #fff4}
+#pad .cluster button{width:33%;z-index:1;font-size:10px;gap:1px}
+#pad .dpad button{border-radius:4px;box-shadow:none;--face:#404643}
+#pad .dpad button.held{background:#171c1b}
+#pad .up{top:19%}
+#pad .down{top:81%;flex-direction:column-reverse}
+#pad .west{left:19%;flex-direction:row}
+#pad .east{left:81%;flex-direction:row-reverse}
+.cpad{left:83%;top:95px;font-size:13px;font-weight:800}
+#pad .cpad button{width:32%;--face:#eab92a;--edge:#a4740b;color:#182c28;
+  box-shadow:inset 0 1px 1px #fffa,0 2px 0 var(--edge),0 1px 0 2px #8a816d}
+#pad .cpad button.held{box-shadow:inset 0 2px 4px #6f4700}
+#stick{top:117px;width:68px;aspect-ratio:1;container-type:inline-size;cursor:grab}
+#stick:active{cursor:grabbing}
+#stick kbd{position:absolute;font-size:13px}
+#stick kbd:nth-child(1){bottom:102%}
+#stick kbd:nth-child(2){right:102%}
+#stick kbd:nth-child(3){left:102%}
+#stick kbd:nth-child(4){top:102%}
+#stick:before,#stick:after{content:"";position:absolute;inset:0;
+  clip-path:polygon(29.29% 0,70.71% 0,100% 29.29%,100% 70.71%,70.71% 100%,29.29% 100%,0 70.71%,0 29.29%);
+  background:linear-gradient(#76786e,#fffef6)}
+#stick:after{inset:3px;background:radial-gradient(circle,#444741 15%,#85877c 48%,#bebdb1 72%);box-shadow:inset 0 4px 7px #171d1980}
+#cap{width:44%;aspect-ratio:1;z-index:1;pointer-events:none;border-radius:50%;
+  background:repeating-radial-gradient(circle,#e4e2d8 0 2px,#bdbdb4 3px,#f8f7ef 4px);
+  box-shadow:0 2px 0 1px #93958e,0 5px 6px #0007,inset 0 1px 1px white}
+@container (width < 512px){
+  .dpad{left:17%;width:clamp(78px,23cqw,96px)}
+  #pad .start{top:39px;width:44px;font-size:10.5px}
+  #pad .start kbd,#pad .a kbd{font-size:9.5px;line-height:12px;padding:0 2px}
+  #pad .b{top:64px;left:64.5%;width:clamp(36px,10.5cqw,42px);font-size:15px}
+  #pad .a{top:133px;left:69.5%;width:clamp(44px,13cqw,50px);font-size:15px}
+  .cpad{left:85%;top:83px;width:clamp(78px,23cqw,92px)}
+  #stick{top:116px;width:clamp(54px,16.5cqw,64px)}
+  #pad .trigger{width:62px;top:187px}
+}
 p,summary,footer{font-size:14px}
 p{margin:10px 0}#error{color:#a73422;font-weight:600}
 summary{padding:5px 0}
@@ -40,7 +108,7 @@ summary{padding:5px 0}
 summary,a{cursor:pointer;color:#205848;text-underline-offset:3px}
 footer{margin-top:18px;border-top:1px solid #c6cbbf;padding-top:12px;font-size:12px}
 #status{font:12px ui-monospace,monospace;letter-spacing:.03em}
-@media(max-width:410px){nav button{font-size:12px;padding:9px 4px}#pad button{font-size:15px}}
+@media(max-width:410px){nav button{font-size:12px;padding:9px 4px}}
 </style>
 <header><h1>Long Couch <b>64</b></h1><input type="file" id="file" accept=".z64,.n64,.v64" hidden><button id="change" hidden>Change ROM…</button></header>
 <section><canvas width="160" height="120" aria-label="Emulator video"></canvas>
@@ -53,7 +121,44 @@ LOAD ROM</button>
 </div></section>
 <nav hidden><button id="pause">Pause</button><button id="reset">Restart</button><button id="audio">Sound off</button></nav>
 <p role="alert" id="error" hidden></p>
-<div id="pad" hidden><button data-code="ArrowLeft" aria-label="Left">←</button><button data-code="ArrowRight" aria-label="Right">→</button><button data-code="Enter">Start</button><button data-code="Space">A</button></div>
+<div id="pad" role="group" aria-label="Player 1 controls" hidden>
+<svg class="shell" viewBox="0 0 540 216" preserveAspectRatio="none" aria-hidden="true">
+  <defs>
+    <linearGradient id="stone" x2="0" y2="1">
+      <stop stop-color="#f6f4eb"/><stop offset=".23" stop-color="#e6e3d8"/>
+      <stop offset=".78" stop-color="#dcd8ca"/><stop offset="1" stop-color="#c5c2b6"/>
+    </linearGradient>
+    <path id="grip" d="M270 15 C206 15 143 8 94 12 Q24 14 11 74 C-1 125 4 203 34 203
+      C69 203 82 154 162 153 C222 152 212 210 270 210 C328 210 318 160 378 160
+      C458 160 471 203 506 203 C536 203 541 125 529 74 Q516 14 446 12 C397 8 334 15 270 15Z"/>
+  </defs>
+  <use href="#grip" fill="#aaa89b" stroke="#959589" stroke-width="2" y="4"/>
+  <use href="#grip" fill="url(#stone)" stroke="#bbbeb2" stroke-width="2"/>
+  <use href="#grip" fill="none" stroke="#fff9" stroke-width="2" transform="translate(5 3) scale(.9815 .973)"/>
+</svg>
+<button type="button" class="shoulder left" data-code="KeyQ" aria-label="L shoulder (Q)">L <kbd>Q</kbd></button>
+<button type="button" class="shoulder right" data-code="KeyE" aria-label="R shoulder (E)">R <kbd>E</kbd></button>
+<div class="cluster dpad" role="group" aria-label="D-pad">
+  <span></span>
+  <button type="button" class="up" data-code="KeyW" aria-label="D-pad up (W)">▲<kbd>W</kbd></button>
+  <button type="button" class="west" data-code="KeyA" aria-label="D-pad left (A)">◀<kbd>A</kbd></button>
+  <button type="button" class="east" data-code="KeyD" aria-label="D-pad right (D)">▶<kbd>D</kbd></button>
+  <button type="button" class="down" data-code="KeyS" aria-label="D-pad down (S)">▼<kbd>S</kbd></button>
+</div>
+<button type="button" class="start" data-code="Enter" aria-label="Start (Enter)">Start <kbd>Enter</kbd></button>
+<div id="stick" role="group" aria-label="Analog stick (arrow keys)">
+  <kbd>↑</kbd><kbd>←</kbd><kbd>→</kbd><kbd>↓</kbd><span id="cap"></span>
+</div>
+<button type="button" class="trigger" data-code="ShiftLeft" aria-label="Z trigger (Shift)">Z <kbd>Shift</kbd></button>
+<button type="button" class="b" data-code="KeyZ" aria-label="B button (Z)">B <kbd>Z</kbd></button>
+<button type="button" class="a" data-code="Space" aria-label="A button (Space or X)" title="A button (Space or X)">A <kbd>Space</kbd></button>
+<div class="cluster cpad" role="group" aria-label="C buttons">C
+  <button type="button" class="up" data-code="KeyI" aria-label="C up (I)">▲<kbd>I</kbd></button>
+  <button type="button" class="west" data-code="KeyJ" aria-label="C left (J)">◀<kbd>J</kbd></button>
+  <button type="button" class="east" data-code="KeyL" aria-label="C right (L)">▶<kbd>L</kbd></button>
+  <button type="button" class="down" data-code="KeyK" aria-label="C down (K)">▼<kbd>K</kbd></button>
+</div>
+</div>
 <p id="hint">Choose a ROM from your device. It stays in this tab.</p>
 <span id="announcement" role="status"></span>
 <details><summary id="controller">Connect a controller</summary>
