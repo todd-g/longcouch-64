@@ -3,7 +3,7 @@
     "browser": "chromium",
     "version": "159.0.8154.113",
     "cpu": "Apple M2 Max",
-    "wasmSha256": "40f9768b90c1f8949eefcc842beeef4d4d5c6cf50d17d597a7701563f0cb3d90",
+    "wasmSha256": "a20a3e2ff52cb31b424fd72a0611c3f3e4ccc39116fd28f18be3860db87cf6fb",
     "control": {
       "ticks": 240,
       "warmup": 36,
@@ -14,9 +14,9 @@
       "matchingBytes": 4194304,
       "steadyP95Ms": 3.2,
       "correctionP95Ms": null,
-      "fourPeerP95Ms": 5.2,
+      "fourPeerP95Ms": 4.5,
       "batchesOverBudget": 0,
-      "elapsedMs": 3994.7,
+      "elapsedMs": 3992.3,
       "ramSha256": "41c5e64b325956c43eaedaec3148b2901f8c1eeb11486d0cdd7473067edbefe3"
     },
     "delayed": {
@@ -27,11 +27,11 @@
       "peerRollbacks": 30,
       "replayed": 120,
       "matchingBytes": 4194304,
-      "steadyP95Ms": 2.6,
-      "correctionP95Ms": 10.4,
-      "fourPeerP95Ms": 4.6,
+      "steadyP95Ms": 2.9,
+      "correctionP95Ms": 7.5,
+      "fourPeerP95Ms": 5.2,
       "batchesOverBudget": 0,
-      "elapsedMs": 3994.3,
+      "elapsedMs": 3994.8,
       "ramSha256": "41c5e64b325956c43eaedaec3148b2901f8c1eeb11486d0cdd7473067edbefe3"
     }
   },
@@ -39,7 +39,7 @@
     "browser": "webkit",
     "version": "27.2",
     "cpu": "Apple M2 Max",
-    "wasmSha256": "40f9768b90c1f8949eefcc842beeef4d4d5c6cf50d17d597a7701563f0cb3d90",
+    "wasmSha256": "a20a3e2ff52cb31b424fd72a0611c3f3e4ccc39116fd28f18be3860db87cf6fb",
     "control": {
       "ticks": 240,
       "warmup": 36,
@@ -48,11 +48,11 @@
       "peerRollbacks": 0,
       "replayed": 0,
       "matchingBytes": 4194304,
-      "steadyP95Ms": 3,
+      "steadyP95Ms": 2,
       "correctionP95Ms": null,
-      "fourPeerP95Ms": 5,
+      "fourPeerP95Ms": 4,
       "batchesOverBudget": 0,
-      "elapsedMs": 3989,
+      "elapsedMs": 3994,
       "ramSha256": "41c5e64b325956c43eaedaec3148b2901f8c1eeb11486d0cdd7473067edbefe3"
     },
     "delayed": {
@@ -64,10 +64,10 @@
       "replayed": 120,
       "matchingBytes": 4194304,
       "steadyP95Ms": 3,
-      "correctionP95Ms": 9,
+      "correctionP95Ms": 7,
       "fourPeerP95Ms": 5,
       "batchesOverBudget": 0,
-      "elapsedMs": 3992,
+      "elapsedMs": 3995,
       "ramSha256": "41c5e64b325956c43eaedaec3148b2901f8c1eeb11486d0cdd7473067edbefe3"
     }
   }
