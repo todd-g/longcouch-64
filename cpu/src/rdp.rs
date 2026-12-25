@@ -38,9 +38,7 @@ mod raster;
 mod texture;
 mod tmem;
 
-pub use parallel::{
-    GpuQueueSnapshot, RdpHostQueue, RdpWorker, MAX_BATCH_ROWS, STRIP_ROWS, STRIP_SHIFT,
-};
+pub use parallel::{RdpHostQueue, RdpWorker, MAX_BATCH_ROWS, STRIP_ROWS, STRIP_SHIFT};
 
 use std::sync::{Arc, OnceLock};
 
@@ -131,10 +129,6 @@ pub struct RunOutcome {
     /// unrelated code/data pages between them are never falsely invalidated.
     pub dirty_ranges: [(usize, usize); 4],
     pub dirty_range_count: u8,
-    /// Disjoint ranges written solely by read-only GPU shadow materialization (must update
-    /// digest/snapshot/code/JIT without marking `gpu_written` on presentation targets).
-    pub shadow_dirty_ranges: [(usize, usize); 4],
-    pub shadow_dirty_range_count: u8,
     /// A SYNC_FULL ran.
     pub sync_full: bool,
     /// Commands executed.
@@ -145,11 +139,6 @@ impl RunOutcome {
     #[inline]
     pub fn dirty_ranges(&self) -> &[(usize, usize)] {
         &self.dirty_ranges[..self.dirty_range_count as usize]
-    }
-
-    #[inline]
-    pub fn shadow_dirty_ranges(&self) -> &[(usize, usize)] {
-        &self.shadow_dirty_ranges[..self.shadow_dirty_range_count as usize]
     }
 }
 
@@ -534,10 +523,6 @@ pub(crate) struct RdpScratch {
     pub(crate) tiles_valid: u8,
     /// True when `Ctx::tlut_rgba16` and `Ctx::tlut_pal_uniform` match `RdpState::tmem[0x400..0x800]`.
     pub(crate) tlut_valid: bool,
-    /// When true, deterministic Host Z-shadow replay writes ONLY depth to `z_only_base`,
-    /// skipping color/texture/combiner work and never mutating any color framebuffer bytes.
-    pub(crate) z_only: bool,
-    pub(crate) z_only_base: u32,
 }
 
 impl RdpScratch {
@@ -1103,7 +1088,6 @@ pub(super) fn sizes_of(w0: u32, w1: u32) -> u64 {
 #[derive(Default)]
 pub(super) struct Run {
     pub(super) dirty: Dirty,
-    pub(super) shadow_dirty: Dirty,
     pub(super) sync_full: bool,
     pub(super) cmds: u32,
 }
@@ -1114,8 +1098,6 @@ impl Run {
             dirty_range: self.dirty.range(),
             dirty_ranges: self.dirty.ranges,
             dirty_range_count: self.dirty.count as u8,
-            shadow_dirty_ranges: self.shadow_dirty.ranges,
-            shadow_dirty_range_count: self.shadow_dirty.count as u8,
             sync_full: self.sync_full,
             cmds: self.cmds,
         }

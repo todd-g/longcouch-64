@@ -558,12 +558,6 @@ impl Serial {
         self.remaining
     }
 
-    /// True if the active SI DMA writes into RDRAM (`PIF -> RDRAM`).
-    #[inline]
-    pub(crate) fn dma_writes_dram(&self) -> bool {
-        self.remaining > 0 && self.direction == Direction::ToRam
-    }
-
     /// RDRAM byte range `(start, len)` accessed by the active SI DMA, if any.
     #[inline]
     pub(crate) fn dma_dram_range(&self) -> Option<(usize, usize)> {

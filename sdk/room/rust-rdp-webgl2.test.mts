@@ -885,6 +885,45 @@ test('WebGL2 renderer rejects presentation when closest target is invalidated or
     240,
   );
   assert.equal(r.presentFboIfFresh(viPartial), false, 'translucent full-width rect after invalidation must not present');
+
+  // Fresh or rollback-reset targets with an overscan border (e.g. 10..310 x 10..230 with alpha_compare_en,
+  // batch_rows=230 while VI scans 238 rows) must stay on GPU FBO presentation rather than SW fallback.
+  const fbOverscan = 0x3da800;
+  const omAlphaCmp = (BigInt(0x2f << 24) << 32n) | 0x0f0a_4001n;
+  const texRectInset = [
+    (BigInt(0x24 << 24) << 32n) | (BigInt(310 * 4) << 44n) | (BigInt(230 * 4) << 32n) | (BigInt(10 * 4) << 12n) | BigInt(10 * 4),
+    (4n << 26n) | (1n << 10n),
+  ];
+  const viOverscan = { origin: fbOverscan, width: 320, ctrl: 2, hVideo: 320, vVideo: 476, xScale: 1024, yScale: 1024 };
+  r.executeBatch(
+    makePacket([...pktInitState({ cycleMode: 0 }), omAlphaCmp, ...texRectInset]),
+    fbOverscan,
+    0,
+    false,
+    320,
+    230,
+  );
+  assert.equal(r.presentFboIfFresh(viOverscan), true, 'fresh overscan-inset GPU target must present');
+  r.invalidateAll();
+  r.executeBatch(
+    makePacket([...pktInitState({ cycleMode: 0 }), omAlphaCmp, ...texRectInset]),
+    fbOverscan,
+    0,
+    false,
+    320,
+    230,
+  );
+  assert.equal(r.presentFboIfFresh(viOverscan), true, 'rollback-reset overscan-inset GPU target must clear and present');
+  r.invalidateSurface(fbOverscan, 0, false);
+  r.executeBatch(
+    makePacket([...pktInitState({ cycleMode: 0 }), omAlphaCmp, ...texRectInset]),
+    fbOverscan,
+    0,
+    false,
+    320,
+    230,
+  );
+  assert.equal(r.presentFboIfFresh(viOverscan), false, 'host-invalidated overscan-inset target must fall back to SW');
   r.close();
 });
 
@@ -931,5 +970,201 @@ test('WebGL2 renderer clips FillRect against left and right scissor bounds', () 
   const scissors = mock.ops.filter((o) => o.op === 'scissor');
   assert.equal(scissors.length, 1, 'straddling FillRect must emit 1 scissored clear');
   assert.deepEqual(scissors[0].args, [280, 10, 25, 31], 'straddling FillRect must clamp right edge to scXhi');
+  r.close();
+});
+
+test('WebGL2 renderer preserves invalidatedByHost across cropped VI scans, reallocations, and invalidateAll, and rejects partial post-rollback draws', () => {
+  const mock = makeMockCanvas();
+  const r = createWebGl2RdpRenderer(mock.canvas, { qualityTier: 1 })!;
+  const viFull = {
+    origin: 0x300000,
+    width: 320,
+    ctrl: 2,
+    hVideo: (0 << 16) | 320,
+    vVideo: (0 << 16) | 480,
+    xScale: 1024,
+    yScale: 1024,
+  };
+  const viCropped = {
+    origin: 0x300000 + 10 * 320 * 2,
+    width: 320,
+    ctrl: 2,
+    hVideo: (0 << 16) | 320,
+    vVideo: (0 << 16) | 440,
+    xScale: 1024,
+    yScale: 1024,
+  };
+
+  // 1. Invalidate a 240-row target, redraw only rows 10..229:
+  //    Full 240p rejected, cropped 220p accepted, then full 240p MUST still be rejected!
+  r.executeBatch(
+    makePacket([...pktInitState({ cycleMode: 3, fill: 0xf801f801 }), fillRectWord(0, 0, 319, 239)]),
+    0x300000,
+    0,
+    false,
+    320,
+    240,
+  );
+  r.invalidateSurface(0x300000, 0, false);
+  r.executeBatch(
+    makePacket([...pktInitState({ cycleMode: 3, fill: 0xf801f801 }), fillRectWord(0, 10, 319, 229)]),
+    0x300000,
+    0,
+    false,
+    320,
+    240,
+  );
+  assert.equal(r.presentFboIfFresh(viFull), false, 'full 240p must be rejected when rows 0..9/230..239 uncovered');
+  assert.equal(r.presentFboIfFresh(viCropped), true, 'cropped 220p inside covered rows 10..229 may present');
+  assert.equal(r.presentFboIfFresh(viFull), false, 'cropped presentation must NOT release invalidatedByHost for full 240p');
+
+  // 2. Quality tier change / target reallocation after host invalidation must preserve invalidatedByHost.
+  r.invalidateSurface(0x300000, 0, false);
+  r.setQualityTier!(0); // 1x -> 2x reallocation
+  r.executeBatch(
+    makePacket([...pktInitState({ cycleMode: 3, fill: 0xf801f801 }), fillRectWord(0, 0, 319, 2)]),
+    0x300000,
+    0,
+    false,
+    320,
+    240,
+  );
+  assert.equal(r.presentFboIfFresh(viFull), false, 'reallocated host-invalidated target with 3 rows must be rejected');
+
+  // 3. invalidateAll() must preserve invalidatedByHost and reject a single small draw under 240-row scissor.
+  r.invalidateAll();
+  r.executeBatch(
+    makePacket([...pktInitState({ cycleMode: 3, fill: 0xf801f801 }), fillRectWord(0, 0, 319, 2)]),
+    0x300000,
+    0,
+    false,
+    320,
+    240,
+  );
+  assert.equal(r.presentFboIfFresh(viFull), false, 'post-invalidateAll single small draw must be rejected');
+
+  // 4. Fresh target -> invalidateAll() -> single small draw under 240-row scissor must be rejected,
+  //    then full-viewport inset clear (rows 10..229) must be accepted!
+  const vi2 = { ...viFull, origin: 0x340000, vVideo: (0 << 16) | 476 };
+  r.executeBatch(
+    makePacket([...pktInitState({ cycleMode: 3, fill: 0xf801f801 }), fillRectWord(0, 0, 319, 239)]),
+    0x340000,
+    0,
+    false,
+    320,
+    240,
+  );
+  r.invalidateAll();
+  r.executeBatch(
+    makePacket([...pktInitState({ cycleMode: 3, fill: 0xf801f801 }), fillRectWord(0, 0, 319, 2)]),
+    0x340000,
+    0,
+    false,
+    320,
+    240,
+  );
+  assert.equal(r.presentFboIfFresh(vi2), false, 'deep-rollback target with only 3 top rows must not present');
+
+  // 4b. Bottom-only 3-row strip (rows 237..239) must NOT satisfy coverage after invalidateAll().
+  r.invalidateAll();
+  r.executeBatch(
+    makePacket([...pktInitState({ cycleMode: 3, fill: 0xf801f801 }), fillRectWord(0, 237, 319, 239)]),
+    0x340000,
+    0,
+    false,
+    320,
+    240,
+  );
+  assert.equal(r.presentFboIfFresh(vi2), false, 'deep-rollback target with only bottom strip (rows 237..239) must not present');
+
+  // 4c. Asymmetric partial clear (rows 0..203 = 85% height, missing 36 bottom rows) must NOT present.
+  r.invalidateAll();
+  r.executeBatch(
+    makePacket([...pktInitState({ cycleMode: 3, fill: 0xf801f801 }), fillRectWord(0, 0, 319, 203)]),
+    0x340000,
+    0,
+    false,
+    320,
+    240,
+  );
+  assert.equal(r.presentFboIfFresh(vi2), false, 'asymmetric partial clear (rows 0..203) must not bypass post-rollback coverage');
+
+  // 4d. Growing-scissor bypass: clear rows 0..119 with batchRows=120, then draw rows 237..239 with
+  //     batchRows=240 (117 rows uncovered in the middle) must NOT present!
+  r.invalidateAll();
+  r.executeBatch(
+    makePacket([...pktInitState({ cycleMode: 3, fill: 0xf801f801 }), fillRectWord(0, 0, 319, 119)]),
+    0x340000,
+    0,
+    false,
+    320,
+    120,
+  );
+  r.executeBatch(
+    makePacket([...pktInitState({ cycleMode: 3, fill: 0xf801f801 }), fillRectWord(0, 237, 319, 239)]),
+    0x340000,
+    0,
+    false,
+    320,
+    240,
+  );
+  assert.equal(r.presentFboIfFresh(vi2), false, 'growing-scissor clear (0..119 then 237..239) must not bypass post-rollback coverage');
+
+  // 4e. Two contiguous split-screen inset clears (10..119 then 120..229) MUST be accepted!
+  r.invalidateAll();
+  const scHalfTop = (BigInt((0x2d << 24) | ((10 * 4) << 12) | (10 * 4)) << 32n) | BigInt(((310 * 4) << 12) | (120 * 4));
+  const scHalfBot = (BigInt((0x2d << 24) | ((10 * 4) << 12) | (120 * 4)) << 32n) | BigInt(((310 * 4) << 12) | (230 * 4));
+  r.executeBatch(
+    makePacket([...pktInitState({ cycleMode: 3, fill: 0xf801f801 }), scHalfTop, fillRectWord(0, 10, 319, 119)]),
+    0x340000,
+    0,
+    false,
+    320,
+    120,
+  );
+  r.executeBatch(
+    makePacket([...pktInitState({ cycleMode: 3, fill: 0xf801f801 }), scHalfBot, fillRectWord(0, 120, 319, 229)]),
+    0x340000,
+    0,
+    false,
+    320,
+    230,
+  );
+  assert.equal(r.presentFboIfFresh(vi2), true, 'two contiguous split-screen inset clears (10..119 + 120..229) may present');
+
+  // 4f. Cropped 120-row VI presentation after clearing 0..119 must NOT prematurely release
+  //     needsFullCoverage when a later batch grows validRows to 240 with only rows 237..239 drawn.
+  r.invalidateAll();
+  const viHalf = { ...vi2, vVideo: (0 << 16) | 240 };
+  r.executeBatch(
+    makePacket([...pktInitState({ cycleMode: 3, fill: 0xf801f801 }), fillRectWord(0, 0, 319, 119)]),
+    0x340000,
+    0,
+    false,
+    320,
+    120,
+  );
+  assert.equal(r.presentFboIfFresh(viHalf), true, '120-row VI inside cleared 0..119 may present');
+  r.executeBatch(
+    makePacket([...pktInitState({ cycleMode: 3, fill: 0xf801f801 }), fillRectWord(0, 237, 319, 239)]),
+    0x340000,
+    0,
+    false,
+    320,
+    240,
+  );
+  assert.equal(r.presentFboIfFresh(vi2), false, 'cropped presentation must not release needsFullCoverage for later uncovered rows');
+
+  r.invalidateAll();
+  const scInset = (BigInt((0x2d << 24) | ((10 * 4) << 12) | (10 * 4)) << 32n) | BigInt(((310 * 4) << 12) | (230 * 4));
+  r.executeBatch(
+    makePacket([...pktInitState({ cycleMode: 3, fill: 0xf801f801 }), scInset, fillRectWord(0, 10, 319, 229)]),
+    0x340000,
+    0,
+    false,
+    320,
+    230,
+  );
+  assert.equal(r.presentFboIfFresh(vi2), true, 'deep-rollback target with full inset viewport covered may present');
   r.close();
 });
