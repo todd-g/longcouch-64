@@ -8,8 +8,6 @@
 //!
 //! Zero host floating point; zero Wasm JS imports (uses a yielding host state machine).
 
-use std::sync::Arc;
-
 use super::pixel::{self, FMT_RGBA5551};
 use super::raster::SpanScratch;
 use super::tmem::{self, Mode as TmemMode};
@@ -41,20 +39,28 @@ pub const TINY_BATCH_MAX_DRAWS: u32 = 16;
 const MIN_SPECULATIVE_Z_ADDR: usize = 0x4_0000;
 /// Maximum command bytes in one batch before forcing a sync barrier (fits inside 2 MiB SAB).
 pub const MAX_BATCH_CMD_BYTES: usize = 2 * 1024 * 1024 - 16384;
+const MAX_BATCH_CMD_WORDS: usize = MAX_BATCH_CMD_BYTES / 8;
 
 const PKT_RAW: u64 = 0;
 const PKT_TMEM_PATCH: u64 = 1;
 const PKT_INIT_STATE: u64 = 2;
 /// GPU-side framebuffer-to-TMEM load (`LoadTile`/`LoadBlock` reading an RGBA5551 GPU ColorTarget).
 /// 6 `u64` words:
-///   w0: `(PKT_FB_TO_TMEM << 62) | (is_block << 61) | (tile << 56) | ((src_fb_base & 0xff_ffff) << 32) | (vram_addr as u32)`
+///   w0: `(PKT_FB_TO_TMEM << 62) | (is_block << 61) | (hint << 60) | (tile << 56) | ((src_fb_base & 0xff_ffff) << 32) | (vram_addr as u32)`
 ///   w1: `tile_sz` (same encoding as `PKT_TMEM_PATCH`)
 ///   w2: `((src_fb_w & 0x7ff) << 48) | ((ti_width & 0x7ff) << 32) | ((tmem_off_words & 0x7ff) << 16) | (tmem_stride_words & 0xfff)`
 ///   w3: `((width & 0xfff) << 48) | ((height & 0xfff) << 32) | (dxt as u32)`
 ///   w4: original `rdp.tex_image` (for bit-exact Host cancellation replay)
 ///   w5: original raw N64 `LoadTile`/`LoadBlock` command word `(w0 << 32) | w1`
 const PKT_FB_TO_TMEM: u64 = 3;
+/// Display-only hint bit (bit 60, ignored by WebGL2 decoder): set on closed-target `PKT_FB_TO_TMEM`
+/// packets emitted AFTER the canonical software `tmem::load` / `PKT_TMEM_PATCH` so Host replay
+/// skips the hint and guest `rdp.tmem` never depends on transient `gpu_fb_targets`.
+const PKT_FB_TO_TMEM_HINT: u64 = 1u64 << 60;
 const FB_TO_TMEM_WORDS: usize = 6;
+/// Hard cap on queued display-only `pending_fb_tmem` words (~16 KiB) so long stretches of
+/// inactive TMEM uploads without a batchable draw never grow memory unboundedly.
+const MAX_PENDING_FB_TMEM_WORDS: usize = 4 * (2 + TMEM_PACKED_WORDS);
 
 /// Number of `u64` register words serialized in `PKT_INIT_STATE` (excluding header and optional TMEM).
 const INIT_REG_WORDS: usize = 29;
@@ -616,194 +622,13 @@ pub enum QueueStep {
     NeedSync,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Default)]
 struct GpuFbTarget {
     base: usize,
     end: usize,
     width: u32,
     valid: bool,
 }
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct GpuShadowEntry {
-    cmds: Arc<Vec<u64>>,
-    init_tmem: Option<Arc<[u16; 2048]>>,
-    c_base: usize,
-    c_guard_lo: usize,
-    c_end: usize,
-    z_base: usize,
-    z_guard_lo: usize,
-    z_end: usize,
-    has_color: bool,
-    has_z_write: bool,
-    reads_z: bool,
-    is_z_clear: bool,
-    full_color_clear: bool,
-    full_z_clear: bool,
-    has_fb_to_tmem: bool,
-    preserve_prev_tmem: bool,
-    z_needs_tmem: bool,
-    z_needs_color_cov: bool,
-    color_materialized: bool,
-    z_materialized: bool,
-    fb_tmem_srcs: Vec<(usize, usize)>,
-    byte_cost: usize,
-}
-
-/// Compact `Arc`-backed snapshot of deterministic GPU shadow & target metadata preserved across
-/// in-memory rollback snapshots (`Machine::snapshot` / `PageSnapshot`).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct GpuQueueSnapshot {
-    gpu_shadow_log: Vec<GpuShadowEntry>,
-    gpu_shadow_bytes: usize,
-    gpu_fb_targets: [GpuFbTarget; 8],
-    gpu_known_z_bases: [usize; 4],
-    gpu_known_z_len: usize,
-    pending_fb_tmem: Vec<u64>,
-    pending_fb_tmem_srcs: Vec<(usize, usize)>,
-    tmem_dirty_from_gpu: bool,
-    worker_tmem: Box<[u16; 2048]>,
-    worker_tile_sizes: [u64; 8],
-    worker_tmem_valid: bool,
-}
-
-impl GpuQueueSnapshot {
-    #[inline(always)]
-    pub(crate) fn has_deferred_state(&self) -> bool {
-        !self.gpu_shadow_log.is_empty()
-            || !self.pending_fb_tmem.is_empty()
-            || self.tmem_dirty_from_gpu
-    }
-
-    /// Materialize a GPU snapshot's deferred shadow log and pending FB-to-TMEM packets into
-    /// a non-GPU (software) destination machine so cross-backend snapshot restores lose zero draws.
-    #[cold]
-    #[inline(never)]
-    pub(crate) fn materialize_into(
-        &self,
-        rdp: &mut RdpState,
-        ram: &mut [u8],
-        dirty: &crate::pages::DirtyPages,
-    ) {
-        if !self.has_deferred_state() {
-            return;
-        }
-        let saved_regs = write_state_regs_array(rdp);
-        let saved_tmem = Arc::clone(&rdp.tmem);
-        let saved_z_only = rdp.scratch.z_only;
-        let saved_z_only_base = rdp.scratch.z_only_base;
-        rdp.scratch.z_only = false;
-
-        let mut run = Run::default();
-        for entry in &self.gpu_shadow_log {
-            if !entry.preserve_prev_tmem {
-                if let Some(ref init_tm) = entry.init_tmem {
-                    rdp.tmem = Arc::clone(init_tm);
-                    rdp.scratch.invalidate_tmem();
-                }
-            }
-            let res = RdpHostQueue::replay_packets_pure(
-                &entry.cmds,
-                false,
-                true,
-                entry.preserve_prev_tmem,
-                rdp,
-                ram,
-                &mut run,
-            );
-            debug_assert!(res.is_ok(), "cross-backend GPU snapshot replay failed");
-        }
-        if !self.pending_fb_tmem.is_empty() {
-            read_state_regs(rdp, &saved_regs);
-            let res = RdpHostQueue::replay_packets_pure(
-                &self.pending_fb_tmem,
-                false,
-                true,
-                true,
-                rdp,
-                ram,
-                &mut run,
-            );
-            debug_assert!(res.is_ok(), "cross-backend pending FB-to-TMEM replay failed");
-        }
-        for &(lo, hi) in run.finish().dirty_ranges() {
-            dirty.mark_range(lo, hi - lo);
-        }
-
-        rdp.scratch.z_only = saved_z_only;
-        rdp.scratch.z_only_base = saved_z_only_base;
-        if !(self.tmem_dirty_from_gpu || !self.pending_fb_tmem.is_empty()) {
-            rdp.tmem = saved_tmem;
-        } else {
-            rdp.scratch.invalidate_tmem();
-        }
-        read_state_regs(rdp, &saved_regs);
-    }
-
-    /// Pure read-only projection onto scratch `(rdp, ram)` for `PageSnapshot::begin_digest`.
-    #[cold]
-    #[inline(never)]
-    pub(crate) fn project_into(&self, rdp: &mut RdpState, ram: &mut [u8]) {
-        if !self.has_deferred_state() {
-            return;
-        }
-        let saved_regs = write_state_regs_array(rdp);
-        let saved_tmem = Arc::clone(&rdp.tmem);
-        let saved_z_only = rdp.scratch.z_only;
-        let saved_z_only_base = rdp.scratch.z_only_base;
-        rdp.scratch.z_only = false;
-
-        let mut run = Run::default();
-        for entry in &self.gpu_shadow_log {
-            if !entry.preserve_prev_tmem {
-                if let Some(ref init_tm) = entry.init_tmem {
-                    rdp.tmem = Arc::clone(init_tm);
-                    rdp.scratch.invalidate_tmem();
-                }
-            }
-            let res = RdpHostQueue::replay_packets_pure(
-                &entry.cmds,
-                false,
-                true,
-                entry.preserve_prev_tmem,
-                rdp,
-                ram,
-                &mut run,
-            );
-            debug_assert!(res.is_ok(), "snapshot GPU projection replay failed");
-        }
-        if !self.pending_fb_tmem.is_empty() {
-            read_state_regs(rdp, &saved_regs);
-            let res = RdpHostQueue::replay_packets_pure(
-                &self.pending_fb_tmem,
-                false,
-                true,
-                true,
-                rdp,
-                ram,
-                &mut run,
-            );
-            debug_assert!(res.is_ok(), "snapshot pending FB-to-TMEM projection replay failed");
-        }
-
-        rdp.scratch.z_only = saved_z_only;
-        rdp.scratch.z_only_base = saved_z_only_base;
-        if !(self.tmem_dirty_from_gpu || !self.pending_fb_tmem.is_empty()) {
-            rdp.tmem = saved_tmem;
-        } else {
-            rdp.scratch.invalidate_tmem();
-        }
-        read_state_regs(rdp, &saved_regs);
-    }
-}
-
-const MAX_SHADOW_ENTRIES: usize = 64;
-const MAX_SHADOW_BYTES: usize = 1_536_000;
-/// Maximum byte span allowed when merging active + closed shadow guard windows so
-/// distant buffers never create a wide false-positive guard over game code/heap.
-/// If a new surface cannot fit within two `MAX_GUARD_MERGE_SPAN` windows, older shadows
-/// are deterministically materialized into RDRAM rather than silently evicted.
-const MAX_GUARD_MERGE_SPAN: usize = 640 * 1024;
 
 /// Host-side deferred RDP batch queue (transient on `Cartridge`; excluded from snapshots/checkpoints).
 pub struct RdpHostQueue {
@@ -868,51 +693,43 @@ pub struct RdpHostQueue {
     /// Mirror of what workers currently hold in TMEM + `tile_sizes`, allowing `PKT_TMEM_PATCH`
     /// to trim unchanged leading/trailing 64-bit chunks and skip redundant uploads completely.
     worker_tmem: Box<[u16; 2048]>,
+    /// 512-bit chunk poison mask matching `worker_tmem.as_chunks::<4>()`: set on chunks written
+    /// by `PKT_FB_TO_TMEM` so subsequent CPU `PKT_TMEM_PATCH` loads into those chunks are never
+    /// diff-trimmed away (even when the new texels equal old or inverted words).
+    worker_tmem_poison: [u64; 8],
     worker_tile_sizes: [u64; 8],
-    /// Live RGBA5551 color targets rendered on WebGL2 GPU (emulation state; never mutated by
-    /// presentation-only polling) so `LoadTile`/`LoadBlock` R2T reads emit `PKT_FB_TO_TMEM`.
+    /// Live RGBA5551 color targets rendered on WebGL2 GPU (presentation-only hints for
+    /// `PKT_FB_TO_TMEM` closed-target R2T; never alters guest RDRAM/TMEM/batch cuts).
     gpu_fb_targets: [GpuFbTarget; 8],
-    /// Separate presentation-only tracking of closed GPU color targets for `poll_gpu_invalidated`,
-    /// completely decoupled from `gpu_fb_targets` so presenting or skipping frames never perturbs
-    /// deterministic emulation state.
+    /// Presentation-only closed GPU color targets spanning the full VI-presentable height
+    /// (including bounded bottom overscan up to 240p) for full-span host-overwrite detection.
     gpu_present_targets: [GpuFbTarget; 8],
-    /// Exact FNV-64 hashes of each `gpu_present_targets` slot's partial 4 KiB head/tail
-    /// boundary bytes in RDRAM so unguarded distant targets catch exact byte writes on
-    /// shared boundary pages with zero false positives on adjacent heap/OS memory.
-    gpu_present_hashes: [(u64, u64); 8],
-    /// Pending presentation-only invalidations `(base, invalidated_end)` so a partial clear
-    /// shorter than `invalidated_end` never erases a pending invalidation of a taller target.
+    /// Pending GPU presentation target bases invalidated by a full host RDRAM overwrite.
     gpu_invalidated_bases: [(u32, usize); 8],
     gpu_invalidated_len: usize,
     gpu_known_z_bases: [usize; 4],
     gpu_known_z_len: usize,
-    /// Chronological log of closed GPU-mode batches so lazy CPU/DMA reads deterministically
-    /// materialize Color/Z in exact submission order without WebGL2 `readPixels` or silent loss.
-    gpu_shadow_log: Vec<GpuShadowEntry>,
-    gpu_shadow_bytes: usize,
-    batch_init_tmem: Option<Arc<[u16; 2048]>>,
     batch_has_color_draw: bool,
-    batch_has_z_write: bool,
-    batch_reads_z: bool,
-    batch_is_z_clear: bool,
     batch_starts_full_clear: bool,
-    batch_full_z_clear: bool,
-    batch_has_fb_to_tmem: bool,
-    batch_preserve_prev_tmem: bool,
-    batch_z_needs_tmem: bool,
-    batch_z_needs_color_cov: bool,
+    batch_started_as_z_clear: bool,
     batch_max_row: u32,
+    /// Guest-state-only canonical word count for deterministic batch cuts independent of
+    /// `worker_tmem_valid` or transient `gpu_fb_targets`.
+    canonical_batch_words: usize,
     cancelled_on_host: bool,
-    /// True once `PKT_FB_TO_TMEM` has diverged GPU/replay TMEM from host `rdp.tmem` until
-    /// shadows + pending loads are materialized and canonical `rdp.tmem` is committed.
-    tmem_dirty_from_gpu: bool,
-    /// `PKT_FB_TO_TMEM` (and any trailing `PKT_TMEM_PATCH`) queued while `active == false`,
-    /// drained immediately after `PKT_INIT_STATE` when the next GPU batch opens.
+    /// Display-only `PKT_FB_TO_TMEM` hints (and any trailing `PKT_TMEM_PATCH`) queued while
+    /// `active == false`, drained after `PKT_INIT_STATE` when the next GPU batch opens.
     pending_fb_tmem: Vec<u64>,
-    /// Physical RDRAM source ranges `(lo, hi)` referenced by `pending_fb_tmem`.
-    pending_fb_tmem_srcs: Vec<(usize, usize)>,
-    /// Physical RDRAM source ranges `(lo, hi)` referenced by `PKT_FB_TO_TMEM` in the active batch.
-    batch_fb_tmem_srcs: Vec<(usize, usize)>,
+    /// 512-bit chunk poison mask accumulated by `pending_fb_tmem` hints/patches while inactive,
+    /// merged into `worker_tmem_poison` after `PKT_INIT_STATE` drains `pending_fb_tmem`.
+    pending_tmem_poison: [u64; 8],
+    /// Bitmask of tiles whose `tile_sizes` were touched by `pending_fb_tmem`, so batch open can
+    /// restore current canonical `rdp.tile_sizes[tile]` on GPU after draining the display prefix.
+    pending_fb_tmem_tiles: u8,
+    /// Word slice `[lo, hi)` inside `self.cmds` holding the drained display-only `pending_fb_tmem`
+    /// prefix (skipped during Host cancellation replay because `PKT_INIT_STATE` / `saved_tmem`
+    /// already holds exact canonical `rdp.tmem` and `rdp.tile_sizes` at batch open).
+    pending_prefix_words: (usize, usize),
 }
 
 impl Default for RdpHostQueue {
@@ -961,115 +778,55 @@ impl RdpHostQueue {
             saved_tmem: Box::new([0u16; 2048]),
             has_saved_tmem: false,
             worker_tmem: Box::new([0u16; 2048]),
+            worker_tmem_poison: [0u64; 8],
             worker_tile_sizes: [0u64; 8],
             gpu_fb_targets: [GpuFbTarget::default(); 8],
             gpu_present_targets: [GpuFbTarget::default(); 8],
-            gpu_present_hashes: [(0, 0); 8],
             gpu_invalidated_bases: [(0, 0); 8],
             gpu_invalidated_len: 0,
             gpu_known_z_bases: [0; 4],
             gpu_known_z_len: 0,
-            gpu_shadow_log: Vec::new(),
-            gpu_shadow_bytes: 0,
-            batch_init_tmem: None,
             batch_has_color_draw: false,
-            batch_has_z_write: false,
-            batch_reads_z: false,
-            batch_is_z_clear: false,
             batch_starts_full_clear: false,
-            batch_full_z_clear: false,
-            batch_has_fb_to_tmem: false,
-            batch_preserve_prev_tmem: false,
-            batch_z_needs_tmem: false,
-            batch_z_needs_color_cov: false,
+            batch_started_as_z_clear: false,
             batch_max_row: 0,
+            canonical_batch_words: 0,
             cancelled_on_host: false,
-            tmem_dirty_from_gpu: false,
             pending_fb_tmem: Vec::new(),
-            pending_fb_tmem_srcs: Vec::new(),
-            batch_fb_tmem_srcs: Vec::new(),
+            pending_tmem_poison: [0u64; 8],
+            pending_fb_tmem_tiles: 0,
+            pending_prefix_words: (0, 0),
         }
     }
 
-    pub(crate) fn capture_snapshot(&self) -> Option<GpuQueueSnapshot> {
-        if !self.gpu_mode {
-            return None;
+    #[inline]
+    fn poison_tmem_span(mask: &mut [u64; 8], off_u16: usize, span_u16: usize) {
+        let mut k = 0usize;
+        while k < span_u16 {
+            let w = (off_u16 + k) & 0x7ff;
+            let c = w >> 2;
+            mask[c >> 6] |= 1u64 << (c & 63);
+            k += 4 - (w & 3);
         }
-        let any_fb = self.gpu_fb_targets.iter().any(|s| s.valid);
-        if self.gpu_shadow_log.is_empty()
-            && self.pending_fb_tmem.is_empty()
-            && !self.tmem_dirty_from_gpu
-            && !any_fb
-            && self.gpu_known_z_len == 0
-        {
-            return None;
-        }
-        Some(GpuQueueSnapshot {
-            gpu_shadow_log: self.gpu_shadow_log.clone(),
-            gpu_shadow_bytes: self.gpu_shadow_bytes,
-            gpu_fb_targets: self.gpu_fb_targets,
-            gpu_known_z_bases: self.gpu_known_z_bases,
-            gpu_known_z_len: self.gpu_known_z_len,
-            pending_fb_tmem: self.pending_fb_tmem.clone(),
-            pending_fb_tmem_srcs: self.pending_fb_tmem_srcs.clone(),
-            tmem_dirty_from_gpu: self.tmem_dirty_from_gpu,
-            worker_tmem: self.worker_tmem.clone(),
-            worker_tile_sizes: self.worker_tile_sizes,
-            worker_tmem_valid: self.worker_tmem_valid,
-        })
     }
 
-    pub(crate) fn restore_snapshot(&mut self, snap: Option<&GpuQueueSnapshot>) {
-        self.invalidate();
-        if self.gpu_mode {
-            if let Some(s) = snap {
-                self.gpu_shadow_log = s.gpu_shadow_log.clone();
-                self.gpu_shadow_bytes = s.gpu_shadow_bytes;
-                self.gpu_fb_targets = s.gpu_fb_targets;
-                self.gpu_present_targets = s.gpu_fb_targets;
-                self.gpu_known_z_bases = s.gpu_known_z_bases;
-                self.gpu_known_z_len = s.gpu_known_z_len;
-                self.pending_fb_tmem = s.pending_fb_tmem.clone();
-                self.pending_fb_tmem_srcs = s.pending_fb_tmem_srcs.clone();
-                self.tmem_dirty_from_gpu = s.tmem_dirty_from_gpu;
-                *self.worker_tmem = *s.worker_tmem;
-                self.worker_tile_sizes = s.worker_tile_sizes;
-                // Never assume the WebGL2 renderer's live TMEM matches a rolled-back snapshot:
-                // short (1..=4 frame) rollbacks skip `invalidateAll()`, so always force a full
-                // TMEM upload on the next batch after any restore.
-                self.worker_tmem_valid = false;
-                let _ = self.recompute_guard();
-            }
+    #[inline]
+    fn clear_tmem_poison(mask: &mut [u64; 8], first4: usize, last4: usize) {
+        for c in first4..last4 {
+            mask[c >> 6] &= !(1u64 << (c & 63));
         }
     }
 
     #[inline(always)]
-    pub(crate) fn tmem_dirty_from_gpu(&self) -> bool {
-        self.gpu_mode && self.tmem_dirty_from_gpu
+    fn is_tmem_poisoned(mask: &[u64; 8], chunk: usize) -> bool {
+        (mask[chunk >> 6] & (1u64 << (chunk & 63))) != 0
     }
 
-    #[inline(always)]
-    pub(crate) fn has_shadows(&self) -> bool {
-        self.gpu_mode && !self.gpu_shadow_log.is_empty()
-    }
-
-    #[inline(always)]
-    pub(crate) fn has_deferred_state(&self) -> bool {
-        self.gpu_mode
-            && (!self.gpu_shadow_log.is_empty()
-                || !self.pending_fb_tmem.is_empty()
-                || self.tmem_dirty_from_gpu)
-    }
-
-    #[inline(always)]
-    pub(crate) fn overlaps_pending_fb_tmem(&self, addr: usize, len: usize) -> bool {
-        if !self.gpu_mode || self.pending_fb_tmem_srcs.is_empty() || len == 0 {
-            return false;
-        }
-        let end = addr.saturating_add(len);
-        self.pending_fb_tmem_srcs
-            .iter()
-            .any(|&(lo, hi)| ranges_overlap(addr, end, lo, hi))
+    #[inline]
+    fn clear_pending_fb_tmem(&mut self) {
+        self.pending_fb_tmem.clear();
+        self.pending_tmem_poison = [0u64; 8];
+        self.pending_fb_tmem_tiles = 0;
     }
 
     fn record_target_slot(targets: &mut [GpuFbTarget; 8], base: usize, width: u32, rows: u32) {
@@ -1112,11 +869,16 @@ impl RdpHostQueue {
         }
     }
 
-    fn record_gpu_fb(&mut self, base: usize, width: u32, rows: u32, full_clear: bool) {
-        let new_end = base.saturating_add((width as usize) * (rows as usize) * 2);
+    fn record_gpu_fb(
+        &mut self,
+        base: usize,
+        width: u32,
+        emul_rows: u32,
+        present_rows: u32,
+        full_clear: bool,
+    ) {
+        let new_end = base.saturating_add((width as usize) * (emul_rows as usize) * 2);
         if full_clear {
-            // Only remove a stale pending presentation invalidation when a full clear covers
-            // at least the full extent of the previously invalidated target.
             let b32 = base as u32;
             if let Some(pos) = self.gpu_invalidated_bases[..self.gpu_invalidated_len]
                 .iter()
@@ -1126,16 +888,20 @@ impl RdpHostQueue {
                 self.gpu_invalidated_bases[pos] = self.gpu_invalidated_bases[self.gpu_invalidated_len];
             }
         }
-        Self::record_target_slot(&mut self.gpu_fb_targets, base, width, rows);
-        Self::record_target_slot(&mut self.gpu_present_targets, base, width, rows);
+        Self::record_target_slot(&mut self.gpu_fb_targets, base, width, emul_rows);
+        Self::record_target_slot(&mut self.gpu_present_targets, base, width, present_rows);
     }
 
-    fn evict_gpu_fb(&mut self, base: usize) {
+    fn evict_gpu_fb_hint(&mut self, base: usize) {
         for slot in &mut self.gpu_fb_targets {
             if slot.valid && slot.base == base {
                 slot.valid = false;
             }
         }
+    }
+
+    fn evict_gpu_fb(&mut self, base: usize) {
+        self.evict_gpu_fb_hint(base);
         for slot in &mut self.gpu_present_targets {
             if slot.valid && slot.base == base {
                 slot.valid = false;
@@ -1148,17 +914,15 @@ impl RdpHostQueue {
             return;
         }
         let end = addr.saturating_add(len);
-        let mut fb_changed = false;
         for slot in &mut self.gpu_fb_targets {
             if slot.valid && ranges_overlap(addr, end, slot.base, slot.end) {
                 slot.valid = false;
-                fb_changed = true;
             }
         }
         let mut bases = [(0usize, 0usize); 8];
         let mut count = 0usize;
         for slot in &mut self.gpu_present_targets {
-            if slot.valid && ranges_overlap(addr, end, slot.base, slot.end) {
+            if slot.valid && addr <= slot.base && end >= slot.end {
                 slot.valid = false;
                 bases[count] = (slot.base, slot.end);
                 count += 1;
@@ -1167,90 +931,23 @@ impl RdpHostQueue {
         for &(b, e) in &bases[..count] {
             self.push_gpu_invalidated(b, e);
         }
-        if fb_changed {
-            let _ = self.recompute_guard();
-        }
     }
 
-    #[inline]
-    fn fnv64_bytes(slice: &[u8]) -> u64 {
-        let mut h = 0xcbf2_9ce4_8422_2325u64;
-        for &b in slice {
-            h = (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
-        }
-        h
-    }
-
-    #[inline]
-    fn boundary_hashes(ram: &[u8], base: usize, end: usize) -> (u64, u64) {
-        let end = end.min(ram.len());
-        if base >= end {
-            return (0, 0);
-        }
-        const P: usize = 4096;
-        let first_full = (base + P - 1) & !(P - 1);
-        let last_full = end & !(P - 1);
-        let head = if base < first_full {
-            Self::fnv64_bytes(&ram[base..first_full.min(end)])
-        } else {
-            0
-        };
-        let tail = if end > last_full && last_full >= first_full {
-            Self::fnv64_bytes(&ram[last_full..end])
-        } else {
-            0
-        };
-        (head, tail)
-    }
-
-    /// Re-baseline partial boundary-page hashes for all live presentation targets from `ram`
-    /// after GPU draws, shadow materialization, or snapshot restore.
-    pub(crate) fn refresh_present_hashes(&mut self, ram: &[u8]) {
-        for (i, slot) in self.gpu_present_targets.iter().enumerate() {
-            if slot.valid {
-                self.gpu_present_hashes[i] = Self::boundary_hashes(ram, slot.base, slot.end);
-            }
-        }
-    }
-
-    /// Scan presentation-only `gpu_present_targets` against `dirty` and `ram` and push any
-    /// target whose RDRAM bytes were written by CPU/DMA/SW-RDP onto `gpu_invalidated_bases`
-    /// without ever mutating emulation's `gpu_fb_targets`.
-    fn scan_present_invalidated(&mut self, dirty: &crate::pages::DirtyPages, ram: &[u8]) {
+    /// Scan presentation-only `gpu_present_targets` against `dirty` and invalidate any target
+    /// whose entire interior presentable span was overwritten by host CPU/DMA/SW-RDP writes
+    /// (full-span policy: full CPU-drawn splash/blank frames fall back to VI scanout while
+    /// partial writes on live GPU frames keep displaying the live GPU FBO).
+    fn scan_present_invalidated(&mut self, dirty: &crate::pages::DirtyPages) {
         if !self.gpu_mode {
             return;
         }
-        const P: usize = 4096;
         let mut bases = [(0usize, 0usize); 8];
         let mut count = 0usize;
-        for (i, slot) in self.gpu_present_targets.iter_mut().enumerate() {
+        for slot in &mut self.gpu_present_targets {
             if !slot.valid {
                 continue;
             }
-            let mut written = dirty.any_gpu_written_in_range(slot.base, slot.end);
-            if !written {
-                let end = slot.end.min(ram.len());
-                if slot.base < end {
-                    let first_full = (slot.base + P - 1) & !(P - 1);
-                    let last_full = end & !(P - 1);
-                    let (old_head, old_tail) = self.gpu_present_hashes[i];
-                    if slot.base < first_full && dirty.is_gpu_written_page(slot.base >> 12) {
-                        if Self::fnv64_bytes(&ram[slot.base..first_full.min(end)]) != old_head {
-                            written = true;
-                        }
-                    }
-                    if !written
-                        && end > last_full
-                        && last_full >= first_full
-                        && dirty.is_gpu_written_page(last_full >> 12)
-                    {
-                        if Self::fnv64_bytes(&ram[last_full..end]) != old_tail {
-                            written = true;
-                        }
-                    }
-                }
-            }
-            if written {
+            if dirty.all_gpu_written_in_range(slot.base, slot.end) {
                 slot.valid = false;
                 bases[count] = (slot.base, slot.end);
                 count += 1;
@@ -1258,14 +955,14 @@ impl RdpHostQueue {
         }
         for &(b, e) in &bases[..count] {
             self.push_gpu_invalidated(b, e);
+            dirty.clear_gpu_written_range(b, e);
         }
     }
 
-    /// Invalidate any closed GPU presentation target whose RDRAM pages were written by
-    /// CPU/DMA/SW-RDP since the GPU last drew it, returning one pending invalidated base
-    /// per call (`u32::MAX` when empty). Never mutates emulation state.
-    pub(crate) fn poll_gpu_invalidated(&mut self, dirty: &crate::pages::DirtyPages, ram: &[u8]) -> u32 {
-        self.scan_present_invalidated(dirty, ram);
+    /// Poll one pending invalidated GPU presentation target base (`u32::MAX` when empty).
+    /// Presentation-only: never mutates emulation state.
+    pub(crate) fn poll_gpu_invalidated(&mut self, dirty: &crate::pages::DirtyPages) -> u32 {
+        self.scan_present_invalidated(dirty);
         if self.gpu_invalidated_len == 0 {
             return u32::MAX;
         }
@@ -1296,10 +993,10 @@ impl RdpHostQueue {
         self.gpu_known_z_bases[..self.gpu_known_z_len].contains(&base)
     }
 
-    /// Find the live GPU RGBA5551 color target containing `vram_addr`, preferring the
-    /// largest `base <= vram_addr` so tightly-packed triple buffers (e.g. Mario Tennis)
-    /// resolve to the exact target even when an earlier buffer's 240-row bound overlaps.
-    fn find_gpu_fb(&self, vram_addr: usize, include_active: bool) -> Option<GpuFbTarget> {
+    /// Find a live closed GPU RGBA5551 color target containing `vram_addr`, preferring the
+    /// largest `base <= vram_addr` so tightly-packed triple buffers resolve to the exact target.
+    /// Presentation-only: used solely for closed-target `PKT_FB_TO_TMEM` display hints.
+    fn find_closed_gpu_fb(&self, vram_addr: usize) -> Option<GpuFbTarget> {
         let mut best: Option<GpuFbTarget> = None;
         for &slot in &self.gpu_fb_targets {
             if slot.valid && vram_addr >= slot.base && vram_addr < slot.end {
@@ -1308,32 +1005,17 @@ impl RdpHostQueue {
                 }
             }
         }
-        if include_active && self.active && self.batch_has_color_draw {
-            if vram_addr >= self.c_base && vram_addr < self.c_end {
-                let act = GpuFbTarget {
-                    base: self.c_base,
-                    end: self.c_end,
-                    width: self.fb_w,
-                    valid: true,
-                };
-                if best.map_or(true, |b| act.base >= b.base) {
-                    best = Some(act);
-                }
-            }
-        }
         best
     }
 
-    /// Build a 6-word `PKT_FB_TO_TMEM` packet if `op` (`0x33` LoadBlock / `0x34` LoadTile)
-    /// reads an RGBA5551 tile/block from a live GPU ColorTarget.
-    fn try_build_fb_to_tmem(
-        &mut self,
-        rdp: &mut RdpState,
+    /// Parse an RGBA5551 `LoadBlock` (`0x33`, stride 0) or `LoadTile` (`0x34`) into
+    /// `(is_block, tile, ti_width, tmem_off_words, tmem_stride_words, vram_addr, width, height, dxt, sz)`.
+    fn parse_fb_to_tmem(
+        rdp: &RdpState,
         op: u8,
         w0: u32,
         w1: u32,
-        include_active: bool,
-    ) -> Option<[u64; FB_TO_TMEM_WORDS]> {
+    ) -> Option<(bool, usize, u32, u32, u32, usize, u32, u32, u32, u64)> {
         if op != 0x33 && op != 0x34 {
             return None;
         }
@@ -1361,6 +1043,9 @@ impl RdpHostQueue {
         let tmem_stride_words = (((raw_tile >> 41) & 511) as u32) << 2;
 
         let is_block = op == 0x33;
+        if is_block && tmem_stride_words != 0 {
+            return None;
+        }
         let (vram_addr, width, height, dxt) = if is_block {
             let pixel_count = (shi.wrapping_sub(slo).wrapping_add(1)) & 0xfff;
             if pixel_count == 0 || pixel_count > 2048 {
@@ -1389,29 +1074,43 @@ impl RdpHostQueue {
             );
             (vram_addr, width, height, 0u32)
         };
-
-        let fb = self.find_gpu_fb(vram_addr, include_active)?;
-
         let sz = sizes_of((slo << 12) | tlo, (shi << 12) | thi);
-        if rdp.tile_sizes[tile] != sz {
-            rdp.tile_sizes[tile] = sz;
-            rdp.scratch.invalidate_tile(tile);
-        }
-        self.worker_tile_sizes[tile] = sz;
-        // Poison worker_tmem over the GPU-written TMEM span so any subsequent CPU TMEM load
-        // into the same words is guaranteed not to be diff-trimmed away!
-        let span = if is_block || tmem_stride_words == 0 {
+        Some((is_block, tile, ti_width, tmem_off_words, tmem_stride_words, vram_addr, width, height, dxt, sz))
+    }
+
+    fn fb_to_tmem_span_u16(
+        is_block: bool,
+        tmem_stride_words: u32,
+        width: u32,
+        height: u32,
+    ) -> usize {
+        if is_block || tmem_stride_words == 0 {
             (width as usize).min(2048)
         } else {
-            ((height as usize) * (tmem_stride_words as usize)).min(2048)
-        };
-        let off = (tmem_off_words as usize) & 0x7ff;
-        for k in 0..span {
-            self.worker_tmem[(off + k) & 0x7ff] ^= 0xffff;
+            ((height as usize) * (width as usize).max(tmem_stride_words as usize)).min(2048)
         }
+    }
 
+    fn encode_fb_to_tmem_pkt(
+        rdp_tex_image: u64,
+        w0: u32,
+        w1: u32,
+        fb: GpuFbTarget,
+        is_block: bool,
+        hint: bool,
+        tile: usize,
+        ti_width: u32,
+        tmem_off_words: u32,
+        tmem_stride_words: u32,
+        vram_addr: usize,
+        width: u32,
+        height: u32,
+        dxt: u32,
+        sz: u64,
+    ) -> [u64; FB_TO_TMEM_WORDS] {
         let hdr = (PKT_FB_TO_TMEM << 62)
             | (u64::from(is_block) << 61)
+            | if hint { PKT_FB_TO_TMEM_HINT } else { 0 }
             | ((tile as u64) << 56)
             | (((fb.base as u64) & 0x00ff_ffff) << 32)
             | ((vram_addr as u64) & 0xffff_ffff);
@@ -1423,7 +1122,98 @@ impl RdpHostQueue {
             | (((height as u64) & 0xfff) << 32)
             | (dxt as u64);
         let raw_cmd = ((w0 as u64) << 32) | (w1 as u64);
-        Some([hdr, sz, dims, size_dxt, rdp.tex_image, raw_cmd])
+        [hdr, sz, dims, size_dxt, rdp_tex_image, raw_cmd]
+    }
+
+    /// Build a deterministic `PKT_FB_TO_TMEM` packet (no hint bit) for a texture load
+    /// overlapping the currently OPEN batch. Uses ONLY guest RDP state and open batch
+    /// geometry (never `gpu_fb_targets` or `gpu_known_z_bases`).
+    fn try_build_open_fb_to_tmem(
+        &mut self,
+        rdp: &mut RdpState,
+        op: u8,
+        w0: u32,
+        w1: u32,
+        load_lo: usize,
+        load_hi: usize,
+    ) -> Option<[u64; FB_TO_TMEM_WORDS]> {
+        if !self.active || self.batch_started_as_z_clear || self.c_base == self.z_base {
+            return None;
+        }
+        let y_off = (self.batch_y_lo as usize) * (self.fb_w as usize) * 2;
+        if self.has_z && ranges_overlap(load_lo, load_hi, self.z_base + y_off, self.z_end) {
+            return None;
+        }
+        let (is_block, tile, ti_width, tmem_off_words, tmem_stride_words, vram_addr, width, height, dxt, sz) =
+            Self::parse_fb_to_tmem(rdp, op, w0, w1)?;
+        if vram_addr < self.c_base || vram_addr >= self.c_end {
+            return None;
+        }
+        if rdp.tile_sizes[tile] != sz {
+            rdp.tile_sizes[tile] = sz;
+            rdp.scratch.invalidate_tile(tile);
+        }
+        self.worker_tile_sizes[tile] = sz;
+        let fb = GpuFbTarget {
+            base: self.c_base,
+            end: self.c_end,
+            width: self.fb_w,
+            valid: true,
+        };
+        let span = Self::fb_to_tmem_span_u16(is_block, tmem_stride_words, width, height);
+        Self::poison_tmem_span(&mut self.worker_tmem_poison, tmem_off_words as usize, span);
+        Some(Self::encode_fb_to_tmem_pkt(
+            rdp.tex_image,
+            w0,
+            w1,
+            fb,
+            is_block,
+            false,
+            tile,
+            ti_width,
+            tmem_off_words,
+            tmem_stride_words,
+            vram_addr,
+            width,
+            height,
+            dxt,
+            sz,
+        ))
+    }
+
+    /// Build a display-only `PKT_FB_TO_TMEM` hint packet (bit 60 set) when a texture load
+    /// reads from a closed GPU ColorTarget in `gpu_fb_targets`. Never mutates `rdp` state
+    /// (the caller has already executed the canonical software `tmem::load` / `tmem::load_range`).
+    /// Returns `(packet, tile, tmem_off_words, span_u16)`.
+    fn try_build_closed_fb_to_tmem_hint(
+        &self,
+        rdp: &RdpState,
+        op: u8,
+        w0: u32,
+        w1: u32,
+    ) -> Option<([u64; FB_TO_TMEM_WORDS], usize, usize, usize)> {
+        let (is_block, tile, ti_width, tmem_off_words, tmem_stride_words, vram_addr, width, height, dxt, sz) =
+            Self::parse_fb_to_tmem(rdp, op, w0, w1)?;
+        let fb = self.find_closed_gpu_fb(vram_addr)?;
+        let span = Self::fb_to_tmem_span_u16(is_block, tmem_stride_words, width, height);
+        let pkt = Self::encode_fb_to_tmem_pkt(
+            rdp.tex_image,
+            w0,
+            w1,
+            fb,
+            is_block,
+            true,
+            tile,
+            ti_width,
+            tmem_off_words,
+            tmem_stride_words,
+            vram_addr,
+            width,
+            height,
+            dxt,
+            sz,
+        );
+        Some((pkt, tile, tmem_off_words as usize, span))
     }
 
     /// Invalidate worker state (called on snapshot/checkpoint restore or enable toggle).
@@ -1435,6 +1225,7 @@ impl RdpHostQueue {
         self.need_init_fb = false;
         self.no_new_batch = false;
         self.worker_tmem_valid = false;
+        self.worker_tmem_poison = [0u64; 8];
         self.c_base = 0;
         self.c_end = 0;
         self.z_base = 0;
@@ -1456,28 +1247,16 @@ impl RdpHostQueue {
         self.has_saved_tmem = false;
         self.gpu_fb_targets = [GpuFbTarget::default(); 8];
         self.gpu_present_targets = [GpuFbTarget::default(); 8];
-        self.gpu_present_hashes = [(0, 0); 8];
         self.gpu_invalidated_len = 0;
         self.gpu_known_z_len = 0;
-        self.gpu_shadow_log.clear();
-        self.gpu_shadow_bytes = 0;
-        self.batch_init_tmem = None;
         self.batch_has_color_draw = false;
-        self.batch_has_z_write = false;
-        self.batch_reads_z = false;
-        self.batch_is_z_clear = false;
         self.batch_starts_full_clear = false;
-        self.batch_full_z_clear = false;
-        self.batch_has_fb_to_tmem = false;
-        self.batch_preserve_prev_tmem = false;
-        self.batch_z_needs_tmem = false;
-        self.batch_z_needs_color_cov = false;
+        self.batch_started_as_z_clear = false;
         self.batch_max_row = 0;
+        self.canonical_batch_words = 0;
         self.cancelled_on_host = false;
-        self.tmem_dirty_from_gpu = false;
-        self.pending_fb_tmem.clear();
-        self.pending_fb_tmem_srcs.clear();
-        self.batch_fb_tmem_srcs.clear();
+        self.pending_prefix_words = (0, 0);
+        self.clear_pending_fb_tmem();
     }
 
     /// True if `rdp_step_chunk` must yield to JS (`SYNC_BARRIER` or `PUSH_CHUNK`).
@@ -1486,181 +1265,9 @@ impl RdpHostQueue {
         self.need_sync || self.want_push
     }
 
-    /// True if any active batch OR retained closed GPU shadow requires CPU/DMA hazard guarding.
+    /// True if `[addr, addr + len)` overlaps the active worker-owned FB or ZB.
     #[inline(always)]
-    pub fn has_guard(&self) -> bool {
-        self.active || self.guard_c_len != 0 || self.guard_z_len != 0
-    }
-
-    /// Recompute `guard_c_lo/len` and `guard_z_lo/len` to cover the active batch (if any) plus
-    /// every unmaterialized closed GPU shadow range. Returns `true` if every range fit within
-    /// two `MAX_GUARD_MERGE_SPAN` windows, or `false` if the caller must materialize shadows
-    /// (never silently evicting unreplayed draws!).
-    pub(crate) fn recompute_guard(&mut self) -> bool {
-        let mut c_lo = usize::MAX;
-        let mut c_hi = 0usize;
-        let mut z_lo = usize::MAX;
-        let mut z_hi = 0usize;
-        if self.active {
-            let y_off = (self.batch_y_lo as usize) * (self.fb_w as usize) * 2;
-            c_lo = (self.c_base + y_off) & !7;
-            c_hi = (self.c_end + 7) & !7;
-            if self.has_z {
-                z_lo = (self.z_base + y_off) & !7;
-                z_hi = (self.z_end + 7) & !7;
-            }
-        }
-        #[inline]
-        fn fit_window(
-            s_lo: usize,
-            s_hi: usize,
-            c_lo: &mut usize,
-            c_hi: &mut usize,
-            z_lo: &mut usize,
-            z_hi: &mut usize,
-        ) -> bool {
-            let c_span = if *c_hi != 0 {
-                let span = (*c_hi).max(s_hi) - (*c_lo).min(s_lo);
-                (span <= MAX_GUARD_MERGE_SPAN).then_some(span)
-            } else {
-                None
-            };
-            let z_span = if *z_hi != 0 {
-                let span = (*z_hi).max(s_hi) - (*z_lo).min(s_lo);
-                (span <= MAX_GUARD_MERGE_SPAN).then_some(span)
-            } else {
-                None
-            };
-            match (c_span, z_span) {
-                (Some(cs), Some(zs)) => {
-                    if cs <= zs {
-                        *c_lo = (*c_lo).min(s_lo);
-                        *c_hi = (*c_hi).max(s_hi);
-                    } else {
-                        *z_lo = (*z_lo).min(s_lo);
-                        *z_hi = (*z_hi).max(s_hi);
-                    }
-                    true
-                }
-                (Some(_), None) => {
-                    *c_lo = (*c_lo).min(s_lo);
-                    *c_hi = (*c_hi).max(s_hi);
-                    true
-                }
-                (None, Some(_)) => {
-                    *z_lo = (*z_lo).min(s_lo);
-                    *z_hi = (*z_hi).max(s_hi);
-                    true
-                }
-                (None, None) => {
-                    if *c_hi == 0 {
-                        *c_lo = s_lo;
-                        *c_hi = s_hi;
-                        true
-                    } else if *z_hi == 0 {
-                        *z_lo = s_lo;
-                        *z_hi = s_hi;
-                        true
-                    } else {
-                        false
-                    }
-                }
-            }
-        }
-        let mut all_fit = true;
-        if self.gpu_mode {
-            let has_unmat_color = self
-                .gpu_shadow_log
-                .iter()
-                .any(|x| x.has_color && !x.color_materialized);
-            // Pass 1: Z shadow ranges (including Z-buffers read/written by unmaterialized color
-            // draws, and already-materialized Z clears while earlier unmaterialized color draws
-            // remain so a later color replay cannot overwrite a subsequent CPU Z write).
-            for e in &self.gpu_shadow_log {
-                let guard_z = ((e.is_z_clear || e.has_z_write)
-                    && (!e.z_materialized || has_unmat_color))
-                    || (e.reads_z && e.has_color && !e.color_materialized);
-                if !guard_z || e.z_end <= e.z_guard_lo {
-                    continue;
-                }
-                let s_lo = e.z_guard_lo & !7;
-                let s_hi = (e.z_end + 7) & !7;
-                if !fit_window(s_lo, s_hi, &mut c_lo, &mut c_hi, &mut z_lo, &mut z_hi) {
-                    all_fit = false;
-                }
-            }
-            // Pass 2: Color shadow ranges.
-            for e in &self.gpu_shadow_log {
-                if !e.has_color || e.color_materialized || e.c_end <= e.c_guard_lo {
-                    continue;
-                }
-                let s_lo = e.c_guard_lo & !7;
-                let s_hi = (e.c_end + 7) & !7;
-                if !fit_window(s_lo, s_hi, &mut c_lo, &mut c_hi, &mut z_lo, &mut z_hi) {
-                    all_fit = false;
-                }
-            }
-            // Pass 3: Source framebuffers referenced by pending or closed `PKT_FB_TO_TMEM` loads.
-            for &(lo, hi) in &self.pending_fb_tmem_srcs {
-                if hi <= lo {
-                    continue;
-                }
-                let s_lo = lo & !7;
-                let s_hi = (hi + 7) & !7;
-                if !fit_window(s_lo, s_hi, &mut c_lo, &mut c_hi, &mut z_lo, &mut z_hi) {
-                    all_fit = false;
-                }
-            }
-            for e in &self.gpu_shadow_log {
-                if e.fb_tmem_srcs.is_empty() {
-                    continue;
-                }
-                if !e.color_materialized || !e.z_materialized || self.tmem_dirty_from_gpu {
-                    for &(lo, hi) in &e.fb_tmem_srcs {
-                        if hi <= lo {
-                            continue;
-                        }
-                        let s_lo = lo & !7;
-                        let s_hi = (hi + 7) & !7;
-                        if !fit_window(s_lo, s_hi, &mut c_lo, &mut c_hi, &mut z_lo, &mut z_hi) {
-                            all_fit = false;
-                        }
-                    }
-                }
-            }
-            // Pass 4 (best-effort, deterministic emulation state only): keep live `gpu_fb_targets`
-            // guarded when they fit within the 2 windows without forcing materialization, so CPU
-            // writes to boundary pages after shadow drain still invalidate both `gpu_fb_targets`
-            // and `gpu_present_targets` byte-exact.
-            for slot in &self.gpu_fb_targets {
-                if !slot.valid || slot.end <= slot.base {
-                    continue;
-                }
-                let s_lo = slot.base & !7;
-                let s_hi = (slot.end + 7) & !7;
-                let _ = fit_window(s_lo, s_hi, &mut c_lo, &mut c_hi, &mut z_lo, &mut z_hi);
-            }
-        }
-        if c_hi > c_lo {
-            self.guard_c_lo = c_lo;
-            self.guard_c_len = c_hi - c_lo;
-        } else {
-            self.guard_c_lo = 0;
-            self.guard_c_len = 0;
-        }
-        if z_hi > z_lo {
-            self.guard_z_lo = z_lo;
-            self.guard_z_len = z_hi - z_lo;
-        } else {
-            self.guard_z_lo = 0;
-            self.guard_z_len = 0;
-        }
-        all_fit
-    }
-
-    /// True if `[addr, addr + len)` overlaps the active worker/GPU-owned FB or ZB.
-    #[inline(always)]
-    pub fn overlaps_active(&self, addr: usize, len: usize) -> bool {
+    pub fn overlaps(&self, addr: usize, len: usize) -> bool {
         if !self.active || len == 0 {
             return false;
         }
@@ -1668,584 +1275,6 @@ impl RdpHostQueue {
         let y_off = (self.batch_y_lo as usize) * (self.fb_w as usize) * 2;
         ranges_overlap(addr, end, self.c_base + y_off, self.c_end)
             || (self.has_z && ranges_overlap(addr, end, self.z_base + y_off, self.z_end))
-    }
-
-    /// True if `[addr, addr + len)` overlaps any unmaterialized closed GPU color shadow.
-    #[inline(always)]
-    pub(crate) fn overlaps_shadow_color(&self, addr: usize, len: usize) -> bool {
-        if !self.gpu_mode || self.gpu_shadow_log.is_empty() || len == 0 {
-            return false;
-        }
-        let end = addr.saturating_add(len);
-        for e in &self.gpu_shadow_log {
-            if e.has_color && !e.color_materialized && ranges_overlap(addr, end, e.c_guard_lo, e.c_end) {
-                return true;
-            }
-        }
-        false
-    }
-
-    /// True if `[addr, addr + len)` overlaps any unmaterialized closed GPU Z write/clear.
-    #[inline(always)]
-    pub(crate) fn overlaps_shadow_z_write(&self, addr: usize, len: usize) -> bool {
-        if !self.gpu_mode || self.gpu_shadow_log.is_empty() || len == 0 {
-            return false;
-        }
-        let end = addr.saturating_add(len);
-        for e in &self.gpu_shadow_log {
-            if (e.is_z_clear || e.has_z_write)
-                && !e.z_materialized
-                && ranges_overlap(addr, end, e.z_guard_lo, e.z_end)
-            {
-                return true;
-            }
-        }
-        false
-    }
-
-    /// True if `[addr, addr + len)` overlaps any unmaterialized closed GPU Z shadow
-    /// (including Z ranges read/written by unmaterialized color draws, and already-materialized
-    /// Z clears while earlier unmaterialized color draws remain).
-    #[inline(always)]
-    pub(crate) fn overlaps_shadow_z(&self, addr: usize, len: usize) -> bool {
-        if !self.gpu_mode || self.gpu_shadow_log.is_empty() || len == 0 {
-            return false;
-        }
-        let end = addr.saturating_add(len);
-        let has_unmat_color = self
-            .gpu_shadow_log
-            .iter()
-            .any(|x| x.has_color && !x.color_materialized);
-        for e in &self.gpu_shadow_log {
-            let active_z = ((e.is_z_clear || e.has_z_write)
-                && (!e.z_materialized || has_unmat_color))
-                || (e.reads_z && e.has_color && !e.color_materialized);
-            if active_z && ranges_overlap(addr, end, e.z_guard_lo, e.z_end) {
-                return true;
-            }
-        }
-        false
-    }
-
-    /// True if `[addr, addr + len)` overlaps any R2T source framebuffer referenced by a
-    /// pending or closed `PKT_FB_TO_TMEM` packet.
-    #[inline(always)]
-    fn overlaps_closed_fb_tmem_srcs(&self, addr: usize, len: usize) -> bool {
-        if !self.gpu_mode || self.gpu_shadow_log.is_empty() || len == 0 {
-            return false;
-        }
-        let end = addr.saturating_add(len);
-        for e in &self.gpu_shadow_log {
-            if !e.fb_tmem_srcs.is_empty()
-                && (!e.color_materialized || !e.z_materialized || self.tmem_dirty_from_gpu)
-            {
-                for &(lo, hi) in &e.fb_tmem_srcs {
-                    if ranges_overlap(addr, end, lo, hi) {
-                        return true;
-                    }
-                }
-            }
-        }
-        false
-    }
-
-    /// True if `[addr, addr + len)` overlaps any retained closed GPU shadow (Color, Z, or R2T source).
-    #[inline(always)]
-    pub fn overlaps_shadow(&self, addr: usize, len: usize) -> bool {
-        self.overlaps_shadow_color(addr, len)
-            || self.overlaps_shadow_z(addr, len)
-            || self.overlaps_pending_fb_tmem(addr, len)
-            || self.overlaps_closed_fb_tmem_srcs(addr, len)
-    }
-
-    /// True if `[addr, addr + len)` overlaps the active batch OR any retained closed GPU shadow.
-    #[inline(always)]
-    pub fn overlaps(&self, addr: usize, len: usize) -> bool {
-        self.overlaps_active(addr, len) || self.overlaps_shadow(addr, len)
-    }
-
-    /// Prune superseded prefix entries from `gpu_shadow_log` once neither their Color nor Z
-    /// is still needed by any later unmaterialized entry.
-    fn prune_shadow_log(&mut self) {
-        if self.gpu_shadow_log.is_empty() {
-            return;
-        }
-        // Only prune from the front while an entry has no unmaterialized output AND no later
-        // unmaterialized entry or GPU-diverged TMEM depends on it.
-        if self.tmem_dirty_from_gpu || !self.pending_fb_tmem.is_empty() {
-            return;
-        }
-        let any_later_fb_tmem = self
-            .gpu_shadow_log
-            .iter()
-            .any(|e| e.has_fb_to_tmem && (!e.color_materialized || !e.z_materialized));
-        if any_later_fb_tmem {
-            return;
-        }
-        let mut drop_n = 0usize;
-        for (idx, e) in self.gpu_shadow_log.iter().enumerate() {
-            let color_done = !e.has_color || e.color_materialized;
-            let z_done = !(e.is_z_clear || e.has_z_write) || e.z_materialized;
-            if !color_done || !z_done {
-                break;
-            }
-            // Keep a Z-clear/Z-write entry if any later unmaterialized color entry reads/writes overlapping Z!
-            let z_needed_later = (e.is_z_clear || e.has_z_write)
-                && self.gpu_shadow_log[idx + 1..].iter().any(|later| {
-                    later.has_color
-                        && !later.color_materialized
-                        && (later.reads_z || later.has_z_write)
-                        && ranges_overlap(later.z_guard_lo, later.z_end, e.z_guard_lo, e.z_end)
-                });
-            if z_needed_later {
-                break;
-            }
-            drop_n += 1;
-        }
-        if drop_n > 0 {
-            for e in self.gpu_shadow_log.drain(..drop_n) {
-                self.gpu_shadow_bytes = self.gpu_shadow_bytes.saturating_sub(e.byte_cost);
-            }
-        }
-    }
-
-    /// Pure read-only projection of all pending closed GPU shadows and pending FB-to-TMEM loads
-    /// onto scratch `(rdp, ram)` without mutating `self`, live `Machine::ram`, `DirtyPages`,
-    /// or `sync_digest`. Used by `vi_scan_now`, `write_checkpoint`, `digest`, and `sync_digest`.
-    #[cold]
-    #[inline(never)]
-    pub(crate) fn project_shadows_onto(&self, rdp: &mut RdpState, ram: &mut [u8]) {
-        if !self.has_deferred_state() {
-            return;
-        }
-        let saved_regs = write_state_regs_array(rdp);
-        let saved_tmem = Arc::clone(&rdp.tmem);
-        let saved_z_only = rdp.scratch.z_only;
-        let saved_z_only_base = rdp.scratch.z_only_base;
-        rdp.scratch.z_only = false;
-        let mut run = Run::default();
-        for entry in &self.gpu_shadow_log {
-            if !entry.preserve_prev_tmem {
-                if let Some(ref init_tm) = entry.init_tmem {
-                    rdp.tmem = Arc::clone(init_tm);
-                    rdp.scratch.invalidate_tmem();
-                }
-            }
-            let res = Self::replay_packets_pure(
-                &entry.cmds,
-                false,
-                true,
-                entry.preserve_prev_tmem,
-                rdp,
-                ram,
-                &mut run,
-            );
-            debug_assert!(res.is_ok(), "GPU shadow projection replay failed");
-        }
-        if !self.pending_fb_tmem.is_empty() {
-            read_state_regs(rdp, &saved_regs);
-            let res = Self::replay_packets_pure(
-                &self.pending_fb_tmem,
-                false,
-                true,
-                true,
-                rdp,
-                ram,
-                &mut run,
-            );
-            debug_assert!(res.is_ok(), "GPU pending FB-to-TMEM projection replay failed");
-        }
-        rdp.scratch.z_only = saved_z_only;
-        rdp.scratch.z_only_base = saved_z_only_base;
-        if !(self.tmem_dirty_from_gpu || !self.pending_fb_tmem.is_empty()) {
-            rdp.tmem = saved_tmem;
-        } else {
-            rdp.scratch.invalidate_tmem();
-        }
-        read_state_regs(rdp, &saved_regs);
-    }
-
-    /// Fast deterministic Z-only materialization for read-only CPU Z-buffer accesses that do
-    /// not overlap any unmaterialized Color shadow. Never mutates color RDRAM.
-    /// Falls back to exact full chronological materialization whenever depth decisions could
-    /// depend on framebuffer coverage, unmaterialized R2T textures, >4 Z bases, or a Z-buffer
-    /// without a preceding `full_z_clear` in `gpu_shadow_log`.
-    #[cold]
-    #[inline(never)]
-    pub(crate) fn materialize_z_shadow_overlapping(
-        &mut self,
-        addr: usize,
-        len: usize,
-        rdp: &mut RdpState,
-        ram: &mut [u8],
-        dirty: &crate::pages::DirtyPages,
-    ) {
-        if !self.gpu_mode || self.gpu_shadow_log.is_empty() || len == 0 {
-            return;
-        }
-        let end = addr.saturating_add(len);
-        // Find which Z base(s) are hit by `[addr, end)` and still need Z materialization.
-        let mut targets = [0usize; 4];
-        let mut target_n = 0usize;
-        for e in &self.gpu_shadow_log {
-            if (e.is_z_clear || e.has_z_write)
-                && !e.z_materialized
-                && ranges_overlap(addr, end, e.z_guard_lo, e.z_end)
-                && !targets[..target_n].contains(&e.z_base)
-            {
-                if target_n < targets.len() {
-                    targets[target_n] = e.z_base;
-                    target_n += 1;
-                } else {
-                    self.materialize_all_shadows(rdp, ram, dirty);
-                    return;
-                }
-            }
-        }
-        if target_n == 0 {
-            return;
-        }
-        // Verify Z-only replay is provably bit-exact with full software replay:
-        // 1. No matching Z entry depends on framebuffer memory coverage (`z_needs_color_cov`)
-        //    or R2T-fed alpha test (`z_needs_tmem && (has_fb_to_tmem || preserve_prev_tmem)`).
-        // 2. Every unmaterialized color entry that reads/writes a target Z range is preceded by
-        //    a `full_z_clear` in `gpu_shadow_log` covering its ENTIRE `[z_guard_lo, z_end)` range
-        //    (so a short 3-row/20-row clear cannot authorize Z-only replay for a 240-row draw!).
-        let mut seen_full_z_clear_range: [(usize, usize); 4] = [(usize::MAX, 0); 4];
-        for e in &self.gpu_shadow_log {
-            if let Some(ti) = targets[..target_n].iter().position(|&b| b == e.z_base) {
-                if e.is_z_clear && e.full_z_clear {
-                    let (lo, hi) = seen_full_z_clear_range[ti];
-                    if hi == 0 {
-                        seen_full_z_clear_range[ti] = (e.z_guard_lo, e.z_end);
-                    } else if e.z_guard_lo <= hi && e.z_end >= lo {
-                        seen_full_z_clear_range[ti] = (lo.min(e.z_guard_lo), hi.max(e.z_end));
-                    } else if (e.z_end - e.z_guard_lo) >= (hi - lo) {
-                        seen_full_z_clear_range[ti] = (e.z_guard_lo, e.z_end);
-                    }
-                }
-                if (e.is_z_clear || e.has_z_write)
-                    && !e.z_materialized
-                    && (e.z_needs_color_cov
-                        || (e.z_needs_tmem && (e.has_fb_to_tmem || e.preserve_prev_tmem)))
-                {
-                    self.materialize_all_shadows(rdp, ram, dirty);
-                    return;
-                }
-                if e.has_color && !e.color_materialized && (e.reads_z || e.has_z_write) {
-                    let (cl_lo, cl_hi) = seen_full_z_clear_range[ti];
-                    if cl_hi == 0 || cl_lo > e.z_guard_lo || cl_hi < e.z_end {
-                        self.materialize_all_shadows(rdp, ram, dirty);
-                        return;
-                    }
-                }
-            }
-        }
-
-        let saved_regs = write_state_regs_array(rdp);
-        let saved_tmem = Arc::clone(&rdp.tmem);
-        let saved_z_only = rdp.scratch.z_only;
-        let saved_z_only_base = rdp.scratch.z_only_base;
-
-        let mut run = Run::default();
-        for e in &mut self.gpu_shadow_log {
-            if !(e.is_z_clear || e.has_z_write) || e.z_materialized {
-                continue;
-            }
-            if !targets[..target_n].contains(&e.z_base) {
-                continue;
-            }
-            rdp.scratch.z_only = true;
-            rdp.scratch.z_only_base = e.z_base as u32;
-            if e.z_needs_tmem && !e.preserve_prev_tmem {
-                if let Some(ref init_tm) = e.init_tmem {
-                    rdp.tmem = Arc::clone(init_tm);
-                    rdp.scratch.invalidate_tmem();
-                }
-            }
-            let res = Self::replay_packets_pure(
-                &e.cmds,
-                true,
-                e.z_needs_tmem,
-                e.preserve_prev_tmem,
-                rdp,
-                ram,
-                &mut run,
-            );
-            debug_assert!(res.is_ok(), "GPU Z-only shadow replay failed");
-            e.z_materialized = true;
-        }
-        for &(lo, hi) in run.finish().dirty_ranges() {
-            dirty.mark_shadow_range(lo, hi - lo);
-        }
-        self.refresh_present_hashes(ram);
-
-        rdp.scratch.z_only = saved_z_only;
-        rdp.scratch.z_only_base = saved_z_only_base;
-        rdp.tmem = saved_tmem;
-        read_state_regs(rdp, &saved_regs);
-
-        self.prune_shadow_log();
-        let _ = self.recompute_guard();
-    }
-
-    /// Deterministically materialize ALL retained closed GPU shadows and pending FB-to-TMEM
-    /// loads into `ram` and canonical `rdp.tmem` in exact chronological submission order.
-    /// Always marks materialized pages via `mark_shadow_range` so unrelated GPU FBOs stay valid;
-    /// the triggering CPU/DMA write itself marks `dirty.mark_range` and invalidates its exact bytes.
-    #[cold]
-    #[inline(never)]
-    pub(crate) fn materialize_all_shadows(
-        &mut self,
-        rdp: &mut RdpState,
-        ram: &mut [u8],
-        dirty: &crate::pages::DirtyPages,
-    ) {
-        if !self.has_deferred_state() {
-            return;
-        }
-        self.scan_present_invalidated(dirty, ram);
-        let entries = core::mem::take(&mut self.gpu_shadow_log);
-        let pending_tmem = core::mem::take(&mut self.pending_fb_tmem);
-        self.pending_fb_tmem_srcs.clear();
-        let was_tmem_dirty = self.tmem_dirty_from_gpu || !pending_tmem.is_empty();
-        self.tmem_dirty_from_gpu = false;
-        self.gpu_shadow_bytes = 0;
-        let _ = self.recompute_guard();
-
-        let saved_regs = write_state_regs_array(rdp);
-        let saved_tmem = Arc::clone(&rdp.tmem);
-        let saved_z_only = rdp.scratch.z_only;
-        let saved_z_only_base = rdp.scratch.z_only_base;
-        rdp.scratch.z_only = false;
-
-        let mut run = Run::default();
-        for entry in &entries {
-            if !entry.preserve_prev_tmem {
-                if let Some(ref init_tm) = entry.init_tmem {
-                    rdp.tmem = Arc::clone(init_tm);
-                    rdp.scratch.invalidate_tmem();
-                }
-            }
-            let res = Self::replay_packets_pure(
-                &entry.cmds,
-                false,
-                true,
-                entry.preserve_prev_tmem,
-                rdp,
-                ram,
-                &mut run,
-            );
-            debug_assert!(res.is_ok(), "GPU chronological shadow replay failed");
-        }
-        if !pending_tmem.is_empty() {
-            read_state_regs(rdp, &saved_regs);
-            let res = Self::replay_packets_pure(&pending_tmem, false, true, true, rdp, ram, &mut run);
-            debug_assert!(res.is_ok(), "GPU pending FB-to-TMEM replay failed");
-        }
-        let outcome = run.finish();
-        for &(lo, hi) in outcome.dirty_ranges() {
-            dirty.mark_shadow_range(lo, hi - lo);
-        }
-
-        rdp.scratch.z_only = saved_z_only;
-        rdp.scratch.z_only_base = saved_z_only_base;
-        if was_tmem_dirty {
-            rdp.scratch.invalidate_tmem();
-            self.worker_tmem_valid = false;
-        } else {
-            rdp.tmem = saved_tmem;
-        }
-        read_state_regs(rdp, &saved_regs);
-        self.refresh_present_hashes(ram);
-    }
-
-    /// Materialize shadows and pending FB-to-TMEM loads into a `Run` (for paths that only have
-    /// `&mut Run`, e.g. `stream_bytes` / `process_draw_cmd`).
-    #[cold]
-    #[inline(never)]
-    fn materialize_all_shadows_into_run(
-        &mut self,
-        rdp: &mut RdpState,
-        ram: &mut [u8],
-        out: &mut Run,
-    ) {
-        if !self.has_deferred_state() {
-            return;
-        }
-        let entries = core::mem::take(&mut self.gpu_shadow_log);
-        let pending_tmem = core::mem::take(&mut self.pending_fb_tmem);
-        self.pending_fb_tmem_srcs.clear();
-        let was_tmem_dirty = self.tmem_dirty_from_gpu || !pending_tmem.is_empty();
-        self.tmem_dirty_from_gpu = false;
-        self.gpu_shadow_bytes = 0;
-        let _ = self.recompute_guard();
-
-        let saved_regs = write_state_regs_array(rdp);
-        let saved_tmem = Arc::clone(&rdp.tmem);
-        let saved_z_only = rdp.scratch.z_only;
-        let saved_z_only_base = rdp.scratch.z_only_base;
-        rdp.scratch.z_only = false;
-
-        let mut run = Run::default();
-        for entry in &entries {
-            if !entry.preserve_prev_tmem {
-                if let Some(ref init_tm) = entry.init_tmem {
-                    rdp.tmem = Arc::clone(init_tm);
-                    rdp.scratch.invalidate_tmem();
-                }
-            }
-            let res = Self::replay_packets_pure(
-                &entry.cmds,
-                false,
-                true,
-                entry.preserve_prev_tmem,
-                rdp,
-                ram,
-                &mut run,
-            );
-            debug_assert!(res.is_ok(), "GPU chronological shadow replay failed");
-        }
-        if !pending_tmem.is_empty() {
-            read_state_regs(rdp, &saved_regs);
-            let res = Self::replay_packets_pure(&pending_tmem, false, true, true, rdp, ram, &mut run);
-            debug_assert!(res.is_ok(), "GPU pending FB-to-TMEM replay failed");
-        }
-        for &(lo, hi) in run.finish().dirty_ranges() {
-            out.shadow_dirty.mark(lo, hi - lo);
-        }
-
-        rdp.scratch.z_only = saved_z_only;
-        rdp.scratch.z_only_base = saved_z_only_base;
-        if was_tmem_dirty {
-            rdp.scratch.invalidate_tmem();
-            self.worker_tmem_valid = false;
-        } else {
-            rdp.tmem = saved_tmem;
-        }
-        read_state_regs(rdp, &saved_regs);
-        self.refresh_present_hashes(ram);
-    }
-
-    fn replay_packets_pure(
-        cmds: &[u64],
-        z_only: bool,
-        load_tmem: bool,
-        preserve_init_tmem: bool,
-        rdp: &mut RdpState,
-        ram: &mut [u8],
-        out: &mut Run,
-    ) -> Result<(), ()> {
-        let mut scratch = rdp
-            .scratch
-            .span
-            .take()
-            .unwrap_or_else(|| Box::new(SpanScratch::new()));
-        let total_words = cmds.len();
-        let mut i = 0usize;
-        let mut res = Ok(());
-        while i < total_words {
-            let hdr = cmds[i];
-            let tag = hdr >> 62;
-            match tag {
-                PKT_RAW => {
-                    let op = ((hdr >> 56) & 0x3f) as u8;
-                    let Some(need) = command_words(op) else {
-                        res = Err(());
-                        break;
-                    };
-                    if i + need > total_words {
-                        res = Err(());
-                        break;
-                    }
-                    if rdp.execute(ram, &cmds[i..i + need], out, &mut scratch).is_err() {
-                        res = Err(());
-                        break;
-                    }
-                    i += need;
-                }
-                PKT_TMEM_PATCH => {
-                    let tile = ((hdr >> 56) & 7) as usize;
-                    let start = ((hdr >> 16) & 0xfff) as usize;
-                    let count = (hdr & 0xfff) as usize;
-                    let data_words = count.div_ceil(4);
-                    if i + 2 + data_words > total_words || start + count > 2048 {
-                        res = Err(());
-                        break;
-                    }
-                    if !z_only || load_tmem {
-                        let sz = cmds[i + 1];
-                        if rdp.tile_sizes[tile] != sz {
-                            rdp.tile_sizes[tile] = sz;
-                            rdp.scratch.invalidate_tile(tile);
-                        }
-                        let tm = Arc::make_mut(&mut rdp.tmem);
-                        if start + count > 0x400 {
-                            rdp.scratch.invalidate_tmem();
-                        }
-                        unpack_tmem_packed(
-                            &mut tm[start..start + count],
-                            &cmds[i + 2..i + 2 + data_words],
-                        );
-                    }
-                    i += 2 + data_words;
-                }
-                PKT_INIT_STATE => {
-                    let include_tmem = (hdr & 1) != 0;
-                    let need = 1 + INIT_REG_WORDS + if include_tmem { TMEM_PACKED_WORDS } else { 0 };
-                    if i + need > total_words {
-                        res = Err(());
-                        break;
-                    }
-                    read_state_regs(rdp, &cmds[i + 1..i + 1 + INIT_REG_WORDS]);
-                    if include_tmem && !preserve_init_tmem && (!z_only || load_tmem) {
-                        let base = i + 1 + INIT_REG_WORDS;
-                        unpack_tmem_packed(
-                            &mut Arc::make_mut(&mut rdp.tmem)[..],
-                            &cmds[base..base + TMEM_PACKED_WORDS],
-                        );
-                        rdp.scratch.invalidate_tmem();
-                    }
-                    i += need;
-                }
-                PKT_FB_TO_TMEM => {
-                    if i + FB_TO_TMEM_WORDS > total_words {
-                        res = Err(());
-                        break;
-                    }
-                    if !z_only || load_tmem {
-                        let tile = ((hdr >> 56) & 7) as usize;
-                        let saved_ti = rdp.tex_image;
-                        let saved_tile = rdp.tiles[tile];
-                        let tmem_off = ((cmds[i + 2] >> 16) & 0x7ff) as u64;
-                        let tmem_stride = (cmds[i + 2] & 0xfff) as u64;
-                        rdp.tex_image = cmds[i + 4];
-                        rdp.tiles[tile] =
-                            (2u64 << 51) | (((tmem_stride >> 2) & 511) << 41) | (((tmem_off >> 2) & 511) << 32);
-                        let raw_cmd = cmds[i + 5];
-                        let mode = if ((hdr >> 61) & 1) != 0 {
-                            TmemMode::Block
-                        } else {
-                            TmemMode::Tile
-                        };
-                        let ok = tmem::load(rdp, ram, mode, (raw_cmd >> 32) as u32, raw_cmd as u32);
-                        rdp.tiles[tile] = saved_tile;
-                        rdp.tex_image = saved_ti;
-                        if ok.is_err() {
-                            res = Err(());
-                            break;
-                        }
-                    }
-                    i += FB_TO_TMEM_WORDS;
-                }
-                _ => {
-                    res = Err(());
-                    break;
-                }
-            }
-        }
-        rdp.scratch.span = Some(scratch);
-        res
     }
 
     #[inline(always)]
@@ -2265,26 +1294,43 @@ impl RdpHostQueue {
     pub fn clear_staged_cmds(&mut self) {
         self.batch_bytes_sent += self.cmds.len() * 8;
         self.cmds.clear();
+        self.pending_prefix_words = (0, 0);
         self.want_push = false;
         self.need_init_fb = false;
         self.has_saved_tmem = false;
     }
 
-    /// Called by host JS after GPU/worker sync completes, passing `(rdp, ram, dirty)` so
-    /// capacity or guard-span overflows deterministically materialize into RDRAM with zero loss.
+    #[inline(always)]
+    fn compute_present_rows(&self, emul_rows: u32, ram_len: usize) -> u32 {
+        let base_rows = self.batch_rows.max(emul_rows);
+        let with_overscan = if base_rows >= 200 && base_rows < 240 {
+            (base_rows + 16).min(240)
+        } else {
+            base_rows
+        };
+        let row_bytes = (self.fb_w as usize) * 2;
+        if row_bytes == 0 || self.c_base >= ram_len {
+            return emul_rows;
+        }
+        let max_fit = ((ram_len - self.c_base) / row_bytes) as u32;
+        with_overscan.min(max_fit).max(emul_rows)
+    }
+
+    /// Called by host JS after GPU/worker sync completes, updating presentation-only
+    /// host-overwrite tracking without ever mutating guest emulation state.
     pub(crate) fn finish_sync_with_host(
         &mut self,
-        rdp: &mut RdpState,
-        ram: &mut [u8],
         dirty: &crate::pages::DirtyPages,
+        ram_len: usize,
     ) {
-        if self.gpu_mode && self.active {
-            // Capture any pending CPU-write invalidations on closed presentation targets BEFORE
-            // a full color clear clears `gpu_written` on its range.
-            self.scan_present_invalidated(dirty, ram);
-            if self.batch_has_color_draw && self.batch_starts_full_clear && !self.cancelled_on_host {
-                let rows = self.batch_max_row.clamp(1, self.batch_rows);
-                let end = self.c_base.saturating_add((self.fb_w as usize) * (rows as usize) * 2);
+        if self.gpu_mode && self.active && self.batch_has_color_draw && !self.cancelled_on_host {
+            let rows = self.batch_max_row.clamp(1, self.batch_rows);
+            let present_rows = self.compute_present_rows(rows, ram_len);
+            let row_bytes = (self.fb_w as usize) * 2;
+            let clear_end = self.c_base.saturating_add(row_bytes * (rows as usize));
+            let present_end = self.c_base.saturating_add(row_bytes * (present_rows as usize));
+            if self.batch_starts_full_clear {
+                self.scan_present_invalidated(dirty);
                 let prev_end = self
                     .gpu_present_targets
                     .iter()
@@ -2296,132 +1342,41 @@ impl RdpHostQueue {
                             .find(|&&(b, _)| b == self.c_base as u32)
                             .map_or(0, |&(_, e)| e),
                     );
-                if end >= prev_end {
-                    dirty.clear_gpu_written_range(self.c_base, end);
+                if clear_end >= prev_end {
+                    dirty.clear_gpu_written_range(self.c_base, clear_end);
+                }
+            } else {
+                let existing = self
+                    .gpu_present_targets
+                    .iter()
+                    .any(|s| s.valid && s.base == self.c_base);
+                if !existing && dirty.all_gpu_written_in_range(self.c_base, present_end) {
+                    self.push_gpu_invalidated(self.c_base, present_end);
+                    dirty.clear_gpu_written_range(self.c_base, present_end);
                 }
             }
         }
-        let need_materialize = self.finish_sync_inner();
-        if need_materialize {
-            self.materialize_all_shadows(rdp, ram, dirty);
-        } else if self.gpu_mode {
-            self.refresh_present_hashes(ram);
-        }
+        self.finish_sync_inner(ram_len);
     }
 
-    /// Called by non-GPU worker mode or tests after workers have merged strips back.
+    /// Called by host JS or tests after workers have merged strips back.
     pub fn finish_sync(&mut self) {
-        let _ = self.finish_sync_inner();
+        self.finish_sync_inner(usize::MAX);
     }
 
-    /// Returns `true` if `gpu_shadow_log` exceeded its byte/entry cap or guard-span limit
-    /// and must be deterministically materialized by the caller.
-    fn finish_sync_inner(&mut self) -> bool {
-        let mut need_materialize = false;
+    fn finish_sync_inner(&mut self, ram_len: usize) {
         if self.gpu_mode && self.active {
             self.gpu_batches_flushed = self.gpu_batches_flushed.wrapping_add(1);
-            if !self.cancelled_on_host && !self.cmds.is_empty() {
-                let row_bytes = (self.fb_w as usize) * 2;
-                let y_off = (self.batch_y_lo as usize) * row_bytes;
+            if self.batch_has_color_draw && !self.cancelled_on_host {
                 let rows = self.batch_max_row.clamp(1, self.batch_rows);
-                let c_end = self.c_base.saturating_add(row_bytes * (rows as usize));
-                let init_tmem = self.batch_init_tmem.take();
-                // Copy into exact-sized Vec so `self.cmds` keeps its reusable capacity.
-                let cmds_arc = Arc::new(self.cmds.clone());
-                let byte_cost = cmds_arc.len() * 8 + if init_tmem.is_some() { 4096 } else { 0 };
-                let has_color = self.batch_has_color_draw;
-                let is_z_clear = self.batch_is_z_clear;
-                let has_z_write = self.has_z && self.batch_has_z_write;
-                let reads_z = self.has_z && self.batch_reads_z;
-                if has_color {
-                    self.record_gpu_fb(self.c_base, self.fb_w, rows, self.batch_starts_full_clear);
-                }
-                if has_color || is_z_clear || has_z_write || self.batch_has_fb_to_tmem {
-                    let (z_base, z_guard_lo, z_end) = if is_z_clear {
-                        (self.c_base, self.c_base + y_off, self.c_end)
-                    } else if has_z_write || reads_z {
-                        (self.z_base, self.z_base + y_off, self.z_end)
-                    } else {
-                        (0, 0, 0)
-                    };
-                    let full_color_clear = has_color && self.batch_starts_full_clear;
-                    let full_z_clear = is_z_clear && self.batch_full_z_clear;
-                    let fb_tmem_srcs = core::mem::take(&mut self.batch_fb_tmem_srcs);
-                    let entry = GpuShadowEntry {
-                        cmds: cmds_arc,
-                        init_tmem,
-                        c_base: self.c_base,
-                        c_guard_lo: self.c_base + y_off,
-                        c_end,
-                        z_base,
-                        z_guard_lo,
-                        z_end,
-                        has_color,
-                        has_z_write,
-                        reads_z,
-                        is_z_clear,
-                        full_color_clear,
-                        full_z_clear,
-                        has_fb_to_tmem: self.batch_has_fb_to_tmem,
-                        preserve_prev_tmem: self.batch_preserve_prev_tmem,
-                        z_needs_tmem: self.batch_z_needs_tmem,
-                        z_needs_color_cov: self.batch_z_needs_color_cov,
-                        color_materialized: !has_color,
-                        z_materialized: !(is_z_clear || has_z_write),
-                        fb_tmem_srcs,
-                        byte_cost,
-                    };
-                    // Mark strictly overwritten older entries only when no unmaterialized R2T chain exists.
-                    let any_fb_tmem = self.tmem_dirty_from_gpu
-                        || !self.pending_fb_tmem.is_empty()
-                        || entry.has_fb_to_tmem
-                        || self.gpu_shadow_log.iter().any(|e| e.has_fb_to_tmem);
-                    if !any_fb_tmem {
-                        if full_color_clear {
-                            for old in &mut self.gpu_shadow_log {
-                                if old.has_color
-                                    && !old.color_materialized
-                                    && entry.c_guard_lo <= old.c_guard_lo
-                                    && entry.c_end >= old.c_end
-                                {
-                                    old.color_materialized = true;
-                                }
-                            }
-                        }
-                        if full_z_clear {
-                            let log_len = self.gpu_shadow_log.len();
-                            for idx in 0..log_len {
-                                let (old_active_z, old_lo, old_hi) = {
-                                    let old = &self.gpu_shadow_log[idx];
-                                    (
-                                        (old.is_z_clear || old.has_z_write)
-                                            && !old.z_materialized
-                                            && entry.z_guard_lo <= old.z_guard_lo
-                                            && entry.z_end >= old.z_end,
-                                        old.z_guard_lo,
-                                        old.z_end,
-                                    )
-                                };
-                                if !old_active_z {
-                                    continue;
-                                }
-                                let needed_by_mid_color =
-                                    self.gpu_shadow_log[idx + 1..].iter().any(|mid| {
-                                        mid.has_color
-                                            && !mid.color_materialized
-                                            && (mid.reads_z || mid.has_z_write)
-                                            && ranges_overlap(mid.z_guard_lo, mid.z_end, old_lo, old_hi)
-                                    });
-                                if !needed_by_mid_color {
-                                    self.gpu_shadow_log[idx].z_materialized = true;
-                                }
-                            }
-                        }
-                    }
-                    self.gpu_shadow_bytes += byte_cost;
-                    self.gpu_shadow_log.push(entry);
-                    self.prune_shadow_log();
-                }
+                let present_rows = self.compute_present_rows(rows, ram_len);
+                self.record_gpu_fb(
+                    self.c_base,
+                    self.fb_w,
+                    rows,
+                    present_rows,
+                    self.batch_starts_full_clear,
+                );
             }
         }
         self.active = false;
@@ -2430,41 +1385,28 @@ impl RdpHostQueue {
         self.want_push = false;
         self.need_init_fb = false;
         self.has_saved_tmem = false;
-        self.batch_init_tmem = None;
         self.batch_has_color_draw = false;
-        self.batch_has_z_write = false;
-        self.batch_reads_z = false;
-        self.batch_is_z_clear = false;
         self.batch_starts_full_clear = false;
-        self.batch_full_z_clear = false;
-        self.batch_has_fb_to_tmem = false;
-        self.batch_preserve_prev_tmem = false;
-        self.batch_z_needs_tmem = false;
-        self.batch_z_needs_color_cov = false;
-        self.batch_fb_tmem_srcs.clear();
+        self.batch_started_as_z_clear = false;
         self.batch_max_row = 0;
+        self.canonical_batch_words = 0;
         self.cancelled_on_host = false;
         self.c_base = 0;
         self.c_end = 0;
         self.z_base = 0;
         self.z_end = 0;
+        self.guard_c_lo = 0;
+        self.guard_c_len = 0;
+        self.guard_z_lo = 0;
+        self.guard_z_len = 0;
         self.has_z = false;
         self.fb_w = 0;
         self.batch_y_lo = 0;
         self.batch_rows = 0;
         self.queued_draws = 0;
         self.batch_bytes_sent = 0;
+        self.pending_prefix_words = (0, 0);
         self.cmds.clear();
-        let fits = self.recompute_guard();
-        if self.gpu_mode
-            && !self.gpu_shadow_log.is_empty()
-            && (!fits
-                || self.gpu_shadow_bytes > MAX_SHADOW_BYTES
-                || self.gpu_shadow_log.len() > MAX_SHADOW_ENTRIES)
-        {
-            need_materialize = true;
-        }
-        need_materialize
     }
 
     pub fn hidden_tmp_ptr_mut(&mut self, min_bytes: usize) -> *mut u8 {
@@ -2643,31 +1585,69 @@ impl RdpHostQueue {
         ram: &mut [u8],
         dirty: &crate::pages::DirtyPages,
     ) -> Result<(), ()> {
-        let was_gpu = self.gpu_mode;
-        if was_gpu && self.active {
+        let was_gpu_active = self.gpu_mode && self.active;
+        let replay_color = was_gpu_active && self.batch_has_color_draw;
+        let c_base = self.c_base;
+        let fb_w = self.fb_w;
+        let rows = self.batch_max_row.clamp(1, self.batch_rows.max(1));
+        let present_rows = if replay_color {
+            self.compute_present_rows(rows, ram.len())
+        } else {
+            0
+        };
+        let full_clear = self.batch_starts_full_clear;
+        if was_gpu_active {
             self.gpu_readback_count = self.gpu_readback_count.wrapping_add(1);
-            // Materialize all retained closed GPU shadows in exact chronological order BEFORE
-            // replaying the active batch on Host (ensures prior Z clears, prior color passes,
-            // and PKT_FB_TO_TMEM dependencies are exact in RDRAM before the active batch runs).
-            // Use `preserve_gpu_fb_valid = true` so unrelated front buffers stay valid on GPU.
-            if self.has_deferred_state() {
-                self.materialize_all_shadows(rdp, ram, dirty);
-            }
         }
         let mut out = Run::default();
         self.cancel_tiny_batch_on_host(rdp, ram, &mut out)?;
         for &(lo, hi) in out.finish().dirty_ranges() {
-            if was_gpu {
-                // `stepGpuFrame` already invalidated this cancelled target on the GPU; use
-                // `mark_shadow_range` so subsequent GPU draws onto `c_base` are not falsely
-                // invalidated as CPU writes by `poll_gpu_invalidated`.
-                dirty.mark_shadow_range(lo, hi - lo);
+            if was_gpu_active {
+                dirty.mark_gpu_replay_range(lo, hi - lo);
             } else {
                 dirty.mark_range(lo, hi - lo);
             }
         }
-        if was_gpu {
-            self.refresh_present_hashes(ram);
+        if replay_color {
+            let row_bytes = (fb_w as usize) * 2;
+            let clear_end = c_base.saturating_add(row_bytes * (rows as usize));
+            let present_end = c_base.saturating_add(row_bytes * (present_rows as usize));
+            if full_clear {
+                self.scan_present_invalidated(dirty);
+                let prev_end = self
+                    .gpu_present_targets
+                    .iter()
+                    .find(|s| s.valid && s.base == c_base)
+                    .map_or(0, |s| s.end)
+                    .max(
+                        self.gpu_invalidated_bases[..self.gpu_invalidated_len]
+                            .iter()
+                            .find(|&&(b, _)| b == c_base as u32)
+                            .map_or(0, |&(_, e)| e),
+                    );
+                if clear_end >= prev_end {
+                    dirty.clear_gpu_written_range(c_base, clear_end);
+                    let b32 = c_base as u32;
+                    if let Some(pos) = self.gpu_invalidated_bases[..self.gpu_invalidated_len]
+                        .iter()
+                        .position(|&(x, inv_end)| x == b32 && clear_end >= inv_end)
+                    {
+                        self.gpu_invalidated_len -= 1;
+                        self.gpu_invalidated_bases[pos] =
+                            self.gpu_invalidated_bases[self.gpu_invalidated_len];
+                    }
+                }
+            } else {
+                let existing = self
+                    .gpu_present_targets
+                    .iter()
+                    .any(|s| s.valid && s.base == c_base);
+                if !existing && dirty.all_gpu_written_in_range(c_base, present_end) {
+                    self.push_gpu_invalidated(c_base, present_end);
+                    dirty.clear_gpu_written_range(c_base, present_end);
+                }
+            }
+            Self::record_target_slot(&mut self.gpu_present_targets, c_base, fb_w, present_rows);
         }
         Ok(())
     }
@@ -2685,17 +1665,10 @@ impl RdpHostQueue {
         // Preserve exact final Host register words (including unused top opcode bits 63..62,
         // which `self.cmds` clears for packet tagging and `RdpState::hash_into` hashes).
         let final_regs = write_state_regs_array(rdp);
-        let preserve_prev = self.batch_preserve_prev_tmem;
-        if !preserve_prev {
-            if let Some(ref init_tm) = self.batch_init_tmem {
-                rdp.tmem = Arc::clone(init_tm);
-                rdp.scratch.invalidate_tmem();
-                self.worker_tmem_valid = false;
-            } else if self.has_saved_tmem {
-                *std::sync::Arc::make_mut(&mut rdp.tmem) = *self.saved_tmem;
-                rdp.scratch.invalidate_tmem();
-                self.worker_tmem_valid = false;
-            }
+        if self.has_saved_tmem {
+            *std::sync::Arc::make_mut(&mut rdp.tmem) = *self.saved_tmem;
+            rdp.scratch.invalidate_tmem();
+            self.worker_tmem_valid = false;
         }
         let mut scratch = rdp
             .scratch
@@ -2704,9 +1677,17 @@ impl RdpHostQueue {
             .unwrap_or_else(|| Box::new(SpanScratch::new()));
         let mut dummy_out = Run::default();
         let total_words = self.cmds.len();
+        let (prefix_lo, prefix_hi) = self.pending_prefix_words;
         let mut i = 0usize;
         let mut res = Ok(());
         while i < total_words {
+            if i == prefix_lo && prefix_hi > prefix_lo && prefix_hi <= total_words {
+                // Skip the entire display-only `pending_fb_tmem` prefix (hints, trailing patches,
+                // and tile-size restores): `PKT_INIT_STATE` + `saved_tmem` already hold exact
+                // canonical `rdp.tmem` and `rdp.tile_sizes` at batch open.
+                i = prefix_hi;
+                continue;
+            }
             let hdr = self.cmds[i];
             let tag = hdr >> 62;
             match tag {
@@ -2762,14 +1743,6 @@ impl RdpHostQueue {
                     }
                     read_state_regs(rdp, &self.cmds[i + 1..i + 1 + INIT_REG_WORDS]);
                     if include_tmem {
-                        if !preserve_prev {
-                            let base = i + 1 + INIT_REG_WORDS;
-                            unpack_tmem_packed(
-                                &mut std::sync::Arc::make_mut(&mut rdp.tmem)[..],
-                                &self.cmds[base..base + TMEM_PACKED_WORDS],
-                            );
-                            rdp.scratch.invalidate_tmem();
-                        }
                         // Workers never saw this INIT_STATE, so keep worker_tmem_valid = false!
                         self.worker_tmem_valid = false;
                     }
@@ -2780,28 +1753,26 @@ impl RdpHostQueue {
                         res = Err(());
                         break;
                     }
-                    let tile = ((hdr >> 56) & 7) as usize;
+                    if (hdr & PKT_FB_TO_TMEM_HINT) != 0 {
+                        // Display-only closed-target R2T hint: preceding canonical `PKT_TMEM_PATCH`
+                        // (or `PKT_INIT_STATE`) already populated exact Host `rdp.tmem`.
+                        i += FB_TO_TMEM_WORDS;
+                        continue;
+                    }
                     let saved_ti = rdp.tex_image;
-                    let saved_tile = rdp.tiles[tile];
-                    let tmem_off = ((self.cmds[i + 2] >> 16) & 0x7ff) as u64;
-                    let tmem_stride = (self.cmds[i + 2] & 0xfff) as u64;
                     rdp.tex_image = self.cmds[i + 4];
-                    rdp.tiles[tile] = (2u64 << 51)
-                        | (((tmem_stride >> 2) & 511) << 41)
-                        | (((tmem_off >> 2) & 511) << 32);
                     let raw_cmd = self.cmds[i + 5];
                     let mode = if ((hdr >> 61) & 1) != 0 {
                         TmemMode::Block
                     } else {
                         TmemMode::Tile
                     };
-                    let ok = tmem::load(rdp, ram, mode, (raw_cmd >> 32) as u32, raw_cmd as u32);
-                    rdp.tiles[tile] = saved_tile;
-                    rdp.tex_image = saved_ti;
-                    if ok.is_err() {
+                    if tmem::load(rdp, ram, mode, (raw_cmd >> 32) as u32, raw_cmd as u32).is_err() {
+                        rdp.tex_image = saved_ti;
                         res = Err(());
                         break;
                     }
+                    rdp.tex_image = saved_ti;
                     self.worker_tmem_valid = false;
                     i += FB_TO_TMEM_WORDS;
                 }
@@ -2819,11 +1790,11 @@ impl RdpHostQueue {
             out.dirty.mark(lo, hi - lo);
         }
         if self.gpu_mode {
-            self.evict_gpu_fb(self.c_base);
+            // Keep `gpu_present_targets` alive because the WebGL2 adapter executes and retains
+            // the GPU FBO before calling Host readback replay; evict only the R2T hint slot so
+            // subsequent loads see freshly materialized RDRAM unless a later GPU draw re-registers it.
+            self.evict_gpu_fb_hint(self.c_base);
             self.cancelled_on_host = true;
-            // Active batch just executed on Host: `rdp.tmem` is now canonical!
-            self.tmem_dirty_from_gpu = false;
-            self.worker_tmem_valid = false;
         }
         self.finish_sync();
         Ok(())
@@ -2841,40 +1812,37 @@ impl RdpHostQueue {
         w1: u32,
         out: &mut Run,
     ) -> Result<bool, ()> {
-        if self.gpu_mode {
-            if self.batch_bytes_sent + (self.cmds.len() + FB_TO_TMEM_WORDS) * 8 <= MAX_BATCH_CMD_BYTES {
-                if let Some(pkt) = self.try_build_fb_to_tmem(rdp, op, w0, w1, true) {
-                    let vram_addr = (rdp.tex_image as u32 & 0x00ff_ffff) as usize;
-                    if let Some(src_fb) = self.find_gpu_fb(vram_addr, true) {
-                        if !self.batch_fb_tmem_srcs.contains(&(src_fb.base, src_fb.end)) {
-                            self.batch_fb_tmem_srcs.push((src_fb.base, src_fb.end));
-                        }
-                    }
-                    self.cmds.extend_from_slice(&pkt);
-                    self.batch_has_fb_to_tmem = true;
-                    self.tmem_dirty_from_gpu = true;
-                    out.cmds += 1;
-                    return Ok(true);
-                }
-            }
-        }
         match tmem_load_rdram_range(rdp, op, w0, w1, ram.len()) {
             None => {
                 self.sync_is_readback = true;
                 return Ok(false);
             }
-            Some((lo, hi)) if self.overlaps_active(lo, hi.saturating_sub(lo)) => {
+            Some((lo, hi)) if self.overlaps(lo, hi.saturating_sub(lo)) => {
+                if self.gpu_mode
+                    && self.canonical_batch_words + FB_TO_TMEM_WORDS <= MAX_BATCH_CMD_WORDS
+                {
+                    if let Some(pkt) = self.try_build_open_fb_to_tmem(rdp, op, w0, w1, lo, hi) {
+                        self.cmds.extend_from_slice(&pkt);
+                        self.canonical_batch_words += FB_TO_TMEM_WORDS;
+                        out.cmds += 1;
+                        return Ok(true);
+                    }
+                }
                 self.sync_is_readback = true;
-                return Ok(false);
-            }
-            Some((lo, hi)) if self.overlaps_shadow(lo, hi.saturating_sub(lo)) => {
-                // Break out of read-only `drain_active_fast` so `process_one_cmd` (which holds
-                // `&mut ram`) can materialize the closed shadow inline WITHOUT cancelling this batch!
                 return Ok(false);
             }
             _ => {}
         }
-        if self.batch_bytes_sent + (self.cmds.len() + 4 + TMEM_PACKED_WORDS) * 8 > MAX_BATCH_CMD_BYTES {
+        let extra_hint_words = if self.gpu_mode && (op == 0x33 || op == 0x34) {
+            FB_TO_TMEM_WORDS
+        } else {
+            0
+        };
+        if self.canonical_batch_words + 4 + TMEM_PACKED_WORDS + extra_hint_words > MAX_BATCH_CMD_WORDS
+            || (!self.gpu_mode
+                && self.batch_bytes_sent + (self.cmds.len() + 4 + TMEM_PACKED_WORDS) * 8
+                    > MAX_BATCH_CMD_BYTES)
+        {
             return Ok(false);
         }
         let mode = match op {
@@ -2886,56 +1854,72 @@ impl RdpHostQueue {
             *self.saved_tmem = *rdp.tmem;
             self.has_saved_tmem = true;
         }
-        let (mut first4, mut last4) = tmem::load_range(rdp, ram, mode, w0, w1)?;
+        let (raw_first4, raw_last4) = tmem::load_range(rdp, ram, mode, w0, w1)?;
+        let (mut first4, mut last4) = (raw_first4, raw_last4);
+        self.canonical_batch_words += 2 + (raw_last4 - raw_first4) + extra_hint_words;
         out.cmds += 1;
         let tile = ((w1 >> 24) & 7) as usize;
         let (tm4, _) = rdp.tmem.as_chunks::<4>();
         let (wtm4, _) = self.worker_tmem.as_chunks_mut::<4>();
-        if !self.tmem_dirty_from_gpu {
-            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        let poison = self.worker_tmem_poison;
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        {
+            use core::arch::wasm32::*;
+            while first4 + 2 <= last4
+                && !Self::is_tmem_poisoned(&poison, first4)
+                && !Self::is_tmem_poisoned(&poison, first4 + 1)
             {
-                use core::arch::wasm32::*;
-                while first4 + 2 <= last4 {
-                    let eq = unsafe {
-                        let a = v128_load(tm4.as_ptr().add(first4).cast::<v128>());
-                        let b = v128_load(wtm4.as_ptr().add(first4).cast::<v128>());
-                        !v128_any_true(v128_xor(a, b))
-                    };
-                    if !eq {
-                        break;
-                    }
-                    first4 += 2;
+                let eq = unsafe {
+                    let a = v128_load(tm4.as_ptr().add(first4).cast::<v128>());
+                    let b = v128_load(wtm4.as_ptr().add(first4).cast::<v128>());
+                    !v128_any_true(v128_xor(a, b))
+                };
+                if !eq {
+                    break;
                 }
-                while last4 >= first4 + 2 {
-                    let eq = unsafe {
-                        let a = v128_load(tm4.as_ptr().add(last4 - 2).cast::<v128>());
-                        let b = v128_load(wtm4.as_ptr().add(last4 - 2).cast::<v128>());
-                        !v128_any_true(v128_xor(a, b))
-                    };
-                    if !eq {
-                        break;
-                    }
-                    last4 -= 2;
+                first4 += 2;
+            }
+            while last4 >= first4 + 2
+                && !Self::is_tmem_poisoned(&poison, last4 - 2)
+                && !Self::is_tmem_poisoned(&poison, last4 - 1)
+            {
+                let eq = unsafe {
+                    let a = v128_load(tm4.as_ptr().add(last4 - 2).cast::<v128>());
+                    let b = v128_load(wtm4.as_ptr().add(last4 - 2).cast::<v128>());
+                    !v128_any_true(v128_xor(a, b))
+                };
+                if !eq {
+                    break;
                 }
+                last4 -= 2;
             }
-            while first4 < last4 && tm4[first4] == wtm4[first4] {
-                first4 += 1;
-            }
-            while last4 > first4 && tm4[last4 - 1] == wtm4[last4 - 1] {
-                last4 -= 1;
-            }
+        }
+        while first4 < last4 && !Self::is_tmem_poisoned(&poison, first4) && tm4[first4] == wtm4[first4] {
+            first4 += 1;
+        }
+        while last4 > first4
+            && !Self::is_tmem_poisoned(&poison, last4 - 1)
+            && tm4[last4 - 1] == wtm4[last4 - 1]
+        {
+            last4 -= 1;
         }
         let new_sz = rdp.tile_sizes[tile];
         if first4 < last4 || new_sz != self.worker_tile_sizes[tile] {
             self.worker_tile_sizes[tile] = new_sz;
             let mut split_gap = None;
-            if !self.tmem_dirty_from_gpu && first4 < 256 && last4 > 256 {
+            if first4 < 256 && last4 > 256 {
                 let mut lo_end = 256usize;
-                while lo_end > first4 && tm4[lo_end - 1] == wtm4[lo_end - 1] {
+                while lo_end > first4
+                    && !Self::is_tmem_poisoned(&poison, lo_end - 1)
+                    && tm4[lo_end - 1] == wtm4[lo_end - 1]
+                {
                     lo_end -= 1;
                 }
                 let mut hi_start = 256usize;
-                while hi_start < last4 && tm4[hi_start] == wtm4[hi_start] {
+                while hi_start < last4
+                    && !Self::is_tmem_poisoned(&poison, hi_start)
+                    && tm4[hi_start] == wtm4[hi_start]
+                {
                     hi_start += 1;
                 }
                 if hi_start.saturating_sub(lo_end) >= 8 {
@@ -2945,6 +1929,8 @@ impl RdpHostQueue {
             if let Some((lo_end, hi_start)) = split_gap {
                 wtm4[first4..lo_end].copy_from_slice(&tm4[first4..lo_end]);
                 wtm4[hi_start..last4].copy_from_slice(&tm4[hi_start..last4]);
+                Self::clear_tmem_poison(&mut self.worker_tmem_poison, first4, lo_end);
+                Self::clear_tmem_poison(&mut self.worker_tmem_poison, hi_start, last4);
                 let lo_words = lo_end - first4;
                 let hi_words = last4 - hi_start;
                 self.cmds.reserve(4 + lo_words + hi_words);
@@ -2967,6 +1953,7 @@ impl RdpHostQueue {
             } else {
                 if first4 < last4 {
                     wtm4[first4..last4].copy_from_slice(&tm4[first4..last4]);
+                    Self::clear_tmem_poison(&mut self.worker_tmem_poison, first4, last4);
                 }
                 let first = first4 * 4;
                 let count = (last4 - first4) * 4;
@@ -2984,6 +1971,14 @@ impl RdpHostQueue {
                 if self.queued_draws > TINY_BATCH_MAX_DRAWS && self.cmds.len() >= flush_at {
                     self.want_push = true;
                 }
+            }
+        }
+        if self.gpu_mode {
+            if let Some((pkt, _tile, off_u16, span_u16)) =
+                self.try_build_closed_fb_to_tmem_hint(rdp, op, w0, w1)
+            {
+                Self::poison_tmem_span(&mut self.worker_tmem_poison, off_u16, span_u16);
+                self.cmds.extend_from_slice(&pkt);
             }
         }
         Ok(true)
@@ -3028,7 +2023,10 @@ impl RdpHostQueue {
                         + (((op & 4) as usize) << 1);
                     if p + need > total_w
                         || !color_ok
-                        || self.batch_bytes_sent + (self.cmds.len() + need) * 8 > MAX_BATCH_CMD_BYTES
+                        || self.canonical_batch_words + need > MAX_BATCH_CMD_WORDS
+                        || (!self.gpu_mode
+                            && self.batch_bytes_sent + (self.cmds.len() + need) * 8
+                                > MAX_BATCH_CMD_BYTES)
                     {
                         break;
                     }
@@ -3049,6 +2047,7 @@ impl RdpHostQueue {
                     }
                     out.cmds += 1;
                     rdp.prims = rdp.prims.wrapping_add(1);
+                    self.canonical_batch_words += need;
                     let old = self.cmds.len();
                     self.cmds.reserve(need);
                     // SAFETY: `self.cmds` has spare capacity for `need` (even: 4..=22) words
@@ -3091,22 +2090,6 @@ impl RdpHostQueue {
                     if !empty {
                         self.queued_draws += 1;
                         self.batch_has_color_draw = true;
-                        if uses_z {
-                            self.batch_reads_z = true;
-                            if ((rdp.other_modes >> 5) & 1) != 0 {
-                                self.batch_has_z_write = true;
-                                if (rdp.other_modes & 0x1001) != 0 {
-                                    self.batch_z_needs_tmem = true;
-                                }
-                                let z_cmp = (rdp.other_modes & 0x10) != 0;
-                                let z_mode = (rdp.other_modes >> 10) & 3;
-                                let im_rd = (rdp.other_modes & 0x40) != 0;
-                                let aa_or_cta = (rdp.other_modes & 0x1008) != 0;
-                                if z_cmp && z_mode <= 1 && im_rd && aa_or_cta {
-                                    self.batch_z_needs_color_cov = true;
-                                }
-                            }
-                        }
                         self.batch_max_row = self.batch_max_row.max((last_line as u32) + 1);
                         if !self.gpu_mode {
                             let flush_at = if self.need_init_fb {
@@ -3132,7 +2115,11 @@ impl RdpHostQueue {
                     p += 1;
                 }
                 0x2d | 0x2e | 0x2f | 0x32 | 0x35 | 0x37 | 0x38 | 0x39 | 0x3a | 0x3b | 0x3c => {
-                    if self.batch_bytes_sent + (self.cmds.len() + 1) * 8 > MAX_BATCH_CMD_BYTES {
+                    if self.canonical_batch_words + 1 > MAX_BATCH_CMD_WORDS
+                        || (!self.gpu_mode
+                            && self.batch_bytes_sent + (self.cmds.len() + 1) * 8
+                                > MAX_BATCH_CMD_BYTES)
+                    {
                         break;
                     }
                     out.cmds += 1;
@@ -3150,6 +2137,7 @@ impl RdpHostQueue {
                     }
                     if changed {
                         self.cmds.push(w0_64 & !(3u64 << 62));
+                        self.canonical_batch_words += 1;
                     }
                     p += 1;
                 }
@@ -3340,7 +2328,12 @@ impl RdpHostQueue {
             }
             0x2a | 0x2b | 0x2c | 0x2d | 0x2e | 0x2f | 0x32 | 0x35 | 0x37 | 0x38 | 0x39 | 0x3a | 0x3b
             | 0x3c => {
-                if self.active && self.batch_bytes_sent + (self.cmds.len() + 1) * 8 > MAX_BATCH_CMD_BYTES {
+                if self.active
+                    && (self.canonical_batch_words + 1 > MAX_BATCH_CMD_WORDS
+                        || (!self.gpu_mode
+                            && self.batch_bytes_sent + (self.cmds.len() + 1) * 8
+                                > MAX_BATCH_CMD_BYTES))
+                {
                     return Ok(false);
                 }
                 out.cmds += 1;
@@ -3353,6 +2346,7 @@ impl RdpHostQueue {
                 }
                 if self.active && changed {
                     self.cmds.push(cmd[0] & !(3u64 << 62));
+                    self.canonical_batch_words += 1;
                 }
                 Ok(true)
             }
@@ -3362,7 +2356,12 @@ impl RdpHostQueue {
                 if self.active && self.has_z && new_mask != self.mask_image {
                     return Ok(false);
                 }
-                if self.active && self.batch_bytes_sent + (self.cmds.len() + 1) * 8 > MAX_BATCH_CMD_BYTES {
+                if self.active
+                    && (self.canonical_batch_words + 1 > MAX_BATCH_CMD_WORDS
+                        || (!self.gpu_mode
+                            && self.batch_bytes_sent + (self.cmds.len() + 1) * 8
+                                > MAX_BATCH_CMD_BYTES))
+                {
                     return Ok(false);
                 }
                 out.cmds += 1;
@@ -3373,6 +2372,7 @@ impl RdpHostQueue {
                 }
                 if self.active && changed {
                     self.cmds.push(cmd[0] & !(3u64 << 62));
+                    self.canonical_batch_words += 1;
                 }
                 Ok(true)
             }
@@ -3381,7 +2381,12 @@ impl RdpHostQueue {
                 if self.active && cmd[0] != self.color_image {
                     return Ok(false);
                 }
-                if self.active && self.batch_bytes_sent + (self.cmds.len() + 1) * 8 > MAX_BATCH_CMD_BYTES {
+                if self.active
+                    && (self.canonical_batch_words + 1 > MAX_BATCH_CMD_WORDS
+                        || (!self.gpu_mode
+                            && self.batch_bytes_sent + (self.cmds.len() + 1) * 8
+                                > MAX_BATCH_CMD_BYTES))
+                {
                     return Ok(false);
                 }
                 out.cmds += 1;
@@ -3392,120 +2397,76 @@ impl RdpHostQueue {
                 }
                 if self.active && changed {
                     self.cmds.push(cmd[0] & !(3u64 << 62));
+                    self.canonical_batch_words += 1;
                 }
                 Ok(true)
             }
             0x30 | 0x33 | 0x34 => {
                 // TMEM load (Load_TLUT, Load_Block, Load_Tile):
                 if self.active {
-                    if self.gpu_mode {
-                        if let Some((lo, hi)) = tmem_load_rdram_range(rdp, op, w0, w1, ram.len()) {
-                            let len = hi.saturating_sub(lo);
-                            if !self.overlaps_active(lo, len) && self.overlaps_shadow(lo, len) {
-                                // Only materialize if try_build_fb_to_tmem won't handle it on GPU.
-                                let ti0 = (rdp.tex_image >> 32) as u32;
-                                let is_rgba5551_tex =
-                                    ((ti0 >> 21) & 7) == 0 && ((ti0 >> 19) & 3) == 2 && (op == 0x33 || op == 0x34);
-                                if !is_rgba5551_tex {
-                                    if self.tmem_dirty_from_gpu {
-                                        return Ok(false);
-                                    }
-                                    self.materialize_all_shadows_into_run(rdp, ram, out);
-                                }
-                            }
-                        }
-                    }
-                    let ok = self.drain_active_tmem_upload(rdp, ram, op, w0, w1, out)?;
-                    if !ok && self.gpu_mode && !self.sync_is_readback && !self.gpu_shadow_log.is_empty() {
-                        if let Some((lo, hi)) = tmem_load_rdram_range(rdp, op, w0, w1, ram.len()) {
-                            let len = hi.saturating_sub(lo);
-                            if !self.overlaps_active(lo, len) && self.overlaps_shadow(lo, len) {
-                                if self.tmem_dirty_from_gpu {
-                                    return Ok(false);
-                                }
-                                self.materialize_all_shadows_into_run(rdp, ram, out);
-                                return self.drain_active_tmem_upload(rdp, ram, op, w0, w1, out);
-                            }
-                        }
-                    }
-                    Ok(ok)
+                    self.drain_active_tmem_upload(rdp, ram, op, w0, w1, out)
                 } else {
-                    let ci0 = (rdp.color_image >> 32) as u32;
-                    let ci_batchable =
-                        ((ci0 >> 19) & 3) == 2 && ((ci0 >> 21) & 7) == 0 && ((ci0 & 1023) + 1) >= 256;
-                    if self.gpu_mode && ci_batchable {
-                        if let Some(pkt) = self.try_build_fb_to_tmem(rdp, op, w0, w1, false) {
-                            // If a prior inactive CPU TMEM load invalidated `worker_tmem_valid`
-                            // before TMEM diverged, prepend full host TMEM so neither the GPU nor
-                            // shadow replay loses that CPU load when `preserve_prev_tmem` omits
-                            // `PKT_INIT_STATE(include_tmem=1)`.
-                            if !self.worker_tmem_valid && !self.tmem_dirty_from_gpu {
-                                let tile = ((w1 >> 24) & 7) as usize;
-                                let (tm4, _) = rdp.tmem.as_chunks::<4>();
-                                let hdr = (PKT_TMEM_PATCH << 62)
-                                    | ((tile as u64) << 56)
-                                    | 2048u64;
-                                self.pending_fb_tmem.push(hdr);
-                                self.pending_fb_tmem.push(rdp.tile_sizes[tile]);
-                                push_tmem_packed(&mut self.pending_fb_tmem, tm4);
-                            }
-                            let vram_addr = (rdp.tex_image as u32 & 0x00ff_ffff) as usize;
-                            if let Some(src_fb) = self.find_gpu_fb(vram_addr, false) {
-                                if !self.pending_fb_tmem_srcs.contains(&(src_fb.base, src_fb.end)) {
-                                    self.pending_fb_tmem_srcs.push((src_fb.base, src_fb.end));
-                                }
-                            }
-                            self.pending_fb_tmem.extend_from_slice(&pkt);
-                            self.tmem_dirty_from_gpu = true;
-                            let _ = self.recompute_guard();
-                            out.cmds += 1;
-                            return Ok(true);
-                        }
-                    }
-                    if self.gpu_mode && self.has_deferred_state() {
-                        match tmem_load_rdram_range(rdp, op, w0, w1, ram.len()) {
-                            Some((lo, hi)) if self.overlaps_shadow(lo, hi.saturating_sub(lo)) => {
-                                self.materialize_all_shadows_into_run(rdp, ram, out);
-                            }
-                            None => {
-                                self.materialize_all_shadows_into_run(rdp, ram, out);
-                            }
-                            _ if self.tmem_dirty_from_gpu && !ci_batchable => {
-                                self.materialize_all_shadows_into_run(rdp, ram, out);
-                            }
-                            _ => {}
-                        }
-                    }
                     let mode = match op {
                         0x30 => TmemMode::Tlut,
                         0x33 => TmemMode::Block,
                         _ => TmemMode::Tile,
                     };
-                    if self.gpu_mode && ci_batchable && (self.tmem_dirty_from_gpu || !self.pending_fb_tmem.is_empty()) {
-                        // Preserve chronological order when a CPU TMEM load follows a GPU FB->TMEM load.
-                        let (first4, last4) = tmem::load_range(rdp, ram, mode, w0, w1)?;
-                        out.cmds += 1;
-                        let tile = ((w1 >> 24) & 7) as usize;
-                        let new_sz = rdp.tile_sizes[tile];
-                        let (tm4, _) = rdp.tmem.as_chunks::<4>();
-                        let first = first4 * 4;
-                        let count = (last4 - first4) * 4;
-                        let hdr = (PKT_TMEM_PATCH << 62)
-                            | ((tile as u64) << 56)
-                            | ((first as u64) << 16)
-                            | (count as u64);
-                        self.pending_fb_tmem.push(hdr);
-                        self.pending_fb_tmem.push(new_sz);
-                        push_tmem_packed(&mut self.pending_fb_tmem, &tm4[first4..last4]);
-                        return Ok(true);
-                    }
-                    if self.gpu_mode && self.tmem_dirty_from_gpu {
-                        self.materialize_all_shadows_into_run(rdp, ram, out);
-                    }
-                    // Not active: execute locally on Host; mark worker TMEM stale so next INIT_STATE syncs it.
-                    tmem::load(rdp, ram, mode, w0, w1)?;
+                    // Always execute the canonical software TMEM load so guest `rdp.tmem` is
+                    // 100% independent of transient `gpu_fb_targets`.
+                    let (first4, last4) = tmem::load_range(rdp, ram, mode, w0, w1)?;
                     out.cmds += 1;
                     self.worker_tmem_valid = false;
+                    let ci0 = (rdp.color_image >> 32) as u32;
+                    let ci_batchable =
+                        ((ci0 >> 19) & 3) == 2 && ((ci0 >> 21) & 7) == 0 && ((ci0 & 1023) + 1) >= 256;
+                    if self.gpu_mode {
+                        if ci_batchable {
+                            if let Some((pkt, tile, off_u16, span_u16)) =
+                                self.try_build_closed_fb_to_tmem_hint(rdp, op, w0, w1)
+                            {
+                                if self.pending_fb_tmem.len() + FB_TO_TMEM_WORDS
+                                    > MAX_PENDING_FB_TMEM_WORDS
+                                {
+                                    self.clear_pending_fb_tmem();
+                                }
+                                Self::poison_tmem_span(
+                                    &mut self.pending_tmem_poison,
+                                    off_u16,
+                                    span_u16,
+                                );
+                                self.pending_fb_tmem_tiles |= 1u8 << tile;
+                                self.pending_fb_tmem.extend_from_slice(&pkt);
+                                return Ok(true);
+                            }
+                        }
+                        if !self.pending_fb_tmem.is_empty() && first4 < last4 {
+                            let patch_words = 2 + (last4 - first4);
+                            if self.pending_fb_tmem.len() + patch_words > MAX_PENDING_FB_TMEM_WORDS {
+                                self.clear_pending_fb_tmem();
+                            } else {
+                                // Preserve chronological order on GPU when a host TMEM load follows
+                                // a pending closed-target R2T hint.
+                                let tile = ((w1 >> 24) & 7) as usize;
+                                let new_sz = rdp.tile_sizes[tile];
+                                let (tm4, _) = rdp.tmem.as_chunks::<4>();
+                                let first = first4 * 4;
+                                let count = (last4 - first4) * 4;
+                                let hdr = (PKT_TMEM_PATCH << 62)
+                                    | ((tile as u64) << 56)
+                                    | ((first as u64) << 16)
+                                    | (count as u64);
+                                self.pending_fb_tmem.push(hdr);
+                                self.pending_fb_tmem.push(new_sz);
+                                push_tmem_packed(&mut self.pending_fb_tmem, &tm4[first4..last4]);
+                                Self::clear_tmem_poison(
+                                    &mut self.pending_tmem_poison,
+                                    first4,
+                                    last4,
+                                );
+                                self.pending_fb_tmem_tiles |= 1u8 << tile;
+                            }
+                        }
+                    }
                     Ok(true)
                 }
             }
@@ -3570,8 +2531,9 @@ impl RdpHostQueue {
                 self.sync_is_readback = true;
                 return Ok(false);
             }
-            if self.has_deferred_state() {
-                self.materialize_all_shadows_into_run(rdp, ram, out);
+            if !self.pending_fb_tmem.is_empty() {
+                self.clear_pending_fb_tmem();
+                self.worker_tmem_valid = false;
             }
             Self::exec_sync_on_host(rdp, ram, cmd, out)?;
             return Ok(true);
@@ -3582,10 +2544,14 @@ impl RdpHostQueue {
             let fits_y = empty || (min_line >= self.batch_y_lo as i32 && (last_line as u32) < self.batch_rows);
             let fits_z = empty || !uses_z || (self.has_z && rdp.mask_image == self.mask_image);
             let fits_c = rdp.color_image == self.color_image;
-            let fits_buf = self.batch_bytes_sent + (self.cmds.len() + cmd.len()) * 8 <= MAX_BATCH_CMD_BYTES;
+            let fits_buf = self.canonical_batch_words + cmd.len() <= MAX_BATCH_CMD_WORDS
+                && (self.gpu_mode
+                    || self.batch_bytes_sent + (self.cmds.len() + cmd.len()) * 8
+                        <= MAX_BATCH_CMD_BYTES);
             if fits_y && fits_z && fits_c && fits_buf {
                 out.cmds += 1;
                 rdp.prims = rdp.prims.wrapping_add(1);
+                self.canonical_batch_words += cmd.len();
                 if !empty {
                     let old = self.cmds.len();
                     self.cmds.reserve(cmd.len());
@@ -3605,25 +2571,8 @@ impl RdpHostQueue {
                         if is_z_clear {
                             self.record_gpu_z_base(c_base);
                             self.evict_gpu_fb(c_base);
-                            self.batch_is_z_clear = true;
                         } else {
                             self.batch_has_color_draw = true;
-                            if uses_z {
-                                self.batch_reads_z = true;
-                                if ((rdp.other_modes >> 5) & 1) != 0 {
-                                    self.batch_has_z_write = true;
-                                    if (rdp.other_modes & 0x1001) != 0 {
-                                        self.batch_z_needs_tmem = true;
-                                    }
-                                    let z_cmp = (rdp.other_modes & 0x10) != 0;
-                                    let z_mode = (rdp.other_modes >> 10) & 3;
-                                    let im_rd = (rdp.other_modes & 0x40) != 0;
-                                    let aa_or_cta = (rdp.other_modes & 0x1008) != 0;
-                                    if z_cmp && z_mode <= 1 && im_rd && aa_or_cta {
-                                        self.batch_z_needs_color_cov = true;
-                                    }
-                                }
-                            }
                             self.batch_max_row = self.batch_max_row.max((last_line as u32) + 1);
                         }
                     } else {
@@ -3655,39 +2604,19 @@ impl RdpHostQueue {
         // in CPU-worker mode, or when suppressed for the current step (VI scanout / SI DMA landing).
         // In `gpu_mode`, `FillRect` clears on display-sized RGBA5551 targets DO open a GPU batch
         // so WebGL2 clears its FBO color/depth buffers without writing RDRAM.
-        let sync_host_draw = |q: &mut Self, rdp: &mut RdpState, ram: &mut [u8], out: &mut Run| -> Result<bool, ()> {
-            if !empty {
-                if q.gpu_mode && q.has_deferred_state() {
-                    let bpp_shift = match fmt_size {
-                        0 => 0usize,
-                        1 => 0usize,
-                        2 => 1usize,
-                        _ => 2usize,
-                    };
-                    let rows = ((last_line.max(0) as usize) + 1).min(1024);
-                    let c_span = ((fb_w as usize) * rows) << bpp_shift;
-                    let z_span = (fb_w as usize) * rows * 2;
-                    if q.tmem_dirty_from_gpu
-                        || !q.pending_fb_tmem.is_empty()
-                        || q.overlaps_shadow(c_base, c_span.max(2))
-                        || (uses_z && q.overlaps_shadow(z_base, z_span.max(2)))
-                    {
-                        q.materialize_all_shadows_into_run(rdp, ram, out);
-                    }
-                    q.invalidate_gpu_fb_range(c_base, c_span.max(2));
-                }
+        if empty || self.no_new_batch || (!self.gpu_mode && op == 0x36 && cycle == 3) {
+            if !empty && !self.pending_fb_tmem.is_empty() {
+                self.clear_pending_fb_tmem();
+                self.worker_tmem_valid = false;
             }
             Self::exec_sync_on_host(rdp, ram, cmd, out)?;
-            Ok(true)
-        };
-        if empty || self.no_new_batch || (!self.gpu_mode && op == 0x36 && cycle == 3) {
-            return sync_host_draw(self, rdp, ram, out);
+            return Ok(true);
         }
 
         // Check eligibility to open a new parallel / GPU batch.
-        // In `gpu_mode`: require display-sized `fb_w >= 256` so tiny R2T targets stay on Host
-        // software RDP; allow `fb_alias` (`c_base == z_base`) when `!uses_z` so Z-buffer
-        // `FillRect` clears run on GPU too!
+        // In `gpu_mode`: require display-sized `fb_w >= 256` so tiny R2T targets (e.g. MK64
+        // Jumbotron 64x32) stay on Host software RDP; allow `fb_alias` (`c_base == z_base`) when
+        // `!uses_z` so Z-buffer `FillRect` clears run on GPU too!
         let batchable = is_rgba5551
             && (!fb_alias || (self.gpu_mode && !uses_z))
             && (c_base & 1) == 0
@@ -3697,16 +2626,17 @@ impl RdpHostQueue {
             && last_line >= 0
             && (last_line as u32) < MAX_BATCH_ROWS;
         if !batchable {
-            return sync_host_draw(self, rdp, ram, out);
+            if !self.pending_fb_tmem.is_empty() {
+                self.clear_pending_fb_tmem();
+                self.worker_tmem_valid = false;
+            }
+            Self::exec_sync_on_host(rdp, ram, cmd, out)?;
+            return Ok(true);
         }
 
         let row_bytes = (fb_w as usize) * 2;
         let max_c_rows = (ram.len().saturating_sub(c_base) / row_bytes).min(MAX_BATCH_ROWS as usize);
         let req_rows = (last_line as usize) + 1;
-        // In `gpu_mode`, keep exact scissor/drawn height without inflating to 240 rows:
-        // tightly-packed compact double buffers (e.g. 292x217 spaced 216 rows apart, with heap
-        // right after row 217) otherwise overlap adjacent buffers/heap and trigger false
-        // readback storms on every frame.
         let sc_rows = if self.gpu_mode {
             (((sc_yhi + 3) >> 2) as usize).max(req_rows)
         } else {
@@ -3749,7 +2679,12 @@ impl RdpHostQueue {
             || batch_rows == 0
             || (fb_w as usize) * batch_rows > MAX_BATCH_PIXELS
         {
-            return sync_host_draw(self, rdp, ram, out);
+            if !self.pending_fb_tmem.is_empty() {
+                self.clear_pending_fb_tmem();
+                self.worker_tmem_valid = false;
+            }
+            Self::exec_sync_on_host(rdp, ram, cmd, out)?;
+            return Ok(true);
         }
 
         // Open new parallel batch!
@@ -3763,6 +2698,7 @@ impl RdpHostQueue {
         } else {
             0u32
         };
+        let y_off_bytes = (batch_y_lo as usize) * row_bytes;
         let fb_bytes = row_bytes * batch_rows;
         self.active = true;
         self.need_init_fb = true;
@@ -3772,13 +2708,21 @@ impl RdpHostQueue {
         self.has_saved_tmem = false;
         self.c_base = c_base;
         self.c_end = c_base + fb_bytes;
+        self.guard_c_lo = (self.c_base + y_off_bytes) & !7;
+        let guard_c_hi = (self.c_end + 7) & !7;
+        self.guard_c_len = guard_c_hi.saturating_sub(self.guard_c_lo);
         self.has_z = attach_z;
         if attach_z {
             self.z_base = z_base;
             self.z_end = z_base + fb_bytes;
+            self.guard_z_lo = (self.z_base + y_off_bytes) & !7;
+            let guard_z_hi = (self.z_end + 7) & !7;
+            self.guard_z_len = guard_z_hi.saturating_sub(self.guard_z_lo);
         } else {
             self.z_base = 0;
             self.z_end = 0;
+            self.guard_z_lo = 0;
+            self.guard_z_len = 0;
         }
         self.fb_w = fb_w;
         self.batch_y_lo = batch_y_lo;
@@ -3787,67 +2731,51 @@ impl RdpHostQueue {
         self.mask_image = rdp.mask_image;
         self.queued_draws = 0;
         self.batch_bytes_sent = 0;
-        self.batch_init_tmem = None;
         self.batch_has_color_draw = false;
-        self.batch_has_z_write = false;
-        self.batch_reads_z = false;
-        self.batch_is_z_clear = false;
         self.batch_starts_full_clear = false;
-        self.batch_full_z_clear = false;
-        self.batch_has_fb_to_tmem = false;
-        self.batch_preserve_prev_tmem = false;
-        self.batch_z_needs_tmem = false;
-        self.batch_z_needs_color_cov = false;
-        self.batch_fb_tmem_srcs.clear();
+        self.batch_started_as_z_clear = self.gpu_mode && op == 0x36 && cycle == 3 && c_base == z_base;
         self.batch_max_row = 0;
+        self.canonical_batch_words = 1 + INIT_REG_WORDS + TMEM_PACKED_WORDS + cmd.len();
         self.cancelled_on_host = false;
         self.cmds.clear();
         if self.gpu_mode && attach_z && z_base != c_base {
             self.record_gpu_z_base(z_base);
         }
-        // If existing closed shadows cannot share the 2 guard windows with this new batch, OR
-        // this new batch overwrites an already-materialized R2T source framebuffer referenced by
-        // a closed shadow entry, materialize shadows BEFORE opening the batch (zero silent loss!).
-        let overwrites_closed_r2t_src = self.gpu_mode
-            && self.overlaps_closed_fb_tmem_srcs(
-                self.c_base + (self.batch_y_lo as usize) * row_bytes,
-                fb_bytes.saturating_sub((self.batch_y_lo as usize) * row_bytes),
-            );
-        if (overwrites_closed_r2t_src || !self.recompute_guard()) && self.gpu_mode && self.has_deferred_state() {
-            self.active = false;
-            self.materialize_all_shadows_into_run(rdp, ram, out);
-            self.active = true;
-            let _ = self.recompute_guard();
-        }
 
         // Emit PKT_INIT_STATE (captures `rdp.prims` BEFORE this draw increments it).
-        // When prior `PKT_FB_TO_TMEM` diverged GPU/replay TMEM from host `rdp.tmem`, carry TMEM
-        // forward from the previous shadow entry instead of clobbering it with stale host TMEM.
-        let preserve_prev_tmem = self.gpu_mode && self.tmem_dirty_from_gpu;
-        self.batch_preserve_prev_tmem = preserve_prev_tmem;
-        let include_tmem = !self.worker_tmem_valid && !preserve_prev_tmem;
+        let include_tmem = !self.worker_tmem_valid;
         self.cmds.push((PKT_INIT_STATE << 62) | u64::from(include_tmem));
         write_state_regs(rdp, &mut self.cmds);
         self.worker_tile_sizes = rdp.tile_sizes;
         if include_tmem {
             *self.worker_tmem = *rdp.tmem;
+            self.worker_tmem_poison = [0u64; 8];
             let (tm4, _) = rdp.tmem.as_chunks::<4>();
             push_tmem_packed(&mut self.cmds, tm4);
             self.worker_tmem_valid = true;
-        } else if self.gpu_mode && !preserve_prev_tmem {
-            self.batch_init_tmem = Some(Arc::clone(&rdp.tmem));
         }
         let is_z_clear = self.gpu_mode
             && op == 0x36
             && cycle == 3
             && (c_base == z_base || self.is_gpu_known_z(c_base));
+        self.pending_prefix_words = (0, 0);
         if self.gpu_mode && !self.pending_fb_tmem.is_empty() {
-            // Always flush pending FB-to-TMEM packets BEFORE this batch's draw executes
-            // (even if this batch clears or overwrites the source framebuffer!).
+            let prefix_start = self.cmds.len();
             self.cmds.extend_from_slice(&self.pending_fb_tmem);
-            self.pending_fb_tmem.clear();
-            self.batch_fb_tmem_srcs.append(&mut self.pending_fb_tmem_srcs);
-            self.batch_has_fb_to_tmem = true;
+            // Restore current canonical `tile_sizes` on GPU for any tile touched while inactive
+            // (in case `Set_Tile_Size` ran between the queued load and this first draw).
+            let mut touched = self.pending_fb_tmem_tiles;
+            while touched != 0 {
+                let t = touched.trailing_zeros() as usize;
+                touched &= touched - 1;
+                self.cmds.push((PKT_TMEM_PATCH << 62) | ((t as u64) << 56));
+                self.cmds.push(rdp.tile_sizes[t]);
+            }
+            self.pending_prefix_words = (prefix_start, self.cmds.len());
+            for k in 0..8 {
+                self.worker_tmem_poison[k] |= self.pending_tmem_poison[k];
+            }
+            self.clear_pending_fb_tmem();
         }
 
         // Queue this draw command.
@@ -3878,26 +2806,8 @@ impl RdpHostQueue {
             if is_z_clear {
                 self.record_gpu_z_base(c_base);
                 self.evict_gpu_fb(c_base);
-                self.batch_is_z_clear = true;
-                self.batch_full_z_clear = full_rect_clear;
             } else {
                 self.batch_has_color_draw = true;
-                if uses_z {
-                    self.batch_reads_z = true;
-                    if ((rdp.other_modes >> 5) & 1) != 0 {
-                        self.batch_has_z_write = true;
-                        if (rdp.other_modes & 0x1001) != 0 {
-                            self.batch_z_needs_tmem = true;
-                        }
-                        let z_cmp = (rdp.other_modes & 0x10) != 0;
-                        let z_mode = (rdp.other_modes >> 10) & 3;
-                        let im_rd = (rdp.other_modes & 0x40) != 0;
-                        let aa_or_cta = (rdp.other_modes & 0x1008) != 0;
-                        if z_cmp && z_mode <= 1 && im_rd && aa_or_cta {
-                            self.batch_z_needs_color_cov = true;
-                        }
-                    }
-                }
                 self.batch_starts_full_clear = full_rect_clear;
                 self.batch_max_row = self.batch_max_row.max((last_line as u32) + 1);
             }
@@ -4217,769 +3127,5 @@ mod tests {
         assert!(sync_full, "gpu_mode missed SYNC_FULL");
         assert_eq!(host_rdp, ref_rdp, "gpu_mode readback RdpState mismatch");
         assert_eq!(host_ram, ref_ram, "gpu_mode readback RDRAM mismatch");
-    }
-
-    #[test]
-    fn gpu_shadow_lazy_z_and_color_materialization_matches_sw_bit_for_bit() {
-        const RAM_SIZE: usize = 0x20_0000;
-        const FB: u32 = 0x04_0000;
-        const ZB: u32 = 0x0C_0000;
-        const TEX: u32 = 0x01_0000;
-        const WIDTH: u32 = 320;
-        const FB_BYTES: usize = (WIDTH as usize) * 240 * 2;
-
-        let mut init_ram = vec![0u8; RAM_SIZE];
-        for i in 0..1024 {
-            let v = ((i * 25173 + 13849) & 0xffff) as u16;
-            init_ram[TEX as usize + i * 2] = (v >> 8) as u8;
-            init_ram[TEX as usize + i * 2 + 1] = v as u8;
-        }
-        let words = rich_test_list(FB, ZB, TEX, WIDTH);
-        let bytes = words_to_be_bytes(&words);
-
-        let mut ref_rdp = RdpState::new();
-        let mut ref_ram = init_ram.clone();
-        let ref_out = ref_rdp.run_list_slice(&mut ref_ram, &bytes).unwrap();
-        assert!(ref_out.sync_full);
-
-        // Execute in gpu_mode with display-style `finish_sync()` (never materializing into RDRAM).
-        let mut host_rdp = RdpState::new();
-        let mut host_ram = init_ram.clone();
-        let dirty = crate::pages::DirtyPages::new(RAM_SIZE);
-        let mut queue = RdpHostQueue::new();
-        queue.enabled = true;
-        queue.gpu_mode = true;
-        let mut pending = [0u64; 21];
-        let mut pending_len = 0u8;
-        let (_out, mut step) = queue
-            .stream_bytes(&mut host_rdp, &mut host_ram, &bytes, &mut pending, &mut pending_len, false, 0)
-            .unwrap();
-        while step != QueueStep::Done {
-            assert_eq!(step, QueueStep::NeedSync);
-            queue.finish_sync_with_host(&mut host_rdp, &mut host_ram, &dirty);
-            let res = queue
-                .drain_pending(&mut host_rdp, &mut host_ram, &mut pending, &mut pending_len)
-                .unwrap();
-            step = res.1;
-        }
-        if queue.active {
-            queue.finish_sync_with_host(&mut host_rdp, &mut host_ram, &dirty);
-        }
-
-        // Closed GPU shadows must be guarded and RDRAM untouched before lazy CPU read.
-        assert!(queue.has_guard(), "closed GPU shadows must keep guard armed");
-        assert!(queue.overlaps_shadow(ZB as usize, 2), "Z shadow must cover ZB");
-        assert!(queue.overlaps_shadow(FB as usize, 2), "color shadow must cover FB");
-        assert_eq!(
-            &host_ram[FB as usize..FB as usize + FB_BYTES],
-            &init_ram[FB as usize..FB as usize + FB_BYTES],
-            "FB RDRAM must remain untouched before materialization"
-        );
-
-        // 1. Lazy Z materialization must match SW Z-buffer bit-for-bit (falls back to exact full
-        // chronological replay because `rich_test_list` uses `aa=1, img_rd=1` where depth_test
-        // depends on framebuffer memory coverage) and keep live GPU FBO valid.
-        queue.materialize_z_shadow_overlapping(ZB as usize, 2, &mut host_rdp, &mut host_ram, &dirty);
-        assert_eq!(
-            &host_ram[ZB as usize..ZB as usize + FB_BYTES],
-            &ref_ram[ZB as usize..ZB as usize + FB_BYTES],
-            "lazy Z shadow materialization must match reference SW Z-buffer"
-        );
-        assert!(
-            !dirty.any_gpu_written_in_range(FB as usize, FB as usize + FB_BYTES),
-            "read-only shadow materialization must not falsely invalidate live GPU FBO"
-        );
-
-        // 2. Lazy Color materialization must match SW color FB bit-for-bit and keep FBO valid.
-        queue.materialize_all_shadows(&mut host_rdp, &mut host_ram, &dirty);
-        assert_eq!(
-            &host_ram[FB as usize..FB as usize + FB_BYTES],
-            &ref_ram[FB as usize..FB as usize + FB_BYTES],
-            "lazy Color shadow materialization must match reference SW framebuffer"
-        );
-        assert!(
-            !dirty.any_gpu_written_in_range(FB as usize, FB as usize + FB_BYTES),
-            "read-only Color materialization must not falsely invalidate live GPU FBO"
-        );
-        assert!(!queue.has_shadows(), "shadow log must be empty once materialized");
-    }
-
-    #[test]
-    fn gpu_mode_compact_scissor_rows_and_cpu_write_invalidation() {
-        const RAM_SIZE: usize = 0x20_0000;
-        const FB0: u32 = 0x04_0000;
-        const W: u32 = 292;
-        const H: u32 = 217;
-
-        let mut rdp = RdpState::new();
-        let mut ram = vec![0u8; RAM_SIZE];
-        let dirty = crate::pages::DirtyPages::new(RAM_SIZE);
-        let mut queue = RdpHostQueue::new();
-        queue.enabled = true;
-        queue.gpu_mode = true;
-
-        // 292x217 compact framebuffer draw under [0,217) scissor must NOT inflate to 240 rows.
-        let set_ci = (0x3fu64 << 56) | (2u64 << 51) | (u64::from(W - 1) << 32) | u64::from(FB0);
-        let set_sc = (0x2du64 << 56) | (u64::from(W * 4) << 12) | u64::from(H * 4);
-        let set_om_fill = (0x2fu64 << 56) | (3u64 << 52);
-        let set_fill = (0x37u64 << 56) | 0xf801_f801u64;
-        let fill_rect = (0x36u64 << 56) | (u64::from((W - 1) * 4) << 44) | (u64::from((H - 1) * 4) << 32);
-        let list = words_to_be_bytes(&[set_ci, set_sc, set_om_fill, set_fill, fill_rect]);
-        let mut pending = [0u64; 21];
-        let mut pending_len = 0u8;
-        queue
-            .stream_bytes(&mut rdp, &mut ram, &list, &mut pending, &mut pending_len, false, 0)
-            .unwrap();
-        assert!(queue.active);
-        assert_eq!(queue.batch_rows, H, "gpu_mode must preserve exact scissor height");
-        queue.finish_sync_with_host(&mut rdp, &mut ram, &dirty);
-        assert_eq!(queue.poll_gpu_invalidated(&dirty, &ram), u32::MAX);
-
-        // Subsequent smaller-height pass onto the same target must not shrink tracked slot.end.
-        let small_rect = (0x36u64 << 56) | (u64::from((W - 1) * 4) << 44) | (u64::from(31u32 * 4) << 32);
-        let list2 = words_to_be_bytes(&[small_rect]);
-        queue
-            .stream_bytes(&mut rdp, &mut ram, &list2, &mut pending, &mut pending_len, false, 0)
-            .unwrap();
-        queue.finish_sync_with_host(&mut rdp, &mut ram, &dirty);
-        assert_eq!(queue.poll_gpu_invalidated(&dirty, &ram), u32::MAX);
-
-        // Interior CPU write triggers FBO invalidation via `DirtyPages`, and a subsequent narrow
-        // partial GPU stripe must NOT erase that pending invalidation!
-        let interior_px = FB0 as usize + (W as usize) * 200 * 2;
-        dirty.mark_byte_if_not_code(interior_px);
-        let stripe_rect = (0x36u64 << 56) | (u64::from(3u32 * 4) << 44) | (u64::from((H - 1) * 4) << 32);
-        let list3 = words_to_be_bytes(&[stripe_rect]);
-        queue
-            .stream_bytes(&mut rdp, &mut ram, &list3, &mut pending, &mut pending_len, false, 0)
-            .unwrap();
-        queue.finish_sync_with_host(&mut rdp, &mut ram, &dirty);
-        assert_eq!(queue.poll_gpu_invalidated(&dirty, &ram), FB0);
-        assert_eq!(queue.poll_gpu_invalidated(&dirty, &ram), u32::MAX);
-
-        // Full re-clear restores FB0; a full-width 3-row clear under a 3-row scissor must NOT
-        // erase pending invalidation of a 217-row target!
-        queue
-            .stream_bytes(&mut rdp, &mut ram, &list, &mut pending, &mut pending_len, false, 0)
-            .unwrap();
-        queue.finish_sync_with_host(&mut rdp, &mut ram, &dirty);
-        let end_fb0 = FB0 as usize + (W as usize) * (H as usize) * 2;
-        dirty.mark_byte_if_not_code(end_fb0);
-        assert_eq!(queue.poll_gpu_invalidated(&dirty, &ram), u32::MAX);
-        queue.invalidate_gpu_fb_range(end_fb0 - 2, 2);
-        let set_sc_short = (0x2du64 << 56) | (u64::from(W * 4) << 12) | u64::from(3u32 * 4);
-        let fill_short = (0x36u64 << 56) | (u64::from((W - 1) * 4) << 44) | (u64::from(2u32 * 4) << 32);
-        let list_short = words_to_be_bytes(&[set_sc_short, fill_short]);
-        queue
-            .stream_bytes(&mut rdp, &mut ram, &list_short, &mut pending, &mut pending_len, false, 0)
-            .unwrap();
-        queue.finish_sync_with_host(&mut rdp, &mut ram, &dirty);
-        assert_eq!(
-            queue.poll_gpu_invalidated(&dirty, &ram),
-            FB0,
-            "full-width 3-row clear must not erase pending 217-row invalidation"
-        );
-        assert_eq!(queue.poll_gpu_invalidated(&dirty, &ram), u32::MAX);
-    }
-
-    #[test]
-    fn gpu_shadow_edge_cases_color_first_partial_clear_distant_fb_r2t_and_alpha_z() {
-        const RAM_SIZE: usize = 0x40_0000;
-        const W: u32 = 320;
-        const H: u32 = 240;
-        const FB_BYTES: usize = (W as usize) * (H as usize) * 2;
-        const FB_A: u32 = 0x10_0000;
-        const FB_B: u32 = 0x20_0000;
-        const FB_C: u32 = 0x30_0000;
-        const ZB: u32 = 0x08_0000;
-
-        let set_ci = |addr: u32| (0x3fu64 << 56) | (2u64 << 51) | (u64::from(W - 1) << 32) | u64::from(addr);
-        let set_zi = |addr: u32| (0x3eu64 << 56) | u64::from(addr);
-        let set_sc = (0x2du64 << 56) | (u64::from(W * 4) << 12) | u64::from(H * 4);
-        let set_om_fill = (0x2fu64 << 56) | (3u64 << 52);
-        let set_fill = |v: u32| (0x37u64 << 56) | u64::from(v);
-        let fill_rect = |x0: u32, y0: u32, x1: u32, y1: u32| {
-            (0x36u64 << 56)
-                | (u64::from(x1 * 4) << 44)
-                | (u64::from(y1 * 4) << 32)
-                | (u64::from(x0 * 4) << 12)
-                | u64::from(y0 * 4)
-        };
-        let flush_q = |q: &mut RdpHostQueue, rdp: &mut RdpState, ram: &mut [u8], dirty: &crate::pages::DirtyPages, list: &[u64]| {
-            let bytes = words_to_be_bytes(list);
-            let mut pending = [0u64; 21];
-            let mut pending_len = 0u8;
-            let (_, mut step) = q.stream_bytes(rdp, ram, &bytes, &mut pending, &mut pending_len, false, 0).unwrap();
-            while step != QueueStep::Done {
-                q.finish_sync_with_host(rdp, ram, dirty);
-                step = q.drain_pending(rdp, ram, &mut pending, &mut pending_len).unwrap().1;
-            }
-            if q.active {
-                q.finish_sync_with_host(rdp, ram, dirty);
-            }
-        };
-
-        // 1. Partial narrow stripe after red fill MUST NOT discard red background!
-        let mut rdp = RdpState::new();
-        let mut ram = vec![0u8; RAM_SIZE];
-        let dirty = crate::pages::DirtyPages::new(RAM_SIZE);
-        let mut q = RdpHostQueue::new();
-        q.enabled = true;
-        q.gpu_mode = true;
-        flush_q(&mut q, &mut rdp, &mut ram, &dirty, &[
-            set_sc, set_ci(FB_A), set_om_fill, set_fill(0xf801_f801), fill_rect(0, 0, W - 1, H - 1),
-        ]);
-        flush_q(&mut q, &mut rdp, &mut ram, &dirty, &[
-            set_fill(0x07c1_07c1), fill_rect(0, 0, 1, H - 1),
-        ]);
-        q.materialize_all_shadows(&mut rdp, &mut ram, &dirty);
-        let px_stripe = u16::from_be_bytes([ram[FB_A as usize], ram[FB_A as usize + 1]]);
-        let px_bg = u16::from_be_bytes([ram[FB_A as usize + 20], ram[FB_A as usize + 21]]);
-        assert_eq!(px_stripe, 0x07c1, "stripe pixel must be green");
-        assert_eq!(px_bg, 0xf801, "partial narrow fill must not erase red background");
-
-        // 2. Three distant buffers (0x100000, 0x200000, 0x300000): must materialize instead of losing FB_B!
-        ram.fill(0);
-        flush_q(&mut q, &mut rdp, &mut ram, &dirty, &[
-            set_sc, set_ci(FB_A), set_om_fill, set_fill(0xf801_f801), fill_rect(0, 0, W - 1, H - 1),
-        ]);
-        flush_q(&mut q, &mut rdp, &mut ram, &dirty, &[
-            set_ci(FB_B), set_fill(0x07c1_07c1), fill_rect(0, 0, W - 1, H - 1),
-        ]);
-        flush_q(&mut q, &mut rdp, &mut ram, &dirty, &[
-            set_ci(FB_C), set_fill(0x003f_003f), fill_rect(0, 0, W - 1, H - 1),
-        ]);
-        q.materialize_all_shadows(&mut rdp, &mut ram, &dirty);
-        assert_eq!(u16::from_be_bytes([ram[FB_A as usize], ram[FB_A as usize + 1]]), 0xf801);
-        assert_eq!(u16::from_be_bytes([ram[FB_B as usize], ram[FB_B as usize + 1]]), 0x07c1);
-        assert_eq!(u16::from_be_bytes([ram[FB_C as usize], ram[FB_C as usize + 1]]), 0x003f);
-
-        // 3. Color-first read after Z-clear + depth-tested green prim must see green (0x07c1),
-        //    and Z-only replay with alpha_test (0x35) and cvg_times_alpha (0x1034) must write depth!
-        let comb_prim = (0x3cu64 << 56)
-            | (0xfu64 << 52)
-            | (0xfu64 << 37)
-            | (0x1fu64 << 32)
-            | (3u64 << 6)
-            | 3u64;
-        let set_prim_green = (0x3au64 << 56) | 0x00ff_00ffu64;
-        let set_prim_z = (0x2eu64 << 56) | (0x1800u64 << 16);
-        let set_blend_alpha = (0x39u64 << 56) | 0x0000_0080u64;
-        let tri = [
-            (0x08u64 << 56) | (1u64 << 55) | (u64::from(40u32 * 4) << 32) | (u64::from(40u32 * 4) << 16) | u64::from(10u32 * 4),
-            u64::from(40u32 << 16) << 32,
-            u64::from(10u32 << 16) << 32,
-            u64::from(40u32 << 16) << 32,
-        ];
-        for om_lo in [0x0034u64, 0x0035u64, 0x1034u64] {
-            ram.fill(0);
-            let mut ref_rdp = RdpState::new();
-            let mut ref_ram = vec![0u8; RAM_SIZE];
-            let mut list = vec![
-                set_sc,
-                set_zi(ZB),
-                set_ci(ZB),
-                set_om_fill,
-                set_fill(0xfffc_fffc),
-                fill_rect(0, 0, W - 1, H - 1),
-                set_ci(FB_A),
-                set_fill(0x0000_0000),
-                fill_rect(0, 0, W - 1, H - 1),
-                (0x2fu64 << 56) | om_lo,
-                comb_prim,
-                set_prim_green,
-                set_prim_z,
-                set_blend_alpha,
-            ];
-            list.extend_from_slice(&tri);
-            ref_rdp.run_list_slice(&mut ref_ram, &words_to_be_bytes(&list)).unwrap();
-
-            // Z-only read first: must match ref_ram Z-buffer bit-for-bit!
-            flush_q(&mut q, &mut rdp, &mut ram, &dirty, &list);
-            q.materialize_z_shadow_overlapping(ZB as usize, 2, &mut rdp, &mut ram, &dirty);
-            let z_px = (20 * W as usize + 20) * 2;
-            let got_z = u16::from_be_bytes([ram[ZB as usize + z_px], ram[ZB as usize + z_px + 1]]);
-            let exp_z = u16::from_be_bytes([ref_ram[ZB as usize + z_px], ref_ram[ZB as usize + z_px + 1]]);
-            assert_eq!(got_z, exp_z, "Z-only mismatch for om_lo=0x{om_lo:04x}");
-            assert_ne!(got_z, 0xfffc, "expected Z write for om_lo=0x{om_lo:04x}");
-
-            // Color-first read (fresh run): must match ref_ram color bit-for-bit!
-            ram.fill(0);
-            q.invalidate();
-            flush_q(&mut q, &mut rdp, &mut ram, &dirty, &list);
-            q.materialize_all_shadows(&mut rdp, &mut ram, &dirty);
-            assert_eq!(
-                &ram[FB_A as usize..FB_A as usize + FB_BYTES],
-                &ref_ram[FB_A as usize..FB_A as usize + FB_BYTES],
-                "Color-first mismatch for om_lo=0x{om_lo:04x}"
-            );
-        }
-    }
-
-    #[test]
-    fn gpu_shadow_round2_tmem_persistence_z_compare_and_coverage_parity() {
-        const RAM_SIZE: usize = 0x40_0000;
-        const W: u32 = 320;
-        const H: u32 = 240;
-        const FB_A: u32 = 0x10_0000;
-        const FB_B: u32 = 0x14_0000;
-        const FB_C: u32 = 0x18_0000;
-        const FB_SW: u32 = 0x1C_0000;
-        const ZB: u32 = 0x08_0000;
-
-        let set_ci = |addr: u32, w: u32| (0x3fu64 << 56) | (2u64 << 51) | (u64::from(w - 1) << 32) | u64::from(addr);
-        let set_zi = |addr: u32| (0x3eu64 << 56) | u64::from(addr);
-        let set_sc = (0x2du64 << 56) | (u64::from(W * 4) << 12) | u64::from(H * 4);
-        let set_om_fill = (0x2fu64 << 56) | (3u64 << 52);
-        let set_fill = |v: u32| (0x37u64 << 56) | u64::from(v);
-        let fill_rect = |x0: u32, y0: u32, x1: u32, y1: u32| {
-            (0x36u64 << 56)
-                | (u64::from(x1 * 4) << 44)
-                | (u64::from(y1 * 4) << 32)
-                | (u64::from(x0 * 4) << 12)
-                | u64::from(y0 * 4)
-        };
-        let sync_full = 0x29u64 << 56;
-        let flush_q = |q: &mut RdpHostQueue, rdp: &mut RdpState, ram: &mut [u8], dirty: &crate::pages::DirtyPages, list: &[u64]| {
-            let bytes = words_to_be_bytes(list);
-            let mut pending = [0u64; 21];
-            let mut pending_len = 0u8;
-            let (_, mut step) = q.stream_bytes(rdp, ram, &bytes, &mut pending, &mut pending_len, false, 0).unwrap();
-            while step != QueueStep::Done {
-                q.finish_sync_with_host(rdp, ram, dirty);
-                let res = q.drain_pending(rdp, ram, &mut pending, &mut pending_len).unwrap();
-                step = res.1;
-            }
-            if q.active {
-                q.finish_sync_with_host(rdp, ram, dirty);
-            }
-        };
-
-        // 1. FB-to-TMEM persists across SYNC_FULL batch boundaries, 64-wide SW target fallback,
-        //    and source overwrite after load!
-        let set_ti_a = (0x3du64 << 56) | (2u64 << 51) | (u64::from(W - 1) << 32) | u64::from(FB_A);
-        let set_tile0 = (0x35u64 << 56) | (2u64 << 51) | (4u64 << 41);
-        let load_tile = (0x34u64 << 56) | (15u64 << 14) | (15u64 << 2);
-        let om_copy = (0x2fu64 << 56) | (2u64 << 52);
-        let tex_rect = [
-            (0x24u64 << 56) | ((15u64 * 4) << 44) | ((15u64 * 4) << 32),
-            (4u64 << 26) | (1u64 << 10),
-        ];
-        let mut r2t_list = vec![
-            set_sc,
-            set_ci(FB_A, W),
-            set_om_fill,
-            set_fill(0xf801_f801),
-            fill_rect(0, 0, W - 1, H - 1),
-            // Load red FB_A into TMEM while inactive (after SYNC_FULL), then overwrite FB_A green!
-            sync_full,
-            set_ti_a,
-            set_tile0,
-            load_tile,
-            set_ci(FB_A, W),
-            set_om_fill,
-            set_fill(0x07c1_07c1),
-            fill_rect(0, 0, W - 1, H - 1),
-            // Copy from loaded TMEM into FB_B, SYNC_FULL, then copy AGAIN into FB_C, then into 64-wide FB_SW!
-            set_ci(FB_B, W),
-            om_copy,
-            tex_rect[0],
-            tex_rect[1],
-            sync_full,
-            set_ci(FB_C, W),
-            om_copy,
-            tex_rect[0],
-            tex_rect[1],
-            sync_full,
-            set_ci(FB_SW, 64),
-            om_copy,
-            tex_rect[0],
-            tex_rect[1],
-        ];
-        let mut ref_rdp = RdpState::new();
-        let mut ref_ram = vec![0u8; RAM_SIZE];
-        ref_rdp.run_list_slice(&mut ref_ram, &words_to_be_bytes(&r2t_list)).unwrap();
-        assert_eq!(u16::from_be_bytes([ref_ram[FB_B as usize], ref_ram[FB_B as usize + 1]]), 0xf801);
-        assert_eq!(u16::from_be_bytes([ref_ram[FB_C as usize], ref_ram[FB_C as usize + 1]]), 0xf801);
-        assert_eq!(u16::from_be_bytes([ref_ram[FB_SW as usize], ref_ram[FB_SW as usize + 1]]), 0xf801);
-
-        let mut rdp = RdpState::new();
-        let mut ram = vec![0u8; RAM_SIZE];
-        let dirty = crate::pages::DirtyPages::new(RAM_SIZE);
-        let mut q = RdpHostQueue::new();
-        q.enabled = true;
-        q.gpu_mode = true;
-        flush_q(&mut q, &mut rdp, &mut ram, &dirty, &r2t_list);
-        q.materialize_all_shadows(&mut rdp, &mut ram, &dirty);
-        assert_eq!(u16::from_be_bytes([ram[FB_B as usize], ram[FB_B as usize + 1]]), 0xf801);
-        assert_eq!(u16::from_be_bytes([ram[FB_C as usize], ram[FB_C as usize + 1]]), 0xf801);
-        assert_eq!(u16::from_be_bytes([ram[FB_SW as usize], ram[FB_SW as usize + 1]]), 0xf801);
-        assert_eq!(u16::from_be_bytes([ram[FB_A as usize], ram[FB_A as usize + 1]]), 0x07c1);
-        r2t_list.clear();
-
-        // 2. CPU-initialized `0xfffc` Z-buffer (no GPU Z-clear!) -> depth-tested green draw ->
-        //    Z read followed by color read MUST return `0x07c1` (not erased by double Z compare!).
-        // 1-cycle combiner: (0 - 0) * 0 + PRIM_COLOR (c1_a=15, c1_b=15, c1_c=31, c1_d=3, c1_ad=3).
-        let comb_prim = (0x3cu64 << 56)
-            | (15u64 << 37)
-            | (31u64 << 32)
-            | (15u64 << 24)
-            | (7u64 << 21)
-            | (7u64 << 18)
-            | (7u64 << 12)
-            | (7u64 << 9)
-            | (3u64 << 6)
-            | (7u64 << 3)
-            | 3u64;
-        let set_prim_green = (0x3au64 << 56) | 0x00ff_00ffu64;
-        let set_prim_z = (0x2eu64 << 56) | (0x1800u64 << 16);
-        let tri = [
-            (0x08u64 << 56) | (1u64 << 55) | (u64::from(40u32 * 4) << 32) | (u64::from(40u32 * 4) << 16) | u64::from(10u32 * 4),
-            u64::from(40u32 << 16) << 32,
-            u64::from(10u32 << 16) << 32,
-            u64::from(40u32 << 16) << 32,
-        ];
-        ram.fill(0);
-        for px in (0..(W * H) as usize).step_by(1) {
-            let at = ZB as usize + px * 2;
-            ram[at..at + 2].copy_from_slice(&0xfffcu16.to_be_bytes());
-        }
-        q.invalidate();
-        rdp = RdpState::new();
-        let mut cpu_z_list = vec![
-            set_sc,
-            set_zi(ZB),
-            set_ci(FB_A, W),
-            (0x2fu64 << 56) | 0x0034u64, // z_cmp | z_upd | prim_z
-            comb_prim,
-            set_prim_green,
-            set_prim_z,
-        ];
-        cpu_z_list.extend_from_slice(&tri);
-        flush_q(&mut q, &mut rdp, &mut ram, &dirty, &cpu_z_list);
-        q.materialize_z_shadow_overlapping(ZB as usize, 2, &mut rdp, &mut ram, &dirty);
-        q.materialize_all_shadows(&mut rdp, &mut ram, &dirty);
-        let px_off = (20 * W as usize + 20) * 2;
-        assert_eq!(
-            u16::from_be_bytes([ram[FB_A as usize + px_off], ram[FB_A as usize + px_off + 1]]),
-            0x07c1,
-            "CPU-initialized Z followed by Z read then color read must preserve green pixel"
-        );
-
-        // 3. Compare-only depth draw (`0x14`: z_cmp && !z_upd) must guard ZB against both CPU Z
-        //    writes AND subsequent Z clears!
-        ram.fill(0);
-        q.invalidate();
-        rdp = RdpState::new();
-        let mut cmp_only_list = vec![
-            set_sc,
-            set_zi(ZB),
-            set_ci(ZB, W),
-            set_om_fill,
-            set_fill(0xfffc_fffc),
-            fill_rect(0, 0, W - 1, H - 1),
-            set_ci(FB_A, W),
-            (0x2fu64 << 56) | 0x0014u64, // z_cmp | prim_z (NO z_upd!)
-            comb_prim,
-            set_prim_green,
-            set_prim_z,
-        ];
-        cmp_only_list.extend_from_slice(&tri);
-        // Followed by a Z-clear to near depth 0x0000: must NOT discard the earlier Z-clear needed by FB_A!
-        cmp_only_list.extend_from_slice(&[
-            set_ci(ZB, W),
-            set_om_fill,
-            set_fill(0x0000_0000),
-            fill_rect(0, 0, W - 1, H - 1),
-        ]);
-        flush_q(&mut q, &mut rdp, &mut ram, &dirty, &cmp_only_list);
-        assert!(q.overlaps_shadow(ZB as usize, 2), "compare-only color draw must guard ZB");
-        q.materialize_all_shadows(&mut rdp, &mut ram, &dirty);
-        assert_eq!(
-            u16::from_be_bytes([ram[FB_A as usize + px_off], ram[FB_A as usize + px_off + 1]]),
-            0x07c1,
-            "subsequent Z-clear must not discard Z dependency of earlier compare-only color draw"
-        );
-
-        // 4. Coverage-dependent depth (`image_read | cvg_times_alpha | z_cmp | z_upd`, alpha=0x40)
-        //    with overlapping depths must match software RDP bit-for-bit!
-        let mut cov_list = vec![
-            set_sc,
-            set_zi(ZB),
-            set_ci(ZB, W),
-            set_om_fill,
-            set_fill(0xfffc_fffc),
-            fill_rect(0, 0, W - 1, H - 1),
-            set_ci(FB_A, W),
-            set_fill(0x0000_0000),
-            fill_rect(0, 0, W - 1, H - 1),
-            (0x2fu64 << 56) | 0x1074u64, // cvg_times_alpha | image_read | z_upd | z_cmp | prim_z
-            comb_prim,
-            (0x3au64 << 56) | 0x00ff_0040u64, // alpha = 0x40
-            (0x2eu64 << 56) | (0x1800u64 << 16),
-        ];
-        cov_list.extend_from_slice(&tri);
-        cov_list.push((0x2eu64 << 56) | (0x1808u64 << 16));
-        cov_list.extend_from_slice(&tri);
-
-        ref_rdp = RdpState::new();
-        ref_ram.fill(0);
-        ref_rdp.run_list_slice(&mut ref_ram, &words_to_be_bytes(&cov_list)).unwrap();
-        rdp = RdpState::new();
-        ram.fill(0);
-        q.invalidate();
-        flush_q(&mut q, &mut rdp, &mut ram, &dirty, &cov_list);
-        q.materialize_z_shadow_overlapping(ZB as usize, 2, &mut rdp, &mut ram, &dirty);
-        assert_eq!(
-            u16::from_be_bytes([ram[ZB as usize + px_off], ram[ZB as usize + px_off + 1]]),
-            u16::from_be_bytes([ref_ram[ZB as usize + px_off], ref_ram[ZB as usize + px_off + 1]]),
-            "coverage-dependent Z materialization must match SW bit-for-bit"
-        );
-    }
-
-    #[test]
-    fn gpu_shadow_round3_tmem_cancel_short_z_clear_and_r2t_source_lifetime() {
-        const RAM_SIZE: usize = 0x0040_0000;
-        const W: u32 = 320;
-        const H: u32 = 240;
-        const FB_A: u32 = 0x10_0000;
-        const FB_B: u32 = 0x14_0000;
-        const TEX_X: u32 = 0x18_0000;
-        const ZB: u32 = 0x1c_0000;
-
-        let set_sc = (0x2du64 << 56) | (((W * 4) as u64) << 12) | ((H * 4) as u64);
-        let set_ci = |addr: u32, w: u32| (0x3fu64 << 56) | (2u64 << 51) | (u64::from(w - 1) << 32) | u64::from(addr);
-        let set_zi = |addr: u32| (0x3eu64 << 56) | u64::from(addr);
-        let set_ti = |addr: u32, w: u32| (0x3du64 << 56) | (2u64 << 51) | (u64::from(w - 1) << 32) | u64::from(addr);
-        let set_om_fill = (0x2fu64 << 56) | (3u64 << 52);
-        let set_om_copy = (0x2fu64 << 56) | (2u64 << 52);
-        let set_fill = |v: u32| (0x37u64 << 56) | u64::from(v);
-        let fill_rect = |x0: u32, y0: u32, x1: u32, y1: u32| {
-            (0x36u64 << 56)
-                | (u64::from(x1 * 4) << 44)
-                | (u64::from(y1 * 4) << 32)
-                | (u64::from(x0 * 4) << 12)
-                | u64::from(y0 * 4)
-        };
-        let set_tile = |tile: u64, line: u64, tmem: u64| {
-            (0x35u64 << 56) | (2u64 << 51) | (line << 41) | (tmem << 32) | (tile << 24)
-        };
-        let load_tile = |tile: u64, x1: u64, y1: u64| {
-            (0x34u64 << 56) | (tile << 24) | ((x1 * 4) << 12) | (y1 * 4)
-        };
-        let tex_rect = |tile: u64, x0: u64, y0: u64, x1: u64, y1: u64| {
-            [
-                (0x24u64 << 56)
-                    | ((x1 * 4) << 44)
-                    | ((y1 * 4) << 32)
-                    | (tile << 24)
-                    | ((x0 * 4) << 12)
-                    | (y0 * 4),
-                (4u64 << 26) | (1u64 << 10),
-            ]
-        };
-        let sync_full = 0x29u64 << 56;
-        let flush_q = |q: &mut RdpHostQueue, rdp: &mut RdpState, ram: &mut [u8], dirty: &crate::pages::DirtyPages, list: &[u64]| {
-            let bytes = words_to_be_bytes(list);
-            let mut pending = [0u64; 21];
-            let mut pending_len = 0u8;
-            let (_, mut step) = q.stream_bytes(rdp, ram, &bytes, &mut pending, &mut pending_len, false, 0).unwrap();
-            while step != QueueStep::Done {
-                q.finish_sync_with_host(rdp, ram, dirty);
-                let res = q.drain_pending(rdp, ram, &mut pending, &mut pending_len).unwrap();
-                step = res.1;
-            }
-            if q.active {
-                q.finish_sync_with_host(rdp, ram, dirty);
-            }
-        };
-
-        // 1. Opus B1: Inactive CPU texture load X followed by inactive FB-to-TMEM load from A
-        //    must preserve BOTH X (at tmem=0x80) and A (at tmem=0x00) in TMEM and replay!
-        let mut ram = vec![0u8; RAM_SIZE];
-        for px in 0..(16 * 16) {
-            let at = TEX_X as usize + px * 2;
-            ram[at..at + 2].copy_from_slice(&0x003fu16.to_be_bytes()); // blue
-        }
-        let mut ref_ram = ram.clone();
-        let tr0 = tex_rect(0, 0, 0, 15, 15);
-        let tr1 = tex_rect(1, 32, 0, 47, 15);
-        let b1_list = [
-            set_sc,
-            set_ci(FB_A, W),
-            set_om_fill,
-            set_fill(0xf801_f801),
-            fill_rect(0, 0, W - 1, H - 1),
-            sync_full,
-            // Inactive CPU load of blue TEX_X into tmem=0x80 (tile 1)
-            set_ti(TEX_X, 16),
-            set_tile(1, 4, 0x80),
-            load_tile(1, 15, 15),
-            // Inactive FB-to-TMEM load of red FB_A into tmem=0x00 (tile 0)
-            set_ti(FB_A, W),
-            set_tile(0, 4, 0x00),
-            load_tile(0, 15, 15),
-            // Draw FB_B sampling BOTH tile 0 (red) and tile 1 (blue)!
-            set_ci(FB_B, W),
-            set_om_copy,
-            tr0[0],
-            tr0[1],
-            tr1[0],
-            tr1[1],
-            sync_full,
-        ];
-        let mut ref_rdp = RdpState::new();
-        ref_rdp.run_list_slice(&mut ref_ram, &words_to_be_bytes(&b1_list)).unwrap();
-        let mut rdp = RdpState::new();
-        let dirty = crate::pages::DirtyPages::new(RAM_SIZE);
-        let mut q = RdpHostQueue::new();
-        q.enabled = true;
-        q.gpu_mode = true;
-        flush_q(&mut q, &mut rdp, &mut ram, &dirty, &b1_list);
-        q.materialize_all_shadows(&mut rdp, &mut ram, &dirty);
-        assert_eq!(u16::from_be_bytes([ram[FB_B as usize], ram[FB_B as usize + 1]]), 0xf801, "B1 red FB texel lost");
-        assert_eq!(u16::from_be_bytes([ram[FB_B as usize + 64], ram[FB_B as usize + 65]]), 0x003f, "B1 blue CPU texel lost");
-        assert_eq!(rdp.tmem, ref_rdp.tmem, "B1 final TMEM must match software RDP");
-
-        // 2. Astra #1: Fill A red -> materialize A -> load A into TMEM -> copy to B ->
-        //    overwrite A green -> materialize B must still return red (0xf801)!
-        ram.fill(0);
-        q.invalidate();
-        rdp = RdpState::new();
-        let step1 = [set_sc, set_ci(FB_A, W), set_om_fill, set_fill(0xf801_f801), fill_rect(0, 0, W - 1, H - 1), sync_full];
-        flush_q(&mut q, &mut rdp, &mut ram, &dirty, &step1);
-        q.materialize_all_shadows(&mut rdp, &mut ram, &dirty);
-        assert_eq!(u16::from_be_bytes([ram[FB_A as usize], ram[FB_A as usize + 1]]), 0xf801);
-        let step2 = [
-            set_ti(FB_A, W),
-            set_tile(0, 4, 0x00),
-            load_tile(0, 15, 15),
-            set_ci(FB_B, W),
-            set_om_copy,
-            tr0[0],
-            tr0[1],
-            sync_full,
-            // Overwrite FB_A green in a later GPU batch before FB_B is read!
-            set_ci(FB_A, W),
-            set_om_fill,
-            set_fill(0x07c1_07c1),
-            fill_rect(0, 0, W - 1, H - 1),
-            sync_full,
-        ];
-        flush_q(&mut q, &mut rdp, &mut ram, &dirty, &step2);
-        q.materialize_all_shadows(&mut rdp, &mut ram, &dirty);
-        assert_eq!(u16::from_be_bytes([ram[FB_B as usize], ram[FB_B as usize + 1]]), 0xf801, "Astra #1: R2T source overwrite corrupted FB_B");
-        assert_eq!(u16::from_be_bytes([ram[FB_A as usize], ram[FB_A as usize + 1]]), 0x07c1);
-
-        // 3. Opus B3 + Astra #4: Load red via tile 7 at tmem=0, change tile 7 to tmem=0x80,
-        //    copy via tile 0 (at tmem=0), then force active host readback before SYNC_FULL -> 0xf801!
-        ram.fill(0);
-        q.invalidate();
-        rdp = RdpState::new();
-        let b3_list = [
-            set_sc,
-            set_ci(FB_A, W),
-            set_om_fill,
-            set_fill(0xf801_f801),
-            fill_rect(0, 0, W - 1, H - 1),
-            sync_full,
-            set_ti(FB_A, W),
-            set_tile(7, 4, 0x00),
-            load_tile(7, 15, 15),
-            set_tile(7, 4, 0x80), // mutate tile 7 descriptor!
-            set_tile(0, 4, 0x00),
-            set_ci(FB_B, W),
-            set_om_copy,
-            tr0[0],
-            tr0[1],
-        ];
-        let bytes = words_to_be_bytes(&b3_list);
-        let mut pending = [0u64; 21];
-        let mut pending_len = 0u8;
-        let (_, mut step) = q.stream_bytes(&mut rdp, &mut ram, &bytes, &mut pending, &mut pending_len, false, 0).unwrap();
-        while step != QueueStep::Done {
-            q.finish_sync_with_host(&mut rdp, &mut ram, &dirty);
-            let res = q.drain_pending(&mut rdp, &mut ram, &mut pending, &mut pending_len).unwrap();
-            step = res.1;
-        }
-        assert!(q.active, "batch must still be active before cancel");
-        q.cancel_on_host_with_dirty(&mut rdp, &mut ram, &dirty).unwrap();
-        assert_eq!(u16::from_be_bytes([ram[FB_B as usize], ram[FB_B as usize + 1]]), 0xf801, "B3/Astra #4: cancel must use encoded PKT_FB_TO_TMEM descriptor");
-
-        // 4. Astra #2: CPU-initialized Z=0xfffc at (20,20), short 3-row Z-clear (rows 0..2),
-        //    depth-tested green triangle at (10..40, 10..40), Z read then color read -> 0x07c1!
-        let comb_prim = (0x3cu64 << 56)
-            | (15u64 << 37)
-            | (31u64 << 32)
-            | (15u64 << 24)
-            | (7u64 << 21)
-            | (7u64 << 18)
-            | (7u64 << 12)
-            | (7u64 << 9)
-            | (3u64 << 6)
-            | (7u64 << 3)
-            | 3u64;
-        let tri = [
-            (0x08u64 << 56) | (1u64 << 55) | (u64::from(40u32 * 4) << 32) | (u64::from(40u32 * 4) << 16) | u64::from(10u32 * 4),
-            u64::from(40u32 << 16) << 32,
-            u64::from(10u32 << 16) << 32,
-            u64::from(40u32 << 16) << 32,
-        ];
-        ram.fill(0);
-        for px in 0..(W * H) as usize {
-            let at = ZB as usize + px * 2;
-            ram[at..at + 2].copy_from_slice(&0xfffcu16.to_be_bytes());
-        }
-        q.invalidate();
-        rdp = RdpState::new();
-        let mut short_z_list = vec![
-            set_sc,
-            set_zi(ZB),
-            set_ci(ZB, W),
-            set_om_fill,
-            set_fill(0xfffc_fffc),
-            fill_rect(0, 0, W - 1, 2), // only 3 rows cleared!
-            set_ci(FB_A, W),
-            (0x2fu64 << 56) | 0x0034u64, // z_cmp | z_upd | prim_z
-            comb_prim,
-            (0x3au64 << 56) | 0x00ff_00ffu64,
-            (0x2eu64 << 56) | (0x1800u64 << 16),
-        ];
-        short_z_list.extend_from_slice(&tri);
-        flush_q(&mut q, &mut rdp, &mut ram, &dirty, &short_z_list);
-        q.materialize_z_shadow_overlapping(ZB as usize, 2, &mut rdp, &mut ram, &dirty);
-        q.materialize_all_shadows(&mut rdp, &mut ram, &dirty);
-        let px_off = (20 * W as usize + 20) * 2;
-        assert_eq!(
-            u16::from_be_bytes([ram[FB_A as usize + px_off], ram[FB_A as usize + px_off + 1]]),
-            0x07c1,
-            "Astra #2: short Z clear must not authorize Z-only replay over uncovered pixel"
-        );
-
-        // 5. Opus non-blocking #1: [color A, full Z clear] -> CPU Z read -> CPU Z write ->
-        //    color A read must NOT replay the old Z clear over the newer CPU Z write!
-        ram.fill(0);
-        q.invalidate();
-        rdp = RdpState::new();
-        let nb1_list = [
-            set_sc,
-            set_zi(ZB),
-            set_ci(FB_A, W),
-            set_om_fill,
-            set_fill(0xf801_f801),
-            fill_rect(0, 0, W - 1, H - 1),
-            set_ci(ZB, W),
-            set_fill(0xfffc_fffc),
-            fill_rect(0, 0, W - 1, H - 1),
-        ];
-        flush_q(&mut q, &mut rdp, &mut ram, &dirty, &nb1_list);
-        q.materialize_z_shadow_overlapping(ZB as usize, 2, &mut rdp, &mut ram, &dirty);
-        assert_eq!(u16::from_be_bytes([ram[ZB as usize], ram[ZB as usize + 1]]), 0xfffc);
-        // Simulate CPU Z write after Z read: must hit shadow guard (overlaps_shadow == true)!
-        assert!(q.overlaps_shadow(ZB as usize, 2), "Z clear in log must stay guarded while earlier color shadow exists");
-        q.materialize_all_shadows(&mut rdp, &mut ram, &dirty);
-        ram[ZB as usize..ZB as usize + 2].copy_from_slice(&0x1234u16.to_be_bytes());
-        assert_eq!(u16::from_be_bytes([ram[FB_A as usize], ram[FB_A as usize + 1]]), 0xf801);
-        assert_eq!(u16::from_be_bytes([ram[ZB as usize], ram[ZB as usize + 1]]), 0x1234);
     }
 }

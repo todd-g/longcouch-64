@@ -632,17 +632,8 @@ pub unsafe extern "C" fn oc_rdp_gpu_enable(m: *mut Machine, enabled: u32) -> i32
     i32::from(unsafe { &mut *m }.rdp_gpu_enable(enabled != 0))
 }
 
-/// Deterministically materialize all retained closed GPU shadows into RDRAM (used before
-/// portable checkpoint export so exporter and late-joining peers share canonical RDRAM).
-/// # Safety
-/// `m` must be a live handle.
-#[no_mangle]
-pub unsafe extern "C" fn oc_rdp_materialize_shadows(m: *mut Machine) {
-    unsafe { &mut *m }.rdp_materialize_shadows();
-}
-
-/// Mark GPU worker TMEM stale so the next batch sends full 4 KiB TMEM without discarding
-/// retained GPU shadow state (used when resuming GPU submission mid-rollback).
+/// Mark GPU worker TMEM stale so the next batch sends full 4 KiB TMEM (used when resuming
+/// GPU submission mid-rollback).
 /// # Safety
 /// `m` must be a live handle.
 #[no_mangle]

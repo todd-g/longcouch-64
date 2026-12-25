@@ -1229,11 +1229,17 @@ interface ColorTarget {
   cBase: number;
   width: number;
   height: number;
+  validRows: number;
+  minYDrawn: number;
   rowStrideWords: number;
   lastWordMask: number;
   covBits: Uint32Array;
   rowFull: Uint8Array;
   fullRowCount: number;
+  invalidatedByHost: boolean;
+  needsFullCoverage: boolean;
+  viewportClearRows: number;
+  needsClearOnBind: boolean;
   zFarRowLo: number;
   zFarRowHi: number;
   physW: number;
@@ -1975,11 +1981,17 @@ export function createWebGl2RdpRenderer(
       cBase,
       width: w,
       height: allocH,
+      validRows: prev && preservedValid && prev.width === w ? Math.max(prev.validRows, h) : h,
+      minYDrawn: prev && preservedValid && prev.width === w ? prev.minYDrawn : allocH,
       rowStrideWords,
       lastWordMask,
       covBits,
       rowFull,
       fullRowCount,
+      invalidatedByHost: prev ? prev.invalidatedByHost : false,
+      needsFullCoverage: prev ? prev.needsFullCoverage || prev.invalidatedByHost : false,
+      viewportClearRows: prev && preservedValid && prev.width === w ? prev.viewportClearRows : 0,
+      needsClearOnBind: prev ? prev.needsClearOnBind : false,
       zFarRowLo: prev && preservedValid && prev.width === w ? prev.zFarRowLo : 0,
       zFarRowHi: prev && preservedValid && prev.width === w ? Math.min(prev.zFarRowHi, allocH) : 0,
       physW,
@@ -2089,8 +2101,18 @@ export function createWebGl2RdpRenderer(
     return fbo;
   }
 
-  function resetTargetCoverage(ct: ColorTarget): void {
+  function resetTargetCoverage(ct: ColorTarget, byHost: boolean): void {
     ct.valid = false;
+    ct.validRows = 0;
+    ct.minYDrawn = ct.height;
+    if (byHost) {
+      ct.invalidatedByHost = true;
+      ct.needsClearOnBind = false;
+    } else {
+      ct.needsClearOnBind = !ct.invalidatedByHost;
+    }
+    ct.needsFullCoverage = true;
+    ct.viewportClearRows = 0;
     ct.fullRowCount = 0;
     ct.zFarRowLo = 0;
     ct.zFarRowHi = 0;
@@ -2122,6 +2144,10 @@ export function createWebGl2RdpRenderer(
     if (lx === 0 && rx === ct.width) {
       ct.rowFull[y] = 1;
       ct.fullRowCount++;
+      if (ct.fullRowCount >= ct.height) {
+        ct.invalidatedByHost = false;
+        ct.needsFullCoverage = false;
+      }
       return;
     }
     const rowOff = y * ct.rowStrideWords;
@@ -2145,6 +2171,10 @@ export function createWebGl2RdpRenderer(
     if (full) {
       ct.rowFull[y] = 1;
       ct.fullRowCount++;
+      if (ct.fullRowCount >= ct.height) {
+        ct.invalidatedByHost = false;
+        ct.needsFullCoverage = false;
+      }
     }
   }
 
@@ -2162,6 +2192,10 @@ export function createWebGl2RdpRenderer(
           ct.fullRowCount++;
         }
       }
+      if (ct.fullRowCount >= ct.height) {
+        ct.invalidatedByHost = false;
+        ct.needsFullCoverage = false;
+      }
       return;
     }
     for (let y = ly; y < hy; y++) {
@@ -2171,6 +2205,7 @@ export function createWebGl2RdpRenderer(
 
   function bindTarget(cBase: number, zBase: number, hasZ: boolean, w: number, h: number): void {
     const ct = getColorTarget(cBase, w, h);
+    if (h > ct.validRows) ct.validRows = Math.min(h, ct.height);
     if (primCount > primBase && activeColor !== null && activeColor !== ct) {
       flushDraws(false);
     }
@@ -2198,6 +2233,13 @@ export function createWebGl2RdpRenderer(
     }
     setFbo(ct.activeFbo);
     setViewport(ct.physW, ct.physH);
+    if (ct.needsClearOnBind) {
+      setScissor(false);
+      gl.clearColor(0, 0, 0, 1);
+      gl.clear(gl.COLOR_BUFFER_BIT);
+      stats.clears = (stats.clears ?? 0) + 1;
+      ct.needsClearOnBind = false;
+    }
     activeColor = ct;
     if ((activeDepth !== null) !== (dt !== null)) pipelineKeyDirty = true;
     activeDepth = dt;
@@ -2273,6 +2315,14 @@ export function createWebGl2RdpRenderer(
     stats.clears = (stats.clears ?? 0) + 1;
     setScissor(false);
     ct.valid = true;
+    if (y0 < ct.minYDrawn) ct.minYDrawn = Math.max(0, y0);
+    if (
+      x0 <= 16 &&
+      ct.width - (x1 + 1) <= 16 &&
+      (y0 <= 16 || (ct.viewportClearRows > 0 && y0 <= ct.viewportClearRows))
+    ) {
+      if (y1 + 1 > ct.viewportClearRows) ct.viewportClearRows = y1 + 1;
+    }
     markOpaqueRect(ct, x0, y0, x1 + 1, y1 + 1);
     ct.lastTouchedFrame = frameSeq;
   }
@@ -2963,6 +3013,15 @@ export function createWebGl2RdpRenderer(
       const ex1 = Math.min(scXMax, (xl >> 15) + 1);
       // Only opaque non-blended, non-alpha-tested, non-Z-compared rectangles establish
       // pixel coverage; translucent fades or partial strips must not mark stale pixels valid.
+      if (yTop < activeColor.minYDrawn) activeColor.minYDrawn = Math.max(0, yTop);
+      if (
+        (cycleMode >= 2 || ((pKey >>> 4) === 0 && (pKey & 1) === 0)) &&
+        ex0 <= 16 &&
+        activeColor.width - ex1 <= 16 &&
+        (yTop <= 16 || (activeColor.viewportClearRows > 0 && yTop <= activeColor.viewportClearRows))
+      ) {
+        if (yBot > activeColor.viewportClearRows) activeColor.viewportClearRows = yBot;
+      }
       if (activeColor.fullRowCount < activeColor.height) {
         const opaqueRect =
           cycleMode === 3 ||
@@ -3268,6 +3327,7 @@ export function createWebGl2RdpRenderer(
     if (yBot > lStart) {
       emitLinearBand(lStart, yBot, xh, dxhdy, yhBase, xl, dxldy, yMidSub, pIdx);
     }
+    if (yTop < activeColor.minYDrawn) activeColor.minYDrawn = Math.max(0, yTop);
     if (activeColor.fullRowCount < activeColor.height) {
       const opaqueTri =
         triCycle === 3 ||
@@ -3794,7 +3854,7 @@ export function createWebGl2RdpRenderer(
     for (let i = 0; i < colorTargetList.length; i++) {
       const ct = colorTargetList[i];
       if (ct.cBase === cBase) {
-        resetTargetCoverage(ct);
+        resetTargetCoverage(ct, true);
       }
     }
   }
@@ -3805,7 +3865,7 @@ export function createWebGl2RdpRenderer(
     activeDepth = null;
     pipelineKeyDirty = true;
     for (let i = 0; i < colorTargetList.length; i++) {
-      resetTargetCoverage(colorTargetList[i]);
+      resetTargetCoverage(colorTargetList[i], false);
     }
     for (let i = 0; i < depthTargetList.length; i++) {
       const dt = depthTargetList[i];
@@ -3866,9 +3926,46 @@ export function createWebGl2RdpRenderer(
     const firstRow = Math.floor(firstV);
     const lastRow = Math.floor(lastV);
     if (firstRow < 0 || lastRow >= matched.height) return false;
-    if (matched.fullRowCount < matched.height) {
-      for (let r = firstRow; r <= lastRow; r++) {
-        if (matched.rowFull[r] === 0) return false;
+    // Host-invalidated targets (e.g. CPU-drawn sky/HUD) require 0-slack exact rowFull
+    // coverage on every sampled scanline and keep `invalidatedByHost` until full-height
+    // opaque coverage is proven (never released by a cropped VI scan).
+    // Deep-rollback reset targets (`needsFullCoverage && !invalidatedByHost`) require full
+    // opaque coverage across the drawn viewport `[minYDrawn .. validRows)` before allowing
+    // symmetric bottom overscan (clamped to standard 240p height to match Rust's present guard).
+    if (matched.invalidatedByHost) {
+      if (lastRow >= matched.validRows) return false;
+      if (matched.fullRowCount < matched.height) {
+        for (let r = firstRow; r <= lastRow; r++) {
+          if (matched.rowFull[r] === 0) return false;
+        }
+      }
+    } else {
+      const overscanBot =
+        matched.minYDrawn < matched.height && matched.validRows >= Math.floor(outH * 0.85)
+          ? Math.min(16, matched.minYDrawn, Math.max(0, 240 - matched.validRows))
+          : 0;
+      if (lastRow >= matched.validRows + overscanBot) return false;
+      if (matched.needsFullCoverage) {
+        if (
+          matched.viewportClearRows > 0 &&
+          lastRow + 1 - matched.viewportClearRows <= 16 &&
+          matched.validRows - matched.viewportClearRows <= 16
+        ) {
+          matched.needsFullCoverage = matched.fullRowCount < matched.height;
+        } else {
+          if (matched.minYDrawn > 16 || matched.minYDrawn >= matched.validRows) return false;
+          const reqLo = Math.max(firstRow, matched.minYDrawn);
+          const reqHi = Math.min(lastRow, matched.validRows - 1);
+          if (reqHi < reqLo) return false;
+          if (matched.fullRowCount < matched.height) {
+            for (let r = reqLo; r <= reqHi; r++) {
+              if (matched.rowFull[r] === 0) return false;
+            }
+          }
+          if (firstRow <= matched.minYDrawn && lastRow + 1 >= matched.validRows) {
+            matched.needsFullCoverage = matched.fullRowCount < matched.height;
+          }
+        }
       }
     }
 
