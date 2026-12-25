@@ -331,7 +331,7 @@ impl Machine {
                 safe_steps = safe_steps.min(u64::from(cart.flash.busy_steps - 1));
             }
             if cart.audio.state.is_clocking() {
-                let ai_hazard = cart.rdp_queue.has_guard()
+                let ai_hazard = cart.rdp_queue.active
                     && cart
                         .audio
                         .state
@@ -562,7 +562,7 @@ impl Machine {
                             self.rdp_guard_active,
                         ) {
                             cart.sync_rsp_dpc_regs();
-                            self.sync_rdp_guard_flag();
+                            self.rdp_guard_active = cart.rdp_queue.active;
                             match res {
                                 Err(rf) => {
                                     fault = Some(rf);
@@ -615,7 +615,7 @@ impl Machine {
                     let cart = self.cartridge.as_deref_mut().unwrap();
                     let v = self.video.as_mut().unwrap();
                     let suppress =
-                        dma_landing && (!cart.rdp_queue.active || !cart.rdp_queue.gpu_mode);
+                        dma_landing && (!self.rdp_guard_active || !cart.rdp_queue.gpu_mode);
                     if suppress {
                         cart.rdp_queue.no_new_batch = true;
                     }
@@ -635,8 +635,8 @@ impl Machine {
                     }
                     r
                 };
-                self.sync_rdp_guard_flag();
                 let cart = self.cartridge.as_deref().unwrap();
+                self.rdp_guard_active = cart.rdp_queue.active;
                 match tick_res {
                     Err(rf) => {
                         fault = Some(rf);
@@ -973,7 +973,7 @@ impl Machine {
                 safe_steps = safe_steps.min(u64::from(cart.flash.busy_steps - 1));
             }
             if cart.audio.state.is_clocking() {
-                let ai_hazard = cart.rdp_queue.has_guard()
+                let ai_hazard = cart.rdp_queue.active
                     && cart
                         .audio
                         .state

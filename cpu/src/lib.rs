@@ -173,7 +173,6 @@ pub struct Snapshot<R = Vec<u8>> {
     tlb: Option<Box<tlb::Tlb>>,
     rdp: Option<Box<rdp::RdpState>>,
     flash: Option<Box<flashram::FlashRam>>,
-    gpu_shadows: Option<rdp::GpuQueueSnapshot>,
     serial: Option<si::Serial>,
     fpr: Option<Box<[u32; 32]>>,
 }
@@ -735,7 +734,7 @@ fn ram_burst_step_rsp_nonquiet(
                             return 0;
                         }
                     }
-                    if cart.rdp_queue.has_guard() != rdp_guard
+                    if cart.rdp_queue.active != rdp_guard
                         || cart.rdp_queue.need_sync
                         || cart.rdp_queue.want_push
                         || dirty.code_epoch() != pre_epoch
@@ -756,7 +755,7 @@ fn ram_burst_step_rsp_nonquiet(
     let v = unsafe { &mut *ctx.video_ptr };
     let sys = unsafe { &mut *ctx.sys_ptr };
     let dma_landing = cart.rsp.dma_remaining() == 1;
-    let suppress = dma_landing && (!cart.rdp_queue.active || !cart.rdp_queue.gpu_mode);
+    let suppress = dma_landing && (!rdp_guard || !cart.rdp_queue.gpu_mode);
     if suppress {
         cart.rdp_queue.no_new_batch = true;
     }
@@ -783,7 +782,7 @@ fn ram_burst_step_rsp_nonquiet(
                     return 0;
                 }
             }
-            if cart.rdp_queue.has_guard() != rdp_guard
+            if cart.rdp_queue.active != rdp_guard
                 || cart.rdp_queue.need_sync
                 || cart.rdp_queue.want_push
                 || !cart.rsp.is_active()
@@ -1235,16 +1234,6 @@ impl Machine {
         if !matches!(width, 1 | 2) {
             return false;
         }
-        if address.saturating_add(width) > self.ram.len() {
-            return false;
-        }
-        if let Some(cart) = self.cartridge.as_deref_mut() {
-            if cart.rdp_queue.overlaps_shadow(address, width) {
-                cart.rdp_queue
-                    .materialize_all_shadows(&mut cart.rdp, &mut self.ram, &self.dirty);
-                self.sync_rdp_guard_flag();
-            }
-        }
         let Some(dst) = self.ram.get_mut(address..address.saturating_add(width)) else {
             return false;
         };
@@ -1292,7 +1281,7 @@ impl Machine {
     pub fn ram_ptr_mut(&mut self) -> *mut u8 {
         self.ram.as_mut_ptr()
     }
-    /// True if an active parallel RDP batch OR retained closed GPU shadow owns any byte in `[addr, addr + len)`.
+    /// True if an active parallel RDP batch owns any byte in `[addr, addr + len)`.
     #[inline(always)]
     pub(crate) fn rdp_guard_overlaps(&self, addr: usize, len: usize) -> bool {
         if !self.rdp_guard_active || addr >= self.rdp_guard_hi || addr.wrapping_add(len) <= self.rdp_guard_lo {
@@ -1309,87 +1298,22 @@ impl Machine {
             .is_some_and(|c| c.rdp_queue.overlaps(addr, len))
     }
 
-    /// Check a guest memory access against the RDP guard: returns `Err(Trap::RdpSyncBarrier)`
-    /// if `[addr, addr + len)` overlaps the active batch, or deterministically materializes any
-    /// overlapping closed GPU shadow inline without yielding to JS.
     #[inline(always)]
-    fn check_rdp_mem_hazard(&mut self, addr: usize, len: usize, is_write: bool) -> Result<(), Trap> {
-        if !self.rdp_guard_active || addr >= self.rdp_guard_hi || addr.wrapping_add(len) <= self.rdp_guard_lo {
-            return Ok(());
-        }
-        self.check_rdp_mem_hazard_slow(addr, len, is_write)
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn check_rdp_mem_hazard_slow(&mut self, addr: usize, len: usize, is_write: bool) -> Result<(), Trap> {
-        let Some(cart) = self.cartridge.as_deref_mut() else {
-            return Ok(());
-        };
-        if cart.rdp_queue.overlaps_active(addr, len) {
-            return Err(Trap::RdpSyncBarrier);
-        }
-        if cart.rdp_queue.overlaps_shadow(addr, len) {
-            // Never materialize closed shadows while an active batch holds GPU-diverged TMEM;
-            // close the active batch first so its TMEM loads are preserved cleanly.
-            if cart.rdp_queue.active && cart.rdp_queue.tmem_dirty_from_gpu() {
-                return Err(Trap::RdpSyncBarrier);
-            }
-            if !is_write
-                && !cart.rdp_queue.overlaps_shadow_color(addr, len)
-                && !cart.rdp_queue.overlaps_pending_fb_tmem(addr, len)
-                && cart.rdp_queue.overlaps_shadow_z_write(addr, len)
-            {
-                cart.rdp_queue.materialize_z_shadow_overlapping(
-                    addr,
-                    len,
-                    &mut cart.rdp,
-                    &mut self.ram,
-                    &self.dirty,
-                );
-            } else if is_write
-                || cart.rdp_queue.overlaps_shadow_color(addr, len)
-                || cart.rdp_queue.overlaps_pending_fb_tmem(addr, len)
-                || cart.rdp_queue.overlaps_shadow_z_write(addr, len)
-            {
-                cart.rdp_queue.materialize_all_shadows(
-                    &mut cart.rdp,
-                    &mut self.ram,
-                    &self.dirty,
-                );
-            }
-            if is_write {
-                cart.rdp_queue.invalidate_gpu_fb_range(addr, len);
-            }
-            self.sync_rdp_guard_flag();
-        } else if is_write {
-            cart.rdp_queue.invalidate_gpu_fb_range(addr, len);
-            self.sync_rdp_guard_flag();
-        }
-        Ok(())
-    }
-
-    #[inline(always)]
-    pub(crate) fn sync_rdp_guard_flag(&mut self) {
+    fn sync_rdp_guard_flag(&mut self) {
         if let Some(c) = self.cartridge.as_deref() {
             let q = &c.rdp_queue;
-            if q.has_guard() {
-                let mut lo = usize::MAX;
-                let mut hi = 0usize;
-                if q.guard_c_len != 0 {
-                    lo = lo.min(q.guard_c_lo);
-                    hi = hi.max(q.guard_c_lo + q.guard_c_len);
-                }
+            if q.active {
+                self.rdp_guard_active = true;
+                let c_hi = q.guard_c_lo + q.guard_c_len;
                 if q.guard_z_len != 0 {
-                    lo = lo.min(q.guard_z_lo);
-                    hi = hi.max(q.guard_z_lo + q.guard_z_len);
+                    let z_hi = q.guard_z_lo + q.guard_z_len;
+                    self.rdp_guard_lo = q.guard_c_lo.min(q.guard_z_lo);
+                    self.rdp_guard_hi = c_hi.max(z_hi);
+                } else {
+                    self.rdp_guard_lo = q.guard_c_lo;
+                    self.rdp_guard_hi = c_hi;
                 }
-                if hi > lo {
-                    self.rdp_guard_active = true;
-                    self.rdp_guard_lo = lo;
-                    self.rdp_guard_hi = hi;
-                    return;
-                }
+                return;
             }
         }
         self.rdp_guard_active = false;
@@ -1399,16 +1323,12 @@ impl Machine {
     /// Enable or disable the host-side deferred RDP queue for parallel worker rasterization.
     pub fn rdp_parallel_enable(&mut self, enabled: bool) -> bool {
         if let Some(cart) = self.cartridge.as_deref_mut() {
-            if cart.rdp_queue.has_deferred_state() {
-                cart.rdp_queue
-                    .materialize_all_shadows(&mut cart.rdp, &mut self.ram, &self.dirty);
-            }
             cart.rdp_queue.enabled = enabled;
             cart.rdp_queue.gpu_mode = false;
             cart.rdp_queue.invalidate();
             self.par_frame.in_frame = false;
             self.rdp_guard_active = false;
-            self.trivial_spin_pc = u64::MAX;
+        self.trivial_spin_pc = u64::MAX;
             true
         } else {
             false
@@ -1418,10 +1338,6 @@ impl Machine {
     /// Enable or disable deterministic WebGL2 GPU-assisted RDP batching.
     pub fn rdp_gpu_enable(&mut self, enabled: bool) -> bool {
         if let Some(cart) = self.cartridge.as_deref_mut() {
-            if cart.rdp_queue.has_deferred_state() {
-                cart.rdp_queue
-                    .materialize_all_shadows(&mut cart.rdp, &mut self.ram, &self.dirty);
-            }
             cart.rdp_queue.enabled = enabled;
             cart.rdp_queue.gpu_mode = enabled;
             cart.rdp_queue.gpu_readback_count = 0;
@@ -1429,11 +1345,28 @@ impl Machine {
             cart.rdp_queue.invalidate();
             self.par_frame.in_frame = false;
             self.rdp_guard_active = false;
-            self.trivial_spin_pc = u64::MAX;
+        self.trivial_spin_pc = u64::MAX;
             true
         } else {
             false
         }
+    }
+
+    /// Mark GPU worker TMEM stale so the next batch sends full 4 KiB TMEM (used when resuming
+    /// GPU submission mid-rollback).
+    pub fn rdp_reset_worker_tmem(&mut self) {
+        if let Some(cart) = self.cartridge.as_deref_mut() {
+            cart.rdp_queue.worker_tmem_valid = false;
+        }
+    }
+
+    /// Poll one GPU presentation color target base invalidated by a full host RDRAM overwrite
+    /// (`u32::MAX` when empty). Presentation-only: never mutates emulation state.
+    pub fn rdp_gpu_poll_invalidated(&mut self) -> u32 {
+        let Some(cart) = self.cartridge.as_deref_mut() else {
+            return u32::MAX;
+        };
+        cart.rdp_queue.poll_gpu_invalidated(&self.dirty)
     }
 
     /// Replay the currently queued unpushed GPU batch synchronously on Host software RDP
@@ -1449,7 +1382,7 @@ impl Machine {
             .rdp_queue
             .cancel_on_host_with_dirty(&mut cart.rdp, &mut self.ram, &self.dirty)
             .is_ok();
-        self.sync_rdp_guard_flag();
+        self.rdp_guard_active = false;
         self.trivial_spin_pc = u64::MAX;
         ok
     }
@@ -1463,70 +1396,9 @@ impl Machine {
     }
 
     /// Immediately perform one VI RGBA scanout from current RDRAM into the picture buffer.
-    /// When closed GPU shadows overlap the VI scanout footprint, projects them onto a temporary
-    /// scratch buffer so presentation NEVER mutates emulated RDRAM, hidden bits, dirty pages,
-    /// or `sync_digest`.
     pub fn vi_scan_now(&mut self) {
         if let Some(v) = self.video.as_mut() {
-            if let Some(cart) = self.cartridge.as_deref() {
-                if cart.rdp_queue.has_shadows() {
-                    let orig = v.meta(0) as usize;
-                    let width = v.meta(1) as usize;
-                    let bpp = if (v.meta(2) & 3) == 3 { 4usize } else { 2usize };
-                    let v_vid = v.meta(4);
-                    let v_rows = ((((v_vid & 0x3ff).saturating_sub((v_vid >> 16) & 0x3ff)) >> 1) as usize).max(1);
-                    let y_scale = (v.meta(6) & 0xfff) as usize;
-                    let y_start = ((v.meta(6) >> 16) & 0xfff) as usize;
-                    let h_vid = v.meta(3);
-                    let h_px = ((h_vid & 0x3ff).saturating_sub((h_vid >> 16) & 0x3ff)) as usize;
-                    let x_scale = (v.meta(5) & 0xfff) as usize;
-                    let x_start = ((v.meta(5) >> 16) & 0xfff) as usize;
-                    let wrap_rows = if width > 0 {
-                        ((x_start + h_px.saturating_mul(x_scale)) >> 10) / width + 2
-                    } else {
-                        2
-                    };
-                    let sampled_rows = ((y_start + v_rows.saturating_mul(y_scale)) >> 10) + wrap_rows + 2;
-                    let span = width.saturating_mul(sampled_rows).saturating_mul(bpp).max(4);
-                    if cart.rdp_queue.overlaps_shadow(orig, span) {
-                        let mut tmp_rdp = cart.rdp.clone();
-                        let mut tmp_ram = self.ram.clone();
-                        cart.rdp_queue.project_shadows_onto(&mut tmp_rdp, &mut tmp_ram);
-                        v.scan_now(&tmp_ram);
-                        return;
-                    }
-                }
-            }
             v.scan_now(&self.ram);
-        }
-    }
-
-    /// Deterministically materialize all retained closed GPU shadows into live RDRAM.
-    pub fn rdp_materialize_shadows(&mut self) {
-        if let Some(cart) = self.cartridge.as_deref_mut() {
-            if cart.rdp_queue.has_deferred_state() {
-                cart.rdp_queue
-                    .materialize_all_shadows(&mut cart.rdp, &mut self.ram, &self.dirty);
-                self.sync_rdp_guard_flag();
-            }
-        }
-    }
-
-    /// Mark GPU worker TMEM stale without discarding retained GPU shadow state.
-    /// If deferred FB-to-TMEM loads diverged TMEM from host `rdp.tmem`, commit canonical TMEM
-    /// first so the next batch sends full `PKT_INIT_STATE(include_tmem=1)` after `invalidateAll()`.
-    pub fn rdp_reset_worker_tmem(&mut self) {
-        let mut materialized = false;
-        if let Some(cart) = self.cartridge.as_deref_mut() {
-            if cart.rdp_queue.tmem_dirty_from_gpu() {
-                cart.rdp_queue
-                    .materialize_all_shadows(&mut cart.rdp, &mut self.ram, &self.dirty);
-                materialized = true;
-            }
-            cart.rdp_queue.worker_tmem_valid = false;
-        }
-        if materialized {
-            self.sync_rdp_guard_flag();
         }
     }
 
@@ -1712,21 +1584,10 @@ impl Machine {
             self.dirty.mark_range(z_lo, z_hi - z_lo);
         }
         if let Some(cart) = self.cartridge.as_deref_mut() {
-            cart.rdp_queue
-                .finish_sync_with_host(&mut cart.rdp, &mut self.ram, &self.dirty);
+            cart.rdp_queue.finish_sync_with_host(&self.dirty, self.ram.len());
         }
-        self.sync_rdp_guard_flag();
+        self.rdp_guard_active = false;
         self.trivial_spin_pc = u64::MAX;
-    }
-
-    /// Poll one GPU color target base address invalidated by host CPU/DMA/SW-RDP RDRAM writes
-    /// since the GPU last drew it (`u32::MAX` when no more targets are pending).
-    pub fn rdp_gpu_poll_invalidated(&mut self) -> u32 {
-        if let Some(cart) = self.cartridge.as_deref_mut() {
-            cart.rdp_queue.poll_gpu_invalidated(&self.dirty, &self.ram)
-        } else {
-            u32::MAX
-        }
     }
 
     /// Returns `(has_hazard, is_dma_readback)` if any device event landing on the very next
@@ -1740,29 +1601,37 @@ impl Machine {
         let Some(cart) = self.cartridge.as_deref() else {
             return (false, false);
         };
-        if !cart.rdp_queue.active {
-            return (false, false);
-        }
-        let hit = |a: usize, l: usize| {
-            cart.rdp_queue.overlaps_active(a, l)
-                || (cart.rdp_queue.tmem_dirty_from_gpu() && cart.rdp_queue.overlaps_shadow(a, l))
-        };
         let mut dma = false;
-        if cart.state.remaining == 1 && cart.pi_dma_range().is_some_and(|(a, l)| hit(a, l)) {
+        if cart.state.remaining == 1
+            && cart
+                .pi_dma_range()
+                .is_some_and(|(a, l)| self.rdp_guard_overlaps(a, l))
+        {
             dma = true;
         } else if cart.rsp.dma_remaining() == 1
-            && cart.rsp.dma_dram_range(self.ram.len()).is_some_and(|(a, l)| hit(a, l))
+            && cart
+                .rsp
+                .dma_dram_range(self.ram.len())
+                .is_some_and(|(a, l)| self.rdp_guard_overlaps(a, l))
         {
             dma = true;
         } else if let Some(si) = self.serial.as_ref() {
-            if si.remaining() == 1 && si.dma_dram_range().is_some_and(|(a, l)| hit(a, l)) {
+            if si.remaining() == 1
+                && si
+                    .dma_dram_range()
+                    .is_some_and(|(a, l)| self.rdp_guard_overlaps(a, l))
+            {
                 dma = true;
             }
         }
         if !dma
             && cart.audio.state.is_clocking()
             && cart.audio.state.steps_to_next_sample() == 1
-            && cart.audio.state.dma_dram_range().is_some_and(|(a, l)| hit(a, l))
+            && cart
+                .audio
+                .state
+                .dma_dram_range()
+                .is_some_and(|(a, l)| self.rdp_guard_overlaps(a, l))
         {
             dma = true;
         }
@@ -2031,10 +1900,8 @@ impl Machine {
                             (false, false)
                         };
                         if !has_hazard {
-                            let suppress = if self
-                                .cartridge
-                                .as_deref()
-                                .is_none_or(|c| !c.rdp_queue.active || !c.rdp_queue.gpu_mode)
+                            let suppress = if !self.rdp_guard_active
+                                || self.cartridge.as_deref().is_some_and(|c| !c.rdp_queue.gpu_mode)
                             {
                                 self.step_suppresses_new_rdp_batch()
                             } else {
@@ -2368,10 +2235,8 @@ impl Machine {
                 }
             }
             let suppress = if max_burst == 0
-                && self
-                    .cartridge
-                    .as_deref()
-                    .is_none_or(|c| !c.rdp_queue.active || !c.rdp_queue.gpu_mode)
+                && (!self.rdp_guard_active
+                    || self.cartridge.as_deref().is_some_and(|c| !c.rdp_queue.gpu_mode))
             {
                 self.step_suppresses_new_rdp_batch()
             } else {
@@ -2455,8 +2320,8 @@ impl Machine {
             }
         }
 
-        // Phase D: Frame finished — ensure any active worker/GPU batch is merged before returning.
-        if self.cartridge.as_deref().is_some_and(|c| c.rdp_queue.active) {
+        // Phase D: Frame finished — ensure any active worker batch is merged before returning.
+        if self.rdp_guard_active {
             match self.try_cancel_tiny_rdp_batch() {
                 Ok(true) => {}
                 Ok(false) => {
@@ -2625,7 +2490,7 @@ impl Machine {
                     if safe_dirty && self.rdp_guard_active {
                         let q = &cart.rdp_queue;
                         let pp = pg << 12;
-                        if (q.guard_c_len != 0 && pp < q.guard_c_lo + q.guard_c_len && q.guard_c_lo < pp + 4096)
+                        if (pp < q.guard_c_lo + q.guard_c_len && q.guard_c_lo < pp + 4096)
                             || (q.guard_z_len != 0
                                 && pp < q.guard_z_lo + q.guard_z_len
                                 && q.guard_z_lo < pp + 4096)
@@ -4879,7 +4744,9 @@ impl Machine {
         if rel < 0x4000_0000 && (rel & (size as u64 - 1)) == 0 {
             let p = (rel as usize) & 0x1FFF_FFFF;
             if p + size as usize <= self.ram.len() {
-                self.check_rdp_mem_hazard(p, size as usize, false)?;
+                if self.rdp_guard_overlaps(p, size as usize) {
+                    return Err(Trap::RdpSyncBarrier);
+                }
                 return Ok(match size {
                     1 => self.ram[p] as u64,
                     2 => u16::from_be_bytes([self.ram[p], self.ram[p + 1]]) as u64,
@@ -4896,7 +4763,9 @@ impl Machine {
         if rel < 0x4000_0000 && (rel & (size as u64 - 1)) == 0 {
             let p = (rel as usize) & 0x1FFF_FFFF;
             if p + size as usize <= self.ram.len() {
-                self.check_rdp_mem_hazard(p, size as usize, true)?;
+                if self.rdp_guard_overlaps(p, size as usize) {
+                    return Err(Trap::RdpSyncBarrier);
+                }
                 match size {
                     1 => self.ram[p] = v as u8,
                     2 => self.ram[p..p + 2].copy_from_slice(&(v as u16).to_be_bytes()),
@@ -4921,7 +4790,9 @@ impl Machine {
                 if pc_vpage == (pc & !0xFFF) {
                     let p = pc_ppage | (pc as usize & 0xFFF);
                     if p + 4 <= self.ram.len() {
-                        self.check_rdp_mem_hazard(p, 4, false)?;
+                        if self.rdp_guard_overlaps(p, 4) {
+                            return Err(Trap::RdpSyncBarrier);
+                        }
                         return Ok(u32::from_be_bytes([
                             self.ram[p],
                             self.ram[p + 1],
@@ -4933,8 +4804,8 @@ impl Machine {
             }
         }
         let phys = self.translate_mapped(pc, 4, false)?;
-        if (phys as usize) + 4 <= self.ram.len() {
-            self.check_rdp_mem_hazard(phys as usize, 4, false)?;
+        if (phys as usize) + 4 <= self.ram.len() && self.rdp_guard_overlaps(phys as usize, 4) {
+            return Err(Trap::RdpSyncBarrier);
         }
         Ok(self.read_phys(phys, pc, 4)? as u32)
     }
@@ -4946,7 +4817,9 @@ impl Machine {
         // non-RAM fetches on the same bus as data reads (and TLB on cartridges).
         let word = match self.ram_offset(pc, 3, 4) {
             Some(p) => {
-                self.check_rdp_mem_hazard(p, 4, false)?;
+                if self.rdp_guard_overlaps(p, 4) {
+                    return Err(Trap::RdpSyncBarrier);
+                }
                 u32::from_be_bytes(self.ram[p..p + 4].try_into().unwrap())
             }
             None => self.fetch_slow(pc)?,
@@ -5351,7 +5224,9 @@ impl Machine {
             // Unaligned word halves: big-endian, RAM only (see `unaligned_ram`).
             34 | 38 => {
                 let (p, k) = self.unaligned_ram::<4>(s.wrapping_add(simm), false)?;
-                self.check_rdp_mem_hazard(p, 4, false)?;
+                if self.rdp_guard_overlaps(p, 4) {
+                    return Err(Trap::RdpSyncBarrier);
+                }
                 let m = u32::from_be_bytes(self.ram[p..p + 4].try_into().unwrap());
                 wb_reg = rt;
                 wb_val = if op == 34 { lwl(t, m, k) } else { lwr(t, m, k) };
@@ -5359,7 +5234,9 @@ impl Machine {
             42 | 46 => {
                 let addr = s.wrapping_add(simm);
                 let (p, k) = self.unaligned_ram::<4>(addr, true)?;
-                self.check_rdp_mem_hazard(p, 4, true)?;
+                if self.rdp_guard_overlaps(p, 4) {
+                    return Err(Trap::RdpSyncBarrier);
+                }
                 let m = u32::from_be_bytes(self.ram[p..p + 4].try_into().unwrap());
                 let v = if op == 42 { swl(t, m, k) } else { swr(t, m, k) };
                 // Checked above: nothing has changed if the address faults.
@@ -5558,7 +5435,9 @@ impl Machine {
     ) -> Result<(usize, u64), Trap> {
         let is_write = op >= 44;
         let (p, k) = self.unaligned_ram::<8>(addr, is_write)?;
-        self.check_rdp_mem_hazard(p, 8, is_write)?;
+        if self.rdp_guard_overlaps(p, 8) {
+            return Err(Trap::RdpSyncBarrier);
+        }
         let m = u64::from_be_bytes(self.ram[p..p + 8].try_into().unwrap());
         match op {
             26 => Ok((rt, ldl(t, m, k))),
@@ -5682,8 +5561,10 @@ impl Machine {
     }
 
     fn load_phys_guest(&mut self, p: u32, addr: u64, size: u32) -> Result<u64, Trap> {
-        if (p as usize) + (size as usize) <= self.ram.len() {
-            self.check_rdp_mem_hazard(p as usize, size as usize, false)?;
+        if (p as usize) + (size as usize) <= self.ram.len()
+            && self.rdp_guard_overlaps(p as usize, size as usize)
+        {
+            return Err(Trap::RdpSyncBarrier);
         }
         if self.cartridge.is_some() {
             // Unmapped RDRAM space above installed RAM up to 0x03EF_FFFF reads as 0 on hardware
@@ -5696,19 +5577,23 @@ impl Machine {
                 return Ok(0);
             }
             if (si::PIF_START..si::PIF_END).contains(&p) && (p & 0x7FF) >= 0x7C0 {
-                if let Some((a, l)) = self.serial.as_ref().and_then(|s| s.dma_dram_range()) {
-                    let writes_dram = self.serial.as_ref().is_some_and(|s| s.dma_writes_dram());
-                    self.check_rdp_mem_hazard(a, l, writes_dram)?;
+                let si_overlap = self
+                    .serial
+                    .as_ref()
+                    .and_then(|s| s.dma_dram_range())
+                    .is_some_and(|(a, l)| self.rdp_guard_overlaps(a, l));
+                if si_overlap {
+                    return Err(Trap::RdpSyncBarrier);
                 }
                 let serial = self.serial.as_mut().unwrap();
                 if serial.remaining() != 0 {
                     let v = self.video.as_mut().unwrap();
-                    let written = serial.finish(&mut self.ram, &self.dirty, &mut v.state);
-                    if let (Some((wa, wl)), Some(cart)) = (written, self.cartridge.as_deref_mut()) {
-                        cart.rdp_queue.invalidate_gpu_fb_range(wa, wl);
+                if let Some((at, len)) = serial.finish(&mut self.ram, &self.dirty, &mut v.state) {
+                    if let Some(cart) = self.cartridge.as_deref_mut() {
+                        cart.rdp_queue.invalidate_gpu_fb_range(at, len);
                     }
+                }
                     drive_ip2(v, self.system.as_mut().unwrap());
-                    self.sync_rdp_guard_flag();
                 }
             } else if p == rsp::SP_SEMAPHORE && size == 4 {
                 let v = self.video.as_ref().unwrap();
@@ -5787,7 +5672,9 @@ impl Machine {
     fn write_phys(&mut self, phys: u32, addr: u64, size: u32, v: u64) -> Result<(), Trap> {
         let p = phys as usize;
         if p + size as usize <= self.ram.len() {
-            self.check_rdp_mem_hazard(p, size as usize, true)?;
+            if self.rdp_guard_overlaps(p, size as usize) {
+                return Err(Trap::RdpSyncBarrier);
+            }
             let bytes = v.to_be_bytes();
             self.ram[p..p + size as usize].copy_from_slice(&bytes[8 - size as usize..]);
             let words = if size == 8 { 2 } else { 1 };
@@ -5815,27 +5702,24 @@ impl Machine {
                 let phys = p as u32;
                 if let Some(serial) = self.serial.as_mut() {
                     if (si::PIF_RAM..si::PIF_RAM + 64).contains(&phys) {
-                        if let Some((a, l)) = serial.dma_dram_range() {
-                            if device.rdp_queue.overlaps_active(a, l) {
-                                return Err(Trap::RdpSyncBarrier);
-                            }
-                            if device.rdp_queue.overlaps_shadow(a, l) {
-                                device.rdp_queue.materialize_all_shadows(
-                                    &mut device.rdp,
-                                    &mut self.ram,
-                                    &self.dirty,
-                                );
-                            }
+                        if serial
+                            .dma_dram_range()
+                            .is_some_and(|(a, l)| device.rdp_queue.overlaps(a, l))
+                        {
+                            return Err(Trap::RdpSyncBarrier);
                         }
                         // A CPU access on the PIF bus serializes with a pending transfer.
                         if serial.remaining() != 0 {
-                            if let Some((wa, wl)) = serial.finish(&mut self.ram, &self.dirty, &mut video.state) {
-                                device.rdp_queue.invalidate_gpu_fb_range(wa, wl);
+                            if let Some((at, len)) =
+                                serial.finish(&mut self.ram, &self.dirty, &mut video.state)
+                            {
+                                if let Some(cart) = self.cartridge.as_deref_mut() {
+                                    cart.rdp_queue.invalidate_gpu_fb_range(at, len);
+                                }
                             }
                             drive_ip2(video, self.system.as_mut().unwrap());
                         }
                         let result = serial.pif_write(phys, size, v).unwrap();
-                        self.sync_rdp_guard_flag();
                         return result.map_err(|_| Trap::Fault(fault));
                     }
                 }
@@ -5855,8 +5739,19 @@ impl Machine {
                         self.cpu.pc,
                     ) {
                         result.map_err(|_| Trap::Fault(fault))?;
+                        let q = &device.rdp_queue;
+                        self.rdp_guard_active = q.active;
+                        if q.active {
+                            let c_hi = q.guard_c_lo + q.guard_c_len;
+                            if q.guard_z_len != 0 {
+                                self.rdp_guard_lo = q.guard_c_lo.min(q.guard_z_lo);
+                                self.rdp_guard_hi = c_hi.max(q.guard_z_lo + q.guard_z_len);
+                            } else {
+                                self.rdp_guard_lo = q.guard_c_lo;
+                                self.rdp_guard_hi = c_hi;
+                            }
+                        }
                         drive_ip2(video, self.system.as_mut().unwrap());
-                        self.sync_rdp_guard_flag();
                         return Ok(());
                     }
                     match phys {
@@ -5868,20 +5763,13 @@ impl Machine {
             }
             if let Some(serial) = &mut self.serial {
                 if size == 4 && (si::SI_BASE..=si::STATUS).contains(&(p as u32)) {
-                    if (p as u32) == si::PIF_WR64B {
-                        let a = serial.dram_addr() as usize;
-                        if let Some(d) = self.cartridge.as_deref_mut() {
-                            if d.rdp_queue.overlaps_active(a, 64) {
-                                return Err(Trap::RdpSyncBarrier);
-                            }
-                            if d.rdp_queue.overlaps_shadow(a, 64) {
-                                d.rdp_queue.materialize_all_shadows(
-                                    &mut d.rdp,
-                                    &mut self.ram,
-                                    &self.dirty,
-                                );
-                            }
-                        }
+                    if (p as u32) == si::PIF_WR64B
+                        && self
+                            .cartridge
+                            .as_deref()
+                            .is_some_and(|d| d.rdp_queue.overlaps(serial.dram_addr() as usize, 64))
+                    {
+                        return Err(Trap::RdpSyncBarrier);
                     }
                     match self.cartridge.as_mut() {
                         Some(device) => serial.write_cart(
@@ -5903,7 +5791,6 @@ impl Machine {
                     }
                     .map_err(|_| Trap::Fault(fault))?;
                     drive_ip2(video, self.system.as_mut().unwrap());
-                    self.sync_rdp_guard_flag();
                     return Ok(());
                 }
             }
@@ -5942,21 +5829,8 @@ impl Machine {
         self.read(sext32(addr as u64), 8).ok()
     }
 
-    /// FNV-1a over everything a snapshot holds (canonical with respect to deferred GPU shadows).
+    /// FNV-1a over everything a snapshot holds.
     pub fn digest(&self) -> u64 {
-        if let Some(cart) = self.cartridge.as_deref() {
-            if cart.rdp_queue.has_deferred_state() {
-                let mut tmp_rdp = cart.rdp.clone();
-                let mut tmp_ram = self.ram.clone();
-                cart.rdp_queue.project_shadows_onto(&mut tmp_rdp, &mut tmp_ram);
-                let h = self.digest_header_with_rdp(false, Some(&tmp_rdp));
-                return if tmp_ram.len() == RAM_SIZE {
-                    fnv(h, &tmp_ram)
-                } else {
-                    memory_digest::hash(h, &tmp_ram)
-                };
-            }
-        }
         let h = self.digest_header();
         if self.ram.len() == RAM_SIZE {
             fnv(h, &self.ram)
@@ -5965,21 +5839,10 @@ impl Machine {
         }
     }
 
-    /// Deterministic 64-bit sync checksum for live multiplayer frame verification.
-    /// Uses dirty-page-cached 4-lane word hashing when no deferred GPU shadows are pending
-    /// (`~0.05-0.15 ms` on mobile ARM), and canonically projects deferred GPU shadows/TMEM onto
-    /// a scratch buffer when pending so GPU-deferred, checkpoint-restored, and software peers
-    /// produce bit-identical hashes without mutating live machine state.
+    /// Fast deterministic 64-bit sync checksum for live multiplayer frame verification.
+    /// Uses dirty-page-cached 4-lane word hashing (`~0.05-0.15 ms` vs `20-35 ms` byte-wise
+    /// FNV-1a on mobile ARM) while remaining 100% bit-exact with from-scratch computation.
     pub fn sync_digest(&self) -> u64 {
-        if let Some(cart) = self.cartridge.as_deref() {
-            if cart.rdp_queue.has_deferred_state() {
-                let mut tmp_rdp = cart.rdp.clone();
-                let mut tmp_ram = self.ram.clone();
-                cart.rdp_queue.project_shadows_onto(&mut tmp_rdp, &mut tmp_ram);
-                let h = self.digest_header_with_rdp(true, Some(&tmp_rdp));
-                return memory_digest::sync_hash_scratch(h, &tmp_ram);
-            }
-        }
         let h = self.digest_header_with(true);
         self.dirty.sync_hash(h, &self.ram)
     }
@@ -5990,11 +5853,6 @@ impl Machine {
 
     #[inline(never)]
     fn digest_header_with(&self, fast_rdp: bool) -> u64 {
-        self.digest_header_with_rdp(fast_rdp, None)
-    }
-
-    #[inline(never)]
-    fn digest_header_with_rdp(&self, fast_rdp: bool, rdp_override: Option<&rdp::RdpState>) -> u64 {
         let mut h = hash_cpu_header(self.program, &self.cpu, self.pad);
         if let Some(sys) = &self.system {
             h = fnv(h, &sys.bytes());
@@ -6006,14 +5864,13 @@ impl Machine {
             h = fnv(h, &serial.bytes());
         }
         if let Some(cart) = &self.cartridge {
-            let rdp = rdp_override.unwrap_or(&cart.rdp);
             if fast_rdp {
                 h = cart.state.sync_hash_into(h);
                 h = cart.rsp.sync_hash_into(h);
                 h = cart.fpu.hash_into(h);
                 h = cart.audio.state.hash_into(h);
                 h = cart.tlb.hash_into(h);
-                h = rdp.sync_hash_into(h);
+                h = cart.rdp.sync_hash_into(h);
                 h = cart.flash.sync_hash_into(h);
             } else {
                 h = cart.state.hash_into(h);
@@ -6021,7 +5878,7 @@ impl Machine {
                 h = cart.fpu.hash_into(h);
                 h = cart.audio.state.hash_into(h);
                 h = cart.tlb.hash_into(h);
-                h = rdp.hash_into(h);
+                h = cart.rdp.hash_into(h);
                 h = cart.flash.hash_into(h);
             }
         } else if let Some(regs) = &self.fpr {
@@ -6047,10 +5904,6 @@ fn hash_cpu_header(program: u64, c: &Cpu, pad: u32) -> u64 {
 
 impl<R> Snapshot<R> {
     pub(crate) fn digest_header(&self) -> u64 {
-        self.digest_header_with_rdp(None)
-    }
-
-    pub(crate) fn digest_header_with_rdp(&self, rdp_override: Option<&rdp::RdpState>) -> u64 {
         digest_snapshot_header_parts(
             self.program,
             &self.cpu,
@@ -6063,7 +5916,7 @@ impl<R> Snapshot<R> {
             self.fpu.as_deref(),
             self.audio.as_ref(),
             self.tlb.as_deref(),
-            rdp_override.or(self.rdp.as_deref()),
+            self.rdp.as_deref(),
             self.flash.as_deref(),
             self.fpr.as_deref(),
         )
@@ -6146,7 +5999,6 @@ impl Machine {
             tlb: self.cartridge.as_ref().map(|c| c.tlb.clone()),
             rdp: self.cartridge.as_ref().map(|c| c.rdp.clone()),
             flash: self.cartridge.as_ref().map(|c| c.flash.clone()),
-            gpu_shadows: self.cartridge.as_ref().and_then(|c| c.rdp_queue.capture_snapshot()),
             serial: self.serial.clone(),
             fpr: self.fpr.clone(),
         }
@@ -6169,7 +6021,6 @@ impl Machine {
             tlb: h.tlb,
             rdp: h.rdp,
             flash: h.flash,
-            gpu_shadows: h.gpu_shadows,
             serial: h.serial,
             fpr: h.fpr,
         }
@@ -6203,7 +6054,6 @@ impl Machine {
         tlb_state: Option<&Box<tlb::Tlb>>,
         rdp_state: Option<&Box<rdp::RdpState>>,
         flash_state: Option<&Box<flashram::FlashRam>>,
-        gpu_shadows: Option<&rdp::GpuQueueSnapshot>,
         serial: Option<&si::Serial>,
         fpr: Option<&Box<[u32; 32]>>,
         trusted_internal: bool,
@@ -6279,12 +6129,12 @@ impl Machine {
             cart.audio.clear_output();
             cart.tlb = tlb_state.clone();
             cart.rdp.restore_from(rdp_state);
-            cart.rdp_queue.restore_snapshot(gpu_shadows);
+            cart.rdp_queue.invalidate();
             cart.flash = flash_state.clone();
         }
         self.par_frame.in_frame = false;
         self.par_frame.pending_clock_devices = None;
-        self.sync_rdp_guard_flag();
+        self.rdp_guard_active = false;
         self.trivial_spin_pc = u64::MAX;
         self.icache.invalidate_v2s();
         match (&mut self.fpr, fpr) {
@@ -6328,7 +6178,6 @@ impl Machine {
             s.tlb.as_ref(),
             s.rdp.as_ref(),
             s.flash.as_ref(),
-            s.gpu_shadows.as_ref(),
             s.serial.as_ref(),
             s.fpr.as_ref(),
             trusted_internal,
@@ -6359,23 +6208,6 @@ impl Machine {
             s.ram.restore_into(&mut self.ram);
             self.dirty.invalidate();
             self.invalidate_cpu_jit_for_restore();
-        }
-        // Cross-backend or dirty-TMEM snapshot restore:
-        // 1. If a GPU snapshot with deferred shadows/TMEM is restored into a software machine,
-        //    materialize them into live RAM/RDP so zero draws or FB-to-TMEM loads are dropped.
-        // 2. If a GPU snapshot with `tmem_dirty_from_gpu` is restored onto a GPU machine,
-        //    commit canonical TMEM now so the next batch sends full `PKT_INIT_STATE(include_tmem=1)`
-        //    with exact texels even after rollback / WebGL2 `invalidateAll()`.
-        if let (Some(cart), Some(gq)) = (self.cartridge.as_deref_mut(), s.gpu_shadows.as_ref()) {
-            if !cart.rdp_queue.gpu_mode && gq.has_deferred_state() {
-                gq.materialize_into(&mut cart.rdp, &mut self.ram, &self.dirty);
-            } else if cart.rdp_queue.gpu_mode && cart.rdp_queue.tmem_dirty_from_gpu() {
-                cart.rdp_queue
-                    .materialize_all_shadows(&mut cart.rdp, &mut self.ram, &self.dirty);
-                self.sync_rdp_guard_flag();
-            } else if cart.rdp_queue.gpu_mode {
-                cart.rdp_queue.refresh_present_hashes(&self.ram);
-            }
         }
         Ok(())
     }
@@ -6410,19 +6242,13 @@ fn clock_devices(
         }
     }
     if let Some(si) = serial {
-        if si.remaining() == 1 {
-            if let (Some(cart), Some((a, l))) = (cartridge.as_deref_mut(), si.dma_dram_range()) {
-                if cart.rdp_queue.overlaps_shadow(a, l) {
-                    cart.rdp_queue
-                        .materialize_all_shadows(&mut cart.rdp, ram, dirty);
-                }
+        let (done, written) = si.tick(ram, dirty, &mut v.state);
+        if let Some((at, len)) = written {
+            if let Some(cart) = cartridge.as_deref_mut() {
+                cart.rdp_queue.invalidate_gpu_fb_range(at, len);
             }
         }
-        let (si_irq, si_written) = si.tick(ram, dirty, &mut v.state);
-        if let (Some((wa, wl)), Some(cart)) = (si_written, cartridge.as_deref_mut()) {
-            cart.rdp_queue.invalidate_gpu_fb_range(wa, wl);
-        }
-        if si_irq {
+        if done {
             drive_ip2(v, sys);
         }
     }

@@ -91,7 +91,6 @@ export interface RustN64WasmExports {
   oc_cpu_jit_attach?(m: number, tableIdx: number): number;
   oc_rdp_gpu_enable?(m: number, enabled: number): number;
   oc_rdp_gpu_poll_invalidated?(m: number): number;
-  oc_rdp_materialize_shadows?(m: number): void;
   oc_rdp_reset_worker_tmem?(m: number): void;
   oc_rdp_replay_on_host?(m: number): number;
   oc_set_skip_vi?(m: number, skip: number): void;
@@ -1219,15 +1218,6 @@ export async function openRustN64Machine(options: RustN64OpenOptions): Promise<R
                 trQueueBytes += len;
               }
             }
-          }
-          // `invalidateSurface` flushes any coalesced GPU draws before invalidating `cBase`,
-          // so attribute its wall time to GPU submission (avoiding undercounting GPU / inflating CPU).
-          const tInv0 = !skipGpu ? perfNow() : 0;
-          gpuRenderer.invalidateSurface(cBase, zBase, hasZ);
-          if (!skipGpu) {
-            const dtInv = perfNow() - tInv0;
-            gpuAccMs += dtInv;
-            if (traceEnabled) trGpuBatchMs += dtInv;
           }
           const tR0 = traceEnabled ? perfNow() : 0;
           const rrc = exports.oc_rdp_replay_on_host!(handle);

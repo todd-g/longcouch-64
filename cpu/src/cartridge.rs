@@ -823,22 +823,15 @@ impl CartDpc<'_> {
         let t0 = self.profiling.then(crate::profile::Stamp::now);
         let (s, e) = (start as usize, end as usize);
         let outcome = if self.rdp_queue.enabled {
-            if !xbus {
-                let len = e.saturating_sub(s);
-                if self.rdp_queue.overlaps_active(s, len) {
-                    self.rdp_queue.pending_rdram = Some((s, e));
-                    self.rdp_queue.pending_from_rsp = self.from_rsp;
-                    self.rdp_queue.pending_pc = self.pc;
-                    self.rdp_queue.sync_is_readback = true;
-                    self.rdp_queue.need_sync = true;
-                    self.state.dp_current = end;
-                    self.profile.rdp_lists += 1;
-                    return Ok(None);
-                }
-                if self.rdp_queue.overlaps_shadow(s, len) {
-                    self.rdp_queue
-                        .materialize_all_shadows(self.rdp, ram, self.dirty);
-                }
+            if !xbus && self.rdp_queue.overlaps(s, e.saturating_sub(s)) {
+                self.rdp_queue.pending_rdram = Some((s, e));
+                self.rdp_queue.pending_from_rsp = self.from_rsp;
+                self.rdp_queue.pending_pc = self.pc;
+                self.rdp_queue.sync_is_readback = true;
+                self.rdp_queue.need_sync = true;
+                self.state.dp_current = end;
+                self.profile.rdp_lists += 1;
+                return Ok(None);
             }
             let (out, _step) = if xbus {
                 self.rdp_queue.stream_bytes_trusted(
@@ -893,9 +886,6 @@ impl CartDpc<'_> {
         for &(lo, hi) in outcome.dirty_ranges() {
             self.dirty.mark_range(lo, hi - lo);
             self.rdp_queue.invalidate_gpu_fb_range(lo, hi - lo);
-        }
-        for &(lo, hi) in outcome.shadow_dirty_ranges() {
-            self.dirty.mark_shadow_range(lo, hi - lo);
         }
         Ok(None)
     }
@@ -956,9 +946,6 @@ impl Cartridge {
         for &(lo, hi) in outcome.dirty_ranges() {
             dirty.mark_range(lo, hi - lo);
             self.rdp_queue.invalidate_gpu_fb_range(lo, hi - lo);
-        }
-        for &(lo, hi) in outcome.shadow_dirty_ranges() {
-            dirty.mark_shadow_range(lo, hi - lo);
         }
         if outcome.sync_full {
             mi.mi_interrupt |= rdp::MI_DP;
@@ -1241,12 +1228,8 @@ impl Cartridge {
 
     /// Land a finished PI transfer.
     fn complete_pi(&mut self, ram: &mut [u8], dirty: &crate::pages::DirtyPages) {
-        let (d, n) = (self.state.dram as usize, self.state.len as usize);
-        if self.rdp_queue.overlaps_shadow(d, n) {
-            self.rdp_queue
-                .materialize_all_shadows(&mut self.rdp, ram, dirty);
-        }
         let pi = &mut self.state;
+        let (d, n) = (pi.dram as usize, pi.len as usize);
         let wrote_rdram = !pi.to_cart;
         if self.flash.is_present() && (flashram::BASE..flashram::END).contains(&pi.cart) {
             if pi.to_cart {
@@ -1325,7 +1308,7 @@ impl Cartridge {
         let rd = (instr >> 11) & 31;
         if rd == 9
             && self.rdp_queue.enabled
-            && self.rdp_queue.has_guard() == rdp_guard
+            && self.rdp_queue.active == rdp_guard
             && !self.rdp_queue.need_sync
             && !self.rdp_queue.want_push
         {
@@ -1372,9 +1355,6 @@ impl Cartridge {
                         dirty.mark_range(lo, hi - lo);
                         self.rdp_queue.invalidate_gpu_fb_range(lo, hi - lo);
                     }
-                    for &(lo, hi) in outcome.shadow_dirty_ranges() {
-                        dirty.mark_shadow_range(lo, hi - lo);
-                    }
                     let mut mi_changed = false;
                     if outcome.sync_full {
                         let before = mi.mi_interrupt;
@@ -1415,14 +1395,6 @@ impl Cartridge {
         profiling: bool,
         pc: u64,
     ) -> Result<bool, rsp::RspFault> {
-        if self.rsp.dma_remaining() == 1 {
-            if let Some((da, dl)) = self.rsp.dma_dram_range(ram.len()) {
-                if self.rdp_queue.overlaps_shadow(da, dl) {
-                    self.rdp_queue
-                        .materialize_all_shadows(&mut self.rdp, ram, dirty);
-                }
-            }
-        }
         let rdp_before = profile.rdp_ns;
         let timed = profiling && !self.rsp.next_tick_quiet(false);
         let t0 = timed.then(crate::profile::Stamp::now);
@@ -1481,14 +1453,6 @@ impl Cartridge {
         self.flash.tick();
         if self.rsp.is_active() {
             mi_changed |= self.tick_rsp_only(ram, dirty, mi, profile, profiling, pc)?;
-        }
-        if self.audio.state.is_clocking() && self.audio.state.steps_to_next_sample() == 1 {
-            if let Some((a, l)) = self.audio.state.dma_dram_range() {
-                if self.rdp_queue.overlaps_shadow(a, l) {
-                    self.rdp_queue
-                        .materialize_all_shadows(&mut self.rdp, ram, dirty);
-                }
-            }
         }
         if self.audio.advance(1, ram, &mut mi.mi_interrupt) {
             mi_changed = true;
