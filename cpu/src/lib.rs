@@ -1299,7 +1299,7 @@ impl Machine {
     }
 
     #[inline(always)]
-    fn sync_rdp_guard_flag(&mut self) {
+    pub(crate) fn sync_rdp_guard_bounds(&mut self) {
         if let Some(c) = self.cartridge.as_deref() {
             let q = &c.rdp_queue;
             if q.active {
@@ -1317,7 +1317,16 @@ impl Machine {
             }
         }
         self.rdp_guard_active = false;
-        self.trivial_spin_pc = u64::MAX;
+        self.rdp_guard_lo = 0;
+        self.rdp_guard_hi = 0;
+    }
+
+    #[inline(always)]
+    fn sync_rdp_guard_flag(&mut self) {
+        self.sync_rdp_guard_bounds();
+        if !self.rdp_guard_active {
+            self.trivial_spin_pc = u64::MAX;
+        }
     }
 
     /// Enable or disable the host-side deferred RDP queue for parallel worker rasterization.
@@ -1328,7 +1337,9 @@ impl Machine {
             cart.rdp_queue.invalidate();
             self.par_frame.in_frame = false;
             self.rdp_guard_active = false;
-        self.trivial_spin_pc = u64::MAX;
+            self.rdp_guard_lo = 0;
+            self.rdp_guard_hi = 0;
+            self.trivial_spin_pc = u64::MAX;
             true
         } else {
             false
@@ -1345,7 +1356,9 @@ impl Machine {
             cart.rdp_queue.invalidate();
             self.par_frame.in_frame = false;
             self.rdp_guard_active = false;
-        self.trivial_spin_pc = u64::MAX;
+            self.rdp_guard_lo = 0;
+            self.rdp_guard_hi = 0;
+            self.trivial_spin_pc = u64::MAX;
             true
         } else {
             false

@@ -1144,3 +1144,173 @@ fn gpu_readback_retains_present_target_for_subsequent_full_cpu_overwrite() {
     assert_eq!(m.rdp_gpu_poll_invalidated(), FB, "full CPU overwrite after readback MUST invalidate live FBO");
     assert_eq!(m.rdp_gpu_poll_invalidated(), u32::MAX);
 }
+
+#[test]
+fn gpu_idle_spin_rsp_open_batch_dma_readback_invariant_across_checkpoint() {
+    use longcouch_64::{Pad, RDP_CHUNK_DONE, RDP_CHUNK_PUSH, RDP_CHUNK_SYNC};
+
+    // Regression test for Astra #1 / Opus #1: when the RSP opens a GPU batch while the CPU is
+    // folded in an idle spin loop and then DMAs from that framebuffer, `idle.rs` must refresh
+    // `rdp_guard_lo`/`rdp_guard_hi` (not just `rdp_guard_active`) so straight and
+    // checkpoint-restored peers both trigger the readback and agree bit-for-bit.
+    const FB: u32 = 0x0010_0000;
+    let set_scissor = (0x2du64 << 56) | ((320u64 << 2) << 12) | (240u64 << 2);
+    let mode_fill = (0x2fu64 << 56) | (3u64 << 52);
+    let set_c = (0x3fu64 << 56) | (2u64 << 51) | (319u64 << 32) | u64::from(FB);
+    let set_fill = (0x37u64 << 56) | 0xf801_f801u64;
+    let fill_full = (0x36u64 << 56) | ((319u64 << 2) << 44) | ((239u64 << 2) << 32);
+    let sync_full = 0x29u64 << 56;
+
+    // Frame 1 closed list in RDRAM (puts FB in closed state with stale 0s in RDRAM).
+    let list1 = [set_scissor, mode_fill, set_c, set_fill, fill_full, sync_full];
+    let l1_start = 0x2000u16;
+    let l1_end = l1_start + (list1.len() * 8) as u16;
+
+    // Frame 2 open XBUS list in DMEM (no SyncFull) + RSP program that submits it, waits briefly
+    // so CPU enters the idle spin loop, then DMAs 8 bytes from FB into DMEM[0x200].
+    let list2 = [set_scissor, mode_fill, set_c, set_fill, fill_full];
+    let list2_bytes = (list2.len() * 8) as u16;
+    let mut rsp_code = vec![
+        0u32, 0, 0, 0, 0, 0, 0, 0, // let CPU reach its idle loop before opening the batch
+        mtc0_rsp(0, 8),            // DPC_START = 0
+        ori(T0, ZERO, list2_bytes),
+        mtc0_rsp(T0, 9),           // DPC_END = list2_bytes (opens GPU batch during CPU idle!)
+        0, 0, 0, 0,
+        ori(T1, ZERO, 0x0200),
+        mtc0_rsp(T1, 0),           // SP_MEM_ADDR = 0x200 (DMEM)
+        lui(T1, 0x0010),
+        mtc0_rsp(T1, 1),           // SP_DRAM_ADDR = 0x0010_0000 (FB)
+        ori(T1, ZERO, 7),
+        mtc0_rsp(T1, 2),           // SP_RD_LEN = 7 (DMA 8 bytes FB -> DMEM[0x200])
+        0x0d,                      // BREAK
+    ];
+    let _ = &mut rsp_code;
+
+    let wait_vblank = |out: &mut Vec<u32>| {
+        out.extend_from_slice(&[
+            ori(T4, ZERO, 480),
+            lw(T2, 0x10, T0),
+            sltu(T3, T2, T4),
+            bne(T3, ZERO, -3),
+            0,
+            ori(T4, ZERO, 100),
+            lw(T2, 0x10, T0),
+            sltu(T3, T2, T4),
+            beq(T3, ZERO, -3),
+            0,
+        ]);
+    };
+    let mut cpu = vec![
+        lui(T0, 0xa440),
+        ori(T1, ZERO, 0x0002),
+        sw(T1, 0x00, T0),
+        lui(T1, 0x0010),
+        sw(T1, 0x04, T0),
+        ori(T1, ZERO, 320),
+        sw(T1, 0x08, T0),
+        ori(T1, ZERO, 525),
+        sw(T1, 0x18, T0),
+        ori(T1, ZERO, 320),
+        sw(T1, 0x24, T0),
+        ori(T1, ZERO, 480),
+        sw(T1, 0x28, T0),
+        ori(T1, ZERO, 1024),
+        sw(T1, 0x30, T0),
+        ori(T1, ZERO, 1024),
+        sw(T1, 0x34, T0),
+        // Frame 1: submit closed RDRAM list1.
+        lui(S0, 0xa410),
+        ori(T1, ZERO, l1_start),
+        sw(T1, 0, S0),
+        ori(T1, ZERO, l1_end),
+        sw(T1, 4, S0),
+    ];
+    wait_vblank(&mut cpu);
+    // Frame 2: switch DPC to XBUS, load RSP IMEM/DMEM, launch RSP, and idle-spin on SP_STATUS.
+    cpu.extend_from_slice(&[
+        ori(T1, ZERO, 2), // SET_XBUS
+        sw(T1, 12, S0),   // DPC_STATUS
+        lui(A0, 0xa400),
+    ]);
+    for (i, &w) in rsp_code.iter().enumerate() {
+        cpu.push(lui(T1, (w >> 16) as u16));
+        cpu.push(ori(T1, T1, w as u16));
+        cpu.push(sw(T1, 0x1000 + (i * 4) as i16, A0));
+    }
+    for (i, &w) in list2.iter().enumerate() {
+        let hi = (w >> 32) as u32;
+        let lo = w as u32;
+        cpu.push(lui(T1, (hi >> 16) as u16));
+        cpu.push(ori(T1, T1, hi as u16));
+        cpu.push(sw(T1, (i * 8) as i16, A0));
+        cpu.push(lui(T1, (lo >> 16) as u16));
+        cpu.push(ori(T1, T1, lo as u16));
+        cpu.push(sw(T1, (i * 8 + 4) as i16, A0));
+    }
+    cpu.extend_from_slice(&[
+        lui(A1, 0xa404),
+        lui(A2, 0xa408),
+        sw(ZERO, 0, A2),          // SP_PC = 0
+        ori(T1, ZERO, 0x00ad),    // CLR_HALT | CLR_BROKE | CLR_INTR | CLR_SSTEP | CLR_INTBREAK
+        sw(T1, 0x10, A1),         // SP_STATUS (start RSP)
+        // Trivial idle spin on SP_STATUS (0xA404_0010 == 0 while RSP runs with HALT/BROKE clear):
+        lw(T2, 0x10, A1),
+        beq(T2, ZERO, -2),
+        0,
+        // Read the first word DMA'd from FB into DMEM[0x200] into V0.
+        lw(V0, 0x0200, A0),
+    ]);
+    wait_vblank(&mut cpu);
+    cpu.extend_from_slice(&[beq(ZERO, ZERO, -1), 0]);
+
+    let mut rom = rom_with_code(&cpu);
+    put_u64(&mut rom, l1_start as usize, &list1);
+
+    let run_gpu_frame = |m: &mut Machine| -> usize {
+        assert!(m.rdp_begin_frame(Pad::default(), 2_000_000, true));
+        let mut readbacks = 0;
+        loop {
+            match m.rdp_step_chunk() {
+                RDP_CHUNK_DONE => break,
+                RDP_CHUNK_PUSH => m.rdp_queue_clear(),
+                RDP_CHUNK_SYNC => {
+                    if m.rdp_batch_meta(6) != 0 {
+                        readbacks += 1;
+                        assert!(m.rdp_replay_on_host());
+                    } else {
+                        m.rdp_sync_done(0, 0, 0, 0);
+                    }
+                }
+                other => panic!("unexpected chunk {other}"),
+            }
+        }
+        readbacks
+    };
+    let make_gpu = || {
+        let mut m = cartridge::load(&rom, 4).unwrap();
+        assert!(m.rdp_gpu_enable(true));
+        m.set_skip_vi(true);
+        m
+    };
+
+    let mut straight = make_gpu();
+    let mut checkpointed = make_gpu();
+
+    assert_eq!(run_gpu_frame(&mut straight), 0);
+    assert_eq!(run_gpu_frame(&mut checkpointed), 0);
+
+    // Export & restore checkpoint at the Frame 1 -> Frame 2 boundary.
+    let mut cp = vec![0u8; checkpointed.checkpoint_size()];
+    checkpointed.write_checkpoint(&mut cp).unwrap();
+    checkpointed = make_gpu();
+    checkpointed.restore_checkpoint(&cp).unwrap();
+
+    let rb_straight = run_gpu_frame(&mut straight);
+    let rb_cp = run_gpu_frame(&mut checkpointed);
+    assert_eq!(rb_straight, 1, "straight peer must trigger RSP DMA readback");
+    assert_eq!(rb_cp, 1, "checkpoint-restored peer must trigger RSP DMA readback");
+    assert_eq!(straight.cpu().gpr[V0 as usize] as u32, 0xf801_f801);
+    assert_eq!(checkpointed.cpu().gpr[V0 as usize] as u32, 0xf801_f801);
+    assert_eq!(straight.sync_digest(), checkpointed.sync_digest());
+    assert_eq!(straight.digest(), checkpointed.digest());
+}

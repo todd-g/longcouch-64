@@ -1089,6 +1089,49 @@ test('WebGL2 renderer preserves invalidatedByHost across cropped VI scans, reall
   );
   assert.equal(r.presentFboIfFresh(vi2), false, 'asymmetric partial clear (rows 0..203) must not bypass post-rollback coverage');
 
+  // 4d. Growing-scissor bypass: clear rows 0..119 with batchRows=120, then draw rows 237..239 with
+  //     batchRows=240 (117 rows uncovered in the middle) must NOT present!
+  r.invalidateAll();
+  r.executeBatch(
+    makePacket([...pktInitState({ cycleMode: 3, fill: 0xf801f801 }), fillRectWord(0, 0, 319, 119)]),
+    0x340000,
+    0,
+    false,
+    320,
+    120,
+  );
+  r.executeBatch(
+    makePacket([...pktInitState({ cycleMode: 3, fill: 0xf801f801 }), fillRectWord(0, 237, 319, 239)]),
+    0x340000,
+    0,
+    false,
+    320,
+    240,
+  );
+  assert.equal(r.presentFboIfFresh(vi2), false, 'growing-scissor clear (0..119 then 237..239) must not bypass post-rollback coverage');
+
+  // 4e. Two contiguous split-screen inset clears (10..119 then 120..229) MUST be accepted!
+  r.invalidateAll();
+  const scHalfTop = (BigInt((0x2d << 24) | ((10 * 4) << 12) | (10 * 4)) << 32n) | BigInt(((310 * 4) << 12) | (120 * 4));
+  const scHalfBot = (BigInt((0x2d << 24) | ((10 * 4) << 12) | (120 * 4)) << 32n) | BigInt(((310 * 4) << 12) | (230 * 4));
+  r.executeBatch(
+    makePacket([...pktInitState({ cycleMode: 3, fill: 0xf801f801 }), scHalfTop, fillRectWord(0, 10, 319, 119)]),
+    0x340000,
+    0,
+    false,
+    320,
+    120,
+  );
+  r.executeBatch(
+    makePacket([...pktInitState({ cycleMode: 3, fill: 0xf801f801 }), scHalfBot, fillRectWord(0, 120, 319, 229)]),
+    0x340000,
+    0,
+    false,
+    320,
+    230,
+  );
+  assert.equal(r.presentFboIfFresh(vi2), true, 'two contiguous split-screen inset clears (10..119 + 120..229) may present');
+
   const scInset = (BigInt((0x2d << 24) | ((10 * 4) << 12) | (10 * 4)) << 32n) | BigInt(((310 * 4) << 12) | (230 * 4));
   r.executeBatch(
     makePacket([...pktInitState({ cycleMode: 3, fill: 0xf801f801 }), scInset, fillRectWord(0, 10, 319, 229)]),

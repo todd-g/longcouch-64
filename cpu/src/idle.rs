@@ -562,7 +562,7 @@ impl Machine {
                             self.rdp_guard_active,
                         ) {
                             cart.sync_rsp_dpc_regs();
-                            self.rdp_guard_active = cart.rdp_queue.active;
+                            self.sync_rdp_guard_bounds();
                             match res {
                                 Err(rf) => {
                                     fault = Some(rf);
@@ -635,8 +635,8 @@ impl Machine {
                     }
                     r
                 };
+                self.sync_rdp_guard_bounds();
                 let cart = self.cartridge.as_deref().unwrap();
-                self.rdp_guard_active = cart.rdp_queue.active;
                 match tick_res {
                     Err(rf) => {
                         fault = Some(rf);

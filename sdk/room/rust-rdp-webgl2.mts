@@ -1238,7 +1238,7 @@ interface ColorTarget {
   fullRowCount: number;
   invalidatedByHost: boolean;
   needsFullCoverage: boolean;
-  hasViewportClear: boolean;
+  viewportClearRows: number;
   needsClearOnBind: boolean;
   zFarRowLo: number;
   zFarRowHi: number;
@@ -1990,7 +1990,7 @@ export function createWebGl2RdpRenderer(
       fullRowCount,
       invalidatedByHost: prev ? prev.invalidatedByHost : false,
       needsFullCoverage: prev ? prev.needsFullCoverage || prev.invalidatedByHost : false,
-      hasViewportClear: prev && preservedValid && prev.width === w ? prev.hasViewportClear : false,
+      viewportClearRows: prev && preservedValid && prev.width === w ? prev.viewportClearRows : 0,
       needsClearOnBind: prev ? prev.needsClearOnBind : false,
       zFarRowLo: prev && preservedValid && prev.width === w ? prev.zFarRowLo : 0,
       zFarRowHi: prev && preservedValid && prev.width === w ? Math.min(prev.zFarRowHi, allocH) : 0,
@@ -2112,7 +2112,7 @@ export function createWebGl2RdpRenderer(
       ct.needsClearOnBind = !ct.invalidatedByHost;
     }
     ct.needsFullCoverage = true;
-    ct.hasViewportClear = false;
+    ct.viewportClearRows = 0;
     ct.fullRowCount = 0;
     ct.zFarRowLo = 0;
     ct.zFarRowHi = 0;
@@ -2319,10 +2319,9 @@ export function createWebGl2RdpRenderer(
     if (
       x0 <= 16 &&
       ct.width - (x1 + 1) <= 16 &&
-      y0 <= 16 &&
-      ct.validRows - (y1 + 1) <= 16
+      (y0 <= 16 || (ct.viewportClearRows > 0 && y0 <= ct.viewportClearRows))
     ) {
-      ct.hasViewportClear = true;
+      if (y1 + 1 > ct.viewportClearRows) ct.viewportClearRows = y1 + 1;
     }
     markOpaqueRect(ct, x0, y0, x1 + 1, y1 + 1);
     ct.lastTouchedFrame = frameSeq;
@@ -3016,14 +3015,12 @@ export function createWebGl2RdpRenderer(
       // pixel coverage; translucent fades or partial strips must not mark stale pixels valid.
       if (yTop < activeColor.minYDrawn) activeColor.minYDrawn = Math.max(0, yTop);
       if (
-        !activeColor.hasViewportClear &&
         (cycleMode >= 2 || ((pKey >>> 4) === 0 && (pKey & 1) === 0)) &&
         ex0 <= 16 &&
         activeColor.width - ex1 <= 16 &&
-        yTop <= 16 &&
-        activeColor.validRows - yBot <= 16
+        (yTop <= 16 || (activeColor.viewportClearRows > 0 && yTop <= activeColor.viewportClearRows))
       ) {
-        activeColor.hasViewportClear = true;
+        if (yBot > activeColor.viewportClearRows) activeColor.viewportClearRows = yBot;
       }
       if (activeColor.fullRowCount < activeColor.height) {
         const opaqueRect =
@@ -3949,7 +3946,11 @@ export function createWebGl2RdpRenderer(
           : 0;
       if (lastRow >= matched.validRows + overscanBot) return false;
       if (matched.needsFullCoverage) {
-        if (matched.hasViewportClear) {
+        if (
+          matched.viewportClearRows > 0 &&
+          lastRow + 1 - matched.viewportClearRows <= 16 &&
+          matched.validRows - matched.viewportClearRows <= 16
+        ) {
           matched.needsFullCoverage = false;
         } else {
           if (matched.minYDrawn > 16 || matched.minYDrawn >= matched.validRows) return false;
