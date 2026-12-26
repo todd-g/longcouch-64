@@ -427,7 +427,7 @@ fn ram_burst_can_step_nonquiet(ctx: &BurstSlowCtx, rdp_guard: bool) -> bool {
         return false;
     }
     let cart = unsafe { &*ctx.cart_ptr };
-    if cart.rsp.single_step() {
+    if cart.rsp.single_step() || cart.rsp_starts_timed_draw() {
         return false;
     }
     if cart.rsp.dma_remaining() == 1 {
@@ -3436,6 +3436,9 @@ impl Machine {
             if cart.flash.busy_steps > 0 {
                 limit = limit.min(u64::from(cart.flash.busy_steps - 1));
             }
+            if let Some(n) = cart.state.dp_steps_to_irq() {
+                limit = limit.min(u64::from(n - 1));
+            }
             if cart.audio.state.is_clocking() {
                 let mut ai_limit = cart.audio.state.steps_to_fifo_empty() - 1;
                 if self.rdp_guard_active {
@@ -3562,6 +3565,7 @@ impl Machine {
                 if cart.flash.busy_steps > 0 {
                     cart.flash.busy_steps -= full as u32;
                 }
+                cart.state.dp_advance(full as u32);
                 if cart.audio.state.is_clocking() {
                     let mut dummy_mi = 0u32;
                     let mi_changed = cart.audio.advance(full, &self.ram, &mut dummy_mi);
@@ -4629,6 +4633,7 @@ impl Machine {
             if cart.flash.busy_steps > 0 {
                 cart.flash.busy_steps -= 1;
             }
+            cart.state.dp_advance(1);
         }
         self.rsp_fault = Some(rf);
         let f = rsp_fault_to_fault(rf, pc);
