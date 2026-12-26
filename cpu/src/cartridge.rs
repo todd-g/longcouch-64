@@ -242,6 +242,18 @@ pub fn eeprom_kind(rom: &[u8]) -> EepromKind {
     }
 }
 
+/// The fewest steps a frame of drawing takes, by header game code: 0 (at once) but for the games
+/// here. They divide by the screen refreshes their last frame took and trap on zero, which no
+/// console could draw fast enough to reach, so give them one whole refresh. @ref LLP 0005#d6
+fn min_draw_steps(rom: &[u8]) -> u32 {
+    match rom.get(0x3C..0x3E) {
+        // Donkey Kong 64. A refresh is 263 lines of 3094 steps, or 313 of 3178 (PAL).
+        Some(b"DO") if tv_type(rom) == 0 => 1_000_000,
+        Some(b"DO") => 820_000,
+        _ => 0,
+    }
+}
+
 fn put_word(ram: &mut [u8], at: usize, v: u32) {
     ram[at..at + 4].copy_from_slice(&v.to_be_bytes());
 }
@@ -331,6 +343,7 @@ pub fn load(bytes: &[u8], ram_mib: u32) -> Result<Machine, LoadError> {
         rdp: Box::new(rdp::RdpState::new()),
         rdp_queue: Box::new(rdp::RdpHostQueue::new()),
         flash: Box::new(flashram::FlashRam::new(flash_kind)),
+        min_draw_steps: min_draw_steps(bytes),
     };
     if let Some(v) = m.video.as_mut() {
         v.flexible = true;
@@ -414,6 +427,8 @@ pub(super) struct Cartridge {
     pub(super) rdp: Box<rdp::RdpState>,
     pub(super) rdp_queue: Box<rdp::RdpHostQueue>,
     pub(super) flash: Box<flashram::FlashRam>,
+    /// [`min_draw_steps`] of this ROM.
+    pub(super) min_draw_steps: u32,
 }
 
 const PI_BSD_MASKS: [u8; 8] = [0xff, 0xff, 0x0f, 0x03, 0xff, 0xff, 0x0f, 0x03];
@@ -442,6 +457,13 @@ pub(crate) struct CartState {
     /// A DPC_END written while DPC_STATUS FREEZE was set: accepted, not yet run (status bit 9).
     /// CLR_FREEZE runs `dp_current..end`. @ref LLP 0004#d8
     dp_end: Option<u32>,
+    /// Steps before this frame's MI_DP may rise. This and the next two stay zero unless the game
+    /// has [`min_draw_steps`].
+    dp_wait: u32,
+    /// The RDP has had a list since the last MI_DP.
+    dp_drawing: bool,
+    /// SYNC_FULL ran, and MI_DP rises when `dp_wait` reaches 0.
+    dp_irq: bool,
     /// Set only by `decode` for bytes no store can produce; `valid` refuses it.
     malformed: bool,
 }
@@ -464,6 +486,9 @@ impl Default for CartState {
             dp_buf: [0; DP_BUF_WORDS],
             dp_buf_len: 0,
             dp_end: None,
+            dp_wait: 0,
+            dp_drawing: false,
+            dp_irq: false,
             malformed: false,
         }
     }
@@ -500,10 +525,52 @@ fn open_bus(p: u32, size: u32) -> u64 {
     (p..p + size).fold(0, |v, a| (v << 8) | u64::from(bus_byte(a)))
 }
 
+/// Saved DP timing: a frame of drawing has begun, and its SYNC_FULL has run.
+const DP_DRAWING: u32 = 1 << 30;
+const DP_IRQ: u32 = 1 << 31;
+
 impl CartState {
+    fn dp_timing(&self) -> u32 {
+        self.dp_wait
+            | if self.dp_drawing { DP_DRAWING } else { 0 }
+            | if self.dp_irq { DP_IRQ } else { 0 }
+    }
+
+    /// Steps until a waiting MI_DP rises, if one is waiting.
+    #[inline]
+    pub(crate) fn dp_steps_to_irq(&self) -> Option<u32> {
+        self.dp_irq.then_some(self.dp_wait)
+    }
+
+    /// Pass `steps`, which end before a waiting MI_DP rises.
+    #[inline]
+    pub(crate) fn dp_advance(&mut self, steps: u32) {
+        debug_assert!(!self.dp_irq || steps < self.dp_wait);
+        self.dp_wait = self.dp_wait.saturating_sub(steps);
+    }
+
+    /// The RDP was handed a list. The first one since the last MI_DP begins a frame.
+    #[inline]
+    fn dp_begin(&mut self, min_steps: u32) {
+        if min_steps != 0 && !self.dp_drawing {
+            self.dp_drawing = true;
+            self.dp_wait = min_steps;
+        }
+    }
+
+    /// SYNC_FULL ran: raise MI_DP, or leave that to the end of `dp_wait`.
+    fn sync_full(&mut self, mi_interrupt: &mut u32) {
+        if self.dp_wait == 0 {
+            self.dp_drawing = false;
+            *mi_interrupt |= rdp::MI_DP;
+        } else {
+            self.dp_irq = true;
+        }
+    }
+
     /// Big-endian: the format-12 fields, then MI_MODE, PI direction, EEPROM kind, DP pending
-    /// word count, a zero byte, the held DPC_END (`u32::MAX` if none), four zero bytes, EEPROM
-    /// bytes, SRAM bytes, and DP pending words.
+    /// word count, a zero byte, the held DPC_END (`u32::MAX` if none), DP timing (`dp_wait` with
+    /// [`DP_DRAWING`] and [`DP_IRQ`]), EEPROM bytes, SRAM bytes, and DP pending words.
     #[inline(never)]
     pub(crate) fn write_bytes(&self, out: &mut [u8]) {
         out[..LEGACY_STATE_BYTES].copy_from_slice(&self.legacy_bytes());
@@ -513,7 +580,7 @@ impl CartState {
         out[42] = self.dp_buf_len;
         out[43] = 0;
         out[44..48].copy_from_slice(&self.dp_end.unwrap_or(u32::MAX).to_be_bytes());
-        out[48..52].fill(0);
+        out[48..52].copy_from_slice(&self.dp_timing().to_be_bytes());
         out[EEPROM_AT..SRAM_AT].copy_from_slice(&self.eeprom.data[..]);
         out[SRAM_AT..DP_BUF_AT].copy_from_slice(&self.sram[..]);
         crate::checkpoint::write_be_u64s(&mut out[DP_BUF_AT..STATE_BYTES], &self.dp_buf);
@@ -535,6 +602,7 @@ impl CartState {
         head[41] = self.eeprom.kind as u8;
         head[42] = self.dp_buf_len;
         head[44..48].copy_from_slice(&self.dp_end.unwrap_or(u32::MAX).to_be_bytes());
+        head[48..52].copy_from_slice(&self.dp_timing().to_be_bytes());
         let h = fnv(h, &head);
         let h = if Arc::ptr_eq(&self.eeprom.data, zero_eeprom()) {
             h.wrapping_mul(FNV_ZERO_EEPROM)
@@ -568,6 +636,7 @@ impl CartState {
         head[41] = self.eeprom.kind as u8;
         head[42] = self.dp_buf_len;
         head[44..48].copy_from_slice(&self.dp_end.unwrap_or(u32::MAX).to_be_bytes());
+        head[48..52].copy_from_slice(&self.dp_timing().to_be_bytes());
         h = mix64(h, hash_slice_fast(&head));
         let eh = if Arc::ptr_eq(&self.eeprom.data, zero_eeprom()) {
             *ZERO_EEPROM_HASH.get_or_init(|| hash_slice_fast(&zero_eeprom()[..]))
@@ -635,7 +704,10 @@ impl CartState {
         let kind = EepromKind::from_byte(bytes[41]);
         s.dp_buf_len = bytes[42];
         s.dp_end = (word(44) != u32::MAX).then_some(word(44));
-        s.malformed = bytes[40] > 1 || kind.is_none() || bytes[43] != 0 || word(48) != 0;
+        s.malformed = bytes[40] > 1 || kind.is_none() || bytes[43] != 0;
+        s.dp_wait = word(48) & !(DP_DRAWING | DP_IRQ);
+        s.dp_drawing = word(48) & DP_DRAWING != 0;
+        s.dp_irq = word(48) & DP_IRQ != 0;
         s.eeprom.kind = kind.unwrap_or_default();
         s.eeprom.data = Arc::new(bytes[EEPROM_AT..SRAM_AT].try_into().unwrap());
         s.sram = Arc::new(bytes[SRAM_AT..DP_BUF_AT].try_into().unwrap());
@@ -687,6 +759,8 @@ impl CartState {
             && self.eeprom.data[eeprom_used..].iter().all(|&b| b == 0)
             && (!has_flash || self.sram.iter().all(|&b| b == 0))
             && rdp::RdpState::valid_pending_cmd(&self.dp_buf, self.dp_buf_len)
+            && (self.dp_wait == 0 || self.dp_drawing)
+            && (!self.dp_irq || self.dp_wait != 0)
             // A held END exists only while frozen, and lies at or after CURRENT.
             && self.dp_end.is_none_or(|e| {
                 self.dp_status & 2 != 0
@@ -711,6 +785,7 @@ struct CartDpc<'a> {
     profiling: bool,
     from_rsp: bool,
     pc: u64,
+    min_draw_steps: u32,
 }
 
 impl CartDpc<'_> {
@@ -831,6 +906,7 @@ impl CartDpc<'_> {
         let xbus = self.state.dp_status & 1 != 0;
         let t0 = self.profiling.then(crate::profile::Stamp::now);
         let (s, e) = (start as usize, end as usize);
+        self.state.dp_begin(self.min_draw_steps);
         let outcome = if self.rdp_queue.enabled {
             if !xbus && self.rdp_queue.overlaps(s, e.saturating_sub(s)) {
                 self.rdp_queue.pending_rdram = Some((s, e));
@@ -890,7 +966,7 @@ impl CartDpc<'_> {
         self.profile.rdp_cmds += u64::from(outcome.cmds);
         self.state.dp_current = end;
         if outcome.sync_full {
-            *mi_interrupt |= rdp::MI_DP;
+            self.state.sync_full(mi_interrupt);
         }
         for &(lo, hi) in outcome.dirty_ranges() {
             self.dirty.mark_range(lo, hi - lo);
@@ -925,7 +1001,7 @@ impl Cartridge {
     }
 
     /// Resume draining a paused RDP display list after a parallel sync barrier completes.
-    /// Returns `Ok(true)` if `MI_DP` was raised.
+    /// Returns `Ok(true)` if a SYNC_FULL ran, so `MI_DP` may have been raised.
     pub(super) fn resume_rdp_pending(
         &mut self,
         ram: &mut [u8],
@@ -957,7 +1033,7 @@ impl Cartridge {
             self.rdp_queue.invalidate_gpu_fb_range(lo, hi - lo);
         }
         if outcome.sync_full {
-            mi.mi_interrupt |= rdp::MI_DP;
+            self.state.sync_full(&mut mi.mi_interrupt);
             return Ok(true);
         }
         Ok(false)
@@ -975,6 +1051,8 @@ impl Cartridge {
             && flash.valid()
             && s.valid(ram, self.rom.len(), self.flash.is_present())
             && s.eeprom.kind == self.state.eeprom.kind
+            && s.dp_wait <= self.min_draw_steps
+            && (self.min_draw_steps != 0 || !s.dp_drawing)
     }
 
     pub(super) fn read(&self, p: u32, size: u32, mi: &ViState) -> Option<u64> {
@@ -1168,6 +1246,7 @@ impl Cartridge {
                     profiling,
                     from_rsp: false,
                     pc,
+                    min_draw_steps: self.min_draw_steps,
                 };
                 match dpc.write_reg(reg, value, ram, self.rsp.dmem_slice(), &mut mi.mi_interrupt) {
                     Ok(Some((lo, hi))) => dirty.mark_range(lo, hi - lo),
@@ -1299,7 +1378,8 @@ impl Cartridge {
         cache: &rsp::ImemCache,
         rdp_guard: bool,
     ) -> Option<Result<bool, rsp::RspFault>> {
-        if self.rsp.dma_remaining() == 1
+        if self.min_draw_steps != 0
+            || self.rsp.dma_remaining() == 1
             || self.rsp.halted()
             || self.rsp.single_step()
             || (self.state.dp_status & 3) != 0
@@ -1367,7 +1447,7 @@ impl Cartridge {
                     let mut mi_changed = false;
                     if outcome.sync_full {
                         let before = mi.mi_interrupt;
-                        mi.mi_interrupt |= rdp::MI_DP;
+                        self.state.sync_full(&mut mi.mi_interrupt);
                         mi_changed = mi.mi_interrupt != before;
                     }
                     Some(Ok(mi_changed))
@@ -1416,6 +1496,7 @@ impl Cartridge {
             profiling,
             from_rsp: true,
             pc,
+            min_draw_steps: self.min_draw_steps,
         };
         let outcome = self
             .rsp
@@ -1459,6 +1540,15 @@ impl Cartridge {
                 mi_changed = true;
             }
         }
+        if self.state.dp_wait != 0 {
+            self.state.dp_wait -= 1;
+            if self.state.dp_wait == 0 && self.state.dp_irq {
+                self.state.dp_irq = false;
+                self.state.dp_drawing = false;
+                mi.mi_interrupt |= rdp::MI_DP;
+                mi_changed = true;
+            }
+        }
         self.flash.tick();
         if self.rsp.is_active() {
             mi_changed |= self.tick_rsp_only(ram, dirty, mi, profile, profiling, pc)?;
@@ -1467,6 +1557,17 @@ impl Cartridge {
             mi_changed = true;
         }
         Ok(mi_changed)
+    }
+
+    /// The RSP is about to hand the RDP work whose time counts. The fast paths clock a whole span
+    /// at once, so the span must end before this instruction. A DMA landing in IMEM on this tick
+    /// may replace the instruction, so the span ends before that too.
+    #[inline]
+    pub(crate) fn rsp_starts_timed_draw(&self) -> bool {
+        // MTC0 to DPC_END or DPC_STATUS.
+        self.min_draw_steps != 0
+            && (matches!(self.rsp.fetch_pc() & 0xFFE0_F800, 0x4080_4800 | 0x4080_5800)
+                || (self.rsp.dma_remaining() == 1 && self.rsp.dma_writes_imem()))
     }
 
     #[inline(always)]
@@ -1502,6 +1603,7 @@ impl Cartridge {
             profiling,
             from_rsp: true,
             pc: 0,
+            min_draw_steps: self.min_draw_steps,
         };
         let before = mi.mi_interrupt;
         let batch = self
@@ -1703,6 +1805,32 @@ mod tests {
         );
         assert_eq!(cart.read(ROM + 0x1000, 2, &mi), Some(0x1234));
         assert_eq!(cart.read(vi::MI_VERSION, 4, &mi), Some(0x0202_0102));
+    }
+
+    #[test]
+    fn only_a_listed_game_accepts_a_draw_wait() {
+        let listed = load(&real_rom(b"NDOE"), 8).unwrap();
+        let other = load(&real_rom(b"NXXE"), 8).unwrap();
+        let accepts = |m: &Machine, wait, drawing, irq| {
+            let cart = m.cartridge.as_deref().unwrap();
+            let mut s = cart.state.clone();
+            (s.dp_wait, s.dp_drawing, s.dp_irq) = (wait, drawing, irq);
+            let s = CartState::decode(&s.bytes());
+            assert_eq!((s.dp_wait, s.dp_drawing, s.dp_irq), (wait, drawing, irq));
+            cart.accepts_state(&s, &cart.flash, m.ram.len())
+        };
+        for (wait, drawing, irq, ok) in [
+            (820_000, true, true, true),
+            (1, true, false, true),
+            (0, true, false, true),
+            (820_001, true, false, false),
+            (1, false, false, false),
+            (0, true, true, false),
+        ] {
+            assert_eq!(accepts(&listed, wait, drawing, irq), ok, "{wait} {drawing} {irq}");
+            assert!(!accepts(&other, wait, drawing, irq));
+        }
+        assert!(accepts(&listed, 0, false, false) && accepts(&other, 0, false, false));
     }
 
     #[test]
