@@ -25,3 +25,11 @@ Prefer the browser’s standard layout. For raw 8BitDo 64 Bluetooth input (vendo
 ### D5
 
 Cartridge [SI](../src/si.rs) supports deterministic per-port Rumble Pak attachment on Joybus channels `0..3` (default mask `0`, preserving no-pak status `0x02` and inverted bad CRCs). Attached ports report status `[0x05, 0x00, 0x01]`, return `0x80` bytes with valid `data_crc` for probe reads in `0x8000..0x9000` (and `0x00` elsewhere), acknowledge writes with valid `data_crc`, and latch the motor bit only on writes to `0xC000..0xD000` (`data[2] & 1`). Clearing a port's attachment bit clears its motor bit. Verify unit and cartridge Joybus round trips alongside rollback and checkpoint restores.
+
+### D6
+
+The RDP finishes a list the moment it arrives, so `SYNC_FULL` raises the DP interrupt at once. A game can depend on drawing taking time. Donkey Kong 64 counts the screen refreshes its last frame took, divides by that count, and enables the divide-by-zero trap itself. The first frames after a load have little to compute, finish inside one refresh, and stop the game on a black screen.
+
+[`min_draw_steps`](../src/cartridge.rs) lists such games by header code with the fewest steps a frame of drawing may take: one whole refresh, counted from the first list after the last DP interrupt. An interrupt due sooner waits, and one due later is not delayed. This is a floor, not a model of RDP speed. Every other game has no floor and keeps its timing. Add a game only after finding the division or wait that needs it.
+
+The wait is machine state: checkpoints carry it in the word after the held `DPC_END`, which is zero for every other game, and a game without a floor refuses a checkpoint that has one. Fast paths clock a whole span at once, so in a listed game a span ends before the RSP writes `DPC_END` or `DPC_STATUS`, before a DMA lands in IMEM (it may bring such a write), and before a waiting interrupt rises. [The tests](../tests/min_draw_steps.rs) compare folded, queued and checkpointed runs with single steps.
