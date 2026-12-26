@@ -927,6 +927,119 @@ test('WebGL2 renderer rejects presentation when closest target is invalidated or
   r.close();
 });
 
+test('WebGL2 renderer never draws into a color/depth pair of different heights', () => {
+  const mock = makeMockCanvas();
+  // Track attachment heights the way WebGL2 checks them: a mismatch is
+  // FRAMEBUFFER_INCOMPLETE_DIMENSIONS and every draw or clear is dropped.
+  const gl = mock.canvas.getContext('webgl2') as unknown as Record<string, unknown>;
+  type Obj = { h?: number; color?: Obj; depth?: Obj };
+  let tex: Obj | null = null;
+  let rbo: Obj | null = null;
+  let fbo: Obj | null = null;
+  const mismatches: string[] = [];
+  gl.bindTexture = (_t: number, o: Obj | null) => { tex = o; };
+  gl.texStorage2D = (_t: number, _l: number, _f: number, _w: number, h: number) => { tex!.h = h; };
+  gl.bindRenderbuffer = (_t: number, o: Obj | null) => { rbo = o; };
+  gl.renderbufferStorage = (_t: number, _f: number, _w: number, h: number) => { rbo!.h = h; };
+  gl.bindFramebuffer = (_t: number, o: Obj | null) => { fbo = o; };
+  gl.framebufferTexture2D = (_t: number, _a: number, _tt: number, o: Obj) => { fbo!.color = o; };
+  gl.framebufferRenderbuffer = (_t: number, _a: number, _rt: number, o: Obj) => { fbo!.depth = o; };
+  const check = (op: string) => () => {
+    if (fbo?.color && fbo.depth && fbo.color.h !== fbo.depth.h) {
+      mismatches.push(`${op}: color ${fbo.color.h}, depth ${fbo.depth.h}`);
+    }
+  };
+  gl.drawArrays = check('drawArrays');
+  gl.clear = check('clear');
+  const r = createWebGl2RdpRenderer(mock.canvas, { qualityTier: 1 })!;
+
+  // Two 320-wide frame buffers share one Z-buffer. The first is drawn under a 459-row scissor
+  // once, which grows it and the Z-buffer; the second only ever needs 240 rows.
+  const zb = 0x5d5600;
+  const fbs = [0x2a200, 0x4fa00];
+  const frame = (fb: number, rows: number) => {
+    r.executeBatch(
+      makePacket([...pktInitState({ cycleMode: 3, maskImage: zb }), fillRectWord(0, 0, 319, 239)]),
+      zb, 0, false, 320, 240,
+    );
+    r.executeBatch(
+      makePacket([...pktInitState({ cycleMode: 3, fill: 0x00010001, maskImage: zb }), fillRectWord(0, 0, 319, 239)]),
+      fb, 0, false, 320, 240,
+    );
+    r.executeBatch(
+      makePacket([
+        ...pktInitState({ zCmp: true, zUpd: true, scYhi: rows, maskImage: zb }),
+        ...nonShadedTriangleWords(10, 90, 10, 90),
+      ]),
+      fb, zb, true, 320, rows,
+    );
+    r.flush!();
+  };
+  const vi = (fb: number, rows: number) =>
+    ({ origin: fb, width: 320, ctrl: 2, hVideo: 320, vVideo: rows * 2, xScale: 1024, yScale: 1024 });
+  frame(fbs[1], 240);
+  frame(fbs[0], 459);
+  frame(fbs[1], 240);
+  assert.deepEqual(mismatches, []);
+  assert.equal(r.presentFboIfFresh(vi(fbs[1], 240)), true, 'the shorter buffer still presents');
+  assert.equal(r.presentFboIfFresh(vi(fbs[1], 300)), false, 'grown rows the game never drew must not present');
+  r.close();
+});
+
+test('WebGL2 renderer presents an interlaced frame whose VI width skips every other row', () => {
+  const mock = makeMockCanvas();
+  const gl = mock.canvas.getContext('webgl2') as unknown as Record<string, unknown>;
+  const uv: Record<string, number[]> = {};
+  gl.uniform2f = (loc: { name: string }, a: number, b: number) => { uv[loc.name] = [a, b]; };
+  const uniforms: Record<string, number> = {};
+  gl.uniform1f = (loc: { name: string }, v: number) => { uniforms[loc.name] = v; };
+  const r = createWebGl2RdpRenderer(mock.canvas, { qualityTier: 1 })!;
+  const fb = 0x34000;
+  const draw = (rows: number) =>
+    r.executeBatch(
+      makePacket([
+        ...pktInitState({ cycleMode: 3, fill: 0xf801f801, scXhi: 640, scYhi: rows }),
+        fillRectWord(0, 0, 639, rows - 1),
+      ]),
+      fb, 0, false, 640, rows,
+    );
+  // Donkey Kong 64's startup logos: 640x480, 237 lines a field, starting on the second row.
+  const vi = {
+    origin: fb + 1280, width: 1280, ctrl: 0x13056,
+    hVideo: 0x6c02ec, vVideo: 0x2301fd, xScale: 0x400, yScale: 0x400,
+  };
+  draw(480);
+  assert.equal(r.presentFboIfFresh(vi), true, 'the 640-wide frame buffer must present');
+  assert.deepEqual(uv.u_uvOffset, [0, 1 / 480]);
+  assert.deepEqual(uv.u_uvScale, [1, 474 / 480]);
+  assert.equal(uniforms.u_fieldRow, 1, 'and show only the field that starts on row 1');
+  assert.equal(r.presentFboIfFresh({ ...vi, ctrl: vi.ctrl & ~0x40 }), false, 'only in interlaced modes');
+
+  // A field reaches twice as far down, so a buffer with only the top half drawn is stale.
+  r.invalidateSurface(fb, 0, false);
+  draw(240);
+  assert.equal(r.presentFboIfFresh(vi), false, 'rows below the drawn half must not present');
+
+  // A leftover 320-wide target at the same address must not hide the real 640-wide frame,
+  // whichever was drawn first.
+  for (const [base, widths] of [[0x200000, [320, 640]], [0x300000, [640, 320]]] as const) {
+    for (const w of widths) {
+      r.executeBatch(
+        makePacket([
+          ...pktInitState({ cycleMode: 3, fill: 0xf801f801, scXhi: w, scYhi: 240 }),
+          fillRectWord(0, 0, w - 1, 239),
+        ]),
+        base, 0, false, w, 240,
+      );
+    }
+    const same = { ...vi, origin: base, width: 640 };
+    assert.equal(r.presentFboIfFresh(same), true, 'the exact-width target must present');
+    assert.equal(uniforms.u_fieldRow, -1);
+    assert.deepEqual(uv.u_uvScale, [1, 237 / 240]);
+  }
+  r.close();
+});
+
 test('WebGL2 renderer clips FillRect against left and right scissor bounds', () => {
   const mock = makeMockCanvas();
   const r = createWebGl2RdpRenderer(mock.canvas, { qualityTier: 1 })!;

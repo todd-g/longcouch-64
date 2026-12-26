@@ -1151,10 +1151,16 @@ uniform sampler2D u_tex;
 uniform vec2 u_uvOffset;
 uniform vec2 u_uvScale;
 uniform float u_invFbHeight;
+uniform float u_fieldRow; // First row of an interlaced field, or -1
 in vec2 v_uv;
 out vec4 o;
 void main() {
   vec2 uv = u_uvOffset + v_uv * u_uvScale;
+  // An interlaced field shows every other row. The rows between belong to the other field and
+  // may be stale, so sample the middle of this field's rows only.
+  if (u_fieldRow >= 0.0) {
+    uv.y = (u_fieldRow + 2.0 * floor((uv.y / u_invFbHeight - u_fieldRow) * 0.5) + 0.5) * u_invFbHeight;
+  }
   // N64 VI scans linear RDRAM stride; horizontal overscan past fb width wraps onto the next row.
   if (u_invFbHeight > 0.0 && uv.x >= 1.0) {
     float wrap = floor(uv.x);
@@ -1473,6 +1479,7 @@ export function createWebGl2RdpRenderer(
   const uUvOffset = gl.getUniformLocation(presentProg, 'u_uvOffset');
   const uUvScale = gl.getUniformLocation(presentProg, 'u_uvScale');
   const uInvFbHeight = gl.getUniformLocation(presentProg, 'u_invFbHeight');
+  const uFieldRow = gl.getUniformLocation(presentProg, 'u_fieldRow');
 
   const uF2tSrcTex = gl.getUniformLocation(fbToTmemProg, 'u_srcTex');
   const uF2tP0 = gl.getUniformLocation(fbToTmemProg, 'u_p0');
@@ -2204,7 +2211,7 @@ export function createWebGl2RdpRenderer(
   }
 
   function bindTarget(cBase: number, zBase: number, hasZ: boolean, w: number, h: number): void {
-    const ct = getColorTarget(cBase, w, h);
+    let ct = getColorTarget(cBase, w, h);
     if (h > ct.validRows) ct.validRows = Math.min(h, ct.height);
     if (primCount > primBase && activeColor !== null && activeColor !== ct) {
       flushDraws(false);
@@ -2216,6 +2223,14 @@ export function createWebGl2RdpRenderer(
       knownZBases.add(zBase);
       knownColorBases.delete(zBase);
       dt = getDepthTarget(zBase, w, ct.height);
+      // WebGL2 rejects an FBO whose attachments differ in size, and drops every draw into it.
+      // A Z-buffer grown for one frame buffer (DK64: 459 rows) is shared with the others, so
+      // grow the color target to match, keeping the rows the game has really drawn.
+      if (ct.height < dt.height) {
+        const drawnRows = ct.validRows;
+        ct = getColorTarget(cBase, w, dt.height);
+        ct.validRows = drawnRows;
+      }
     }
     if (primCount > primBase && pendingDrawsUsedDepth && dt !== null) {
       if (
@@ -3749,9 +3764,9 @@ export function createWebGl2RdpRenderer(
                     let hostCt: ColorTarget | null =
                       activeColor &&
                       activeColor.width === oFbW &&
-                      activeColor.height >= dt.height &&
+                      activeColor.height === dt.height &&
                       activeColor.physW === dt.physW &&
-                      activeColor.physH >= dt.physH
+                      activeColor.physH === dt.physH
                         ? activeColor
                         : null;
                     if (!hostCt) {
@@ -3759,9 +3774,9 @@ export function createWebGl2RdpRenderer(
                         const ct = colorTargetList[c];
                         if (
                           ct.width === oFbW &&
-                          ct.height >= dt.height &&
+                          ct.height === dt.height &&
                           ct.physW === dt.physW &&
-                          ct.physH >= dt.physH
+                          ct.physH === dt.physH
                         ) {
                           hostCt = ct;
                           break;
@@ -3897,14 +3912,21 @@ export function createWebGl2RdpRenderer(
     let bestDelta = Infinity;
     let rowOffset = 0;
     let colOffset = 0;
+    // An interlaced hi-res frame (640x480) is scanned one field at a time: the VI width is twice
+    // the frame buffer's, so each field steps over the other one's rows. Consider that only when
+    // no target has the VI's own width, so a leftover low-res one never shadows the real frame.
+    const interlaced = (vi.ctrl & 0x40) !== 0;
+    let matchedExact = false;
     for (let i = 0; i < colorTargetList.length; i++) {
       const ct = colorTargetList[i];
-      if (ct.width !== vi.width) continue;
+      const exact = ct.width === vi.width;
+      if (!exact && !(interlaced && ct.width * 2 === vi.width)) continue;
       const delta = vi.origin - ct.cBase;
       const rowBytes = ct.width * 2;
-      if (delta >= 0 && delta < rowBytes * ct.height && (delta & 1) === 0 && delta < bestDelta) {
+      if (delta >= 0 && delta < rowBytes * ct.height && (delta & 1) === 0 && (exact === matchedExact ? delta < bestDelta : exact)) {
         bestDelta = delta;
         matched = ct;
+        matchedExact = exact;
         const pxDelta = delta >>> 1;
         rowOffset = Math.floor(pxDelta / ct.width);
         colOffset = pxDelta - rowOffset * ct.width;
@@ -3916,15 +3938,14 @@ export function createWebGl2RdpRenderer(
     const outH = Math.min(480, Math.max(1, (vEnd - vStart) >> 1));
     const xStart = (vi.xScale >>> 16) & 0xfff;
     const yStart = (vi.yScale >>> 16) & 0xfff;
+    const rowStep = vi.width / matched.width;
 
     // Require every sampled scanline (including horizontal stride wrap across the right edge)
     // to have proven 100% opaque pixel coverage across all `matched.width` columns.
-    const firstV = rowOffset + yStart / 1024.0;
     const lastU = colOffset + (xStart + (outW - 1) * xStep) / 1024.0;
     const wrapRows = Math.floor(lastU / matched.width);
-    const lastV = rowOffset + (yStart + (outH - 1) * yStep) / 1024.0 + wrapRows;
-    const firstRow = Math.floor(firstV);
-    const lastRow = Math.floor(lastV);
+    const firstRow = rowOffset + rowStep * Math.floor(yStart / 1024.0);
+    const lastRow = rowOffset + rowStep * Math.floor((yStart + (outH - 1) * yStep) / 1024.0) + wrapRows;
     if (firstRow < 0 || lastRow >= matched.height) return false;
     // Host-invalidated targets (e.g. CPU-drawn sky/HUD) require 0-slack exact rowFull
     // coverage on every sampled scanline and keep `invalidatedByHost` until full-height
@@ -3970,9 +3991,9 @@ export function createWebGl2RdpRenderer(
     }
 
     const uOff = (colOffset + xStart / 1024.0) / matched.width;
-    const vOff = (rowOffset + yStart / 1024.0) / matched.height;
+    const vOff = (rowOffset + (yStart * rowStep) / 1024.0) / matched.height;
     const uScale = (outW * xStep) / (1024.0 * matched.width);
-    const vScale = (outH * yStep) / (1024.0 * matched.height);
+    const vScale = (outH * yStep * rowStep) / (1024.0 * matched.height);
 
     knownColorBases.add(matched.cBase);
     knownZBases.delete(matched.cBase);
@@ -3988,6 +4009,7 @@ export function createWebGl2RdpRenderer(
     gl.uniform2f(uUvOffset, uOff, vOff);
     gl.uniform2f(uUvScale, uScale, vScale);
     gl.uniform1f(uInvFbHeight, 1.0 / matched.height);
+    gl.uniform1f(uFieldRow, rowStep === 2 ? rowOffset : -1.0);
     setVao(emptyVao);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
     stats.fboPresents++;
@@ -4017,6 +4039,7 @@ export function createWebGl2RdpRenderer(
     gl.uniform2f(uUvOffset, 0.0, 0.0);
     gl.uniform2f(uUvScale, 1.0, 1.0);
     gl.uniform1f(uInvFbHeight, 0.0);
+    gl.uniform1f(uFieldRow, -1.0);
     setVao(emptyVao);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
     stats.swFallbacks++;

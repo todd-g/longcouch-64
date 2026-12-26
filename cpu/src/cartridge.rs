@@ -285,6 +285,15 @@ pub fn load(bytes: &[u8], ram_mib: u32) -> Result<Machine, LoadError> {
                 // RDRAM 0x004..0x338 before writing the OS globals at 0x300..0x31C
                 // (checked by Perfect Dark at 0xA000_02E8).
                 ram[0x004..0x338].copy_from_slice(&bytes[0x554..0x888]);
+                // The RSP routine IPL3 starts loads RDRAM 0x1E8..0x3D8 (that same block) into
+                // IMEM 0x120, and ends with one strided DMA back out: SP_MEM_ADDR 0x1120,
+                // SP_DRAM_ADDR 0x2FB1F0, SP_WR_LEN 0xFE81_7000, so 24 rows of 8 bytes, 0xFF0
+                // apart. Donkey Kong 64 hangs unless row 3 (0x2FE1C0) holds 0xAD17_0014.
+                for row in 0..24 {
+                    let from = 0x554 + (0x1E8 - 0x004) + row * 8;
+                    let to = 0x2F_B1F0 + row * 0xFF0;
+                    ram[to..to + 8].copy_from_slice(&bytes[from..from + 8]);
+                }
             }
             // The globals IPL3 stores for libultra's osInitialize.
             put_word(&mut ram, 0x300, tv); // osTvType
@@ -1808,8 +1817,17 @@ mod tests {
         // Marker at ROM 0x4C0 + 0x200 = 0x6C0 must land at RDRAM 0x200.
         rom[0x6C0..0x6C4].copy_from_slice(&0xAC29_0000u32.to_be_bytes());
         rom[0x4C0..0x4C4].copy_from_slice(&0xDEAD_BEEFu32.to_be_bytes());
-        // Invert final 4 bytes of IPL3 so crc32(&rom[0x40..0x1000]) == 0x0B05_0EE0.
-        let target = 0x0B05_0EE0u32;
+        seal_ipl3(&mut rom, 0x0B05_0EE0);
+        assert_eq!(Cic::detect(&rom).map(|c| c.id), Some(6103));
+
+        let m = load(&rom, 4).unwrap();
+        assert_eq!(m.peek(0x8000_0000), Some(0xDEAD_BEEF));
+        assert_eq!(m.peek(0x8000_0200), Some(0xAC29_0000));
+        assert_eq!(m.peek(0x8000_0310), Some(6103)); // osCicId (0x17D7) written by CIC-6103 IPL3
+    }
+
+    /// Set the last 4 bytes of a synthetic IPL3 so that crc32(&rom[0x40..0x1000]) == `target`.
+    fn seal_ipl3(rom: &mut [u8], target: u32) {
         let pre = !crc32(&rom[0x40..0xFFC]);
         let mut s = !target;
         for _ in 0..32 {
@@ -1820,11 +1838,30 @@ mod tests {
             }
         }
         rom[0xFFC..0x1000].copy_from_slice(&(s ^ pre).to_le_bytes());
-        assert_eq!(Cic::detect(&rom).map(|c| c.id), Some(6103));
+    }
 
-        let m = load(&rom, 4).unwrap();
-        assert_eq!(m.peek(0x8000_0000), Some(0xDEAD_BEEF));
-        assert_eq!(m.peek(0x8000_0200), Some(0xAC29_0000));
-        assert_eq!(m.peek(0x8000_0310), Some(6103)); // osCicId (0x17D7) written by CIC-6103 IPL3
+    #[test]
+    fn cic_6105_leaves_its_rsp_routine_copy_in_rdram() {
+        let mut rom = vec![0u8; 0x1000 + PAYLOAD];
+        rom[..4].copy_from_slice(&[0x80, 0x37, 0x12, 0x40]);
+        rom[8..12].copy_from_slice(&0x8000_0400u32.to_be_bytes());
+        for (i, b) in rom[0x554..0x888].iter_mut().enumerate() {
+            *b = (i * 7 + 1) as u8;
+        }
+        seal_ipl3(&mut rom, 0x98BC_2C86);
+        assert_eq!(Cic::detect(&rom).map(|c| c.id), Some(6105));
+
+        for ram_mib in [4, 8] {
+            let m = load(&rom, ram_mib).unwrap();
+            // Row 3 is the word Donkey Kong 64 checks: stage 2's instruction at RDRAM 0x200.
+            assert_eq!(m.ram[0x2F_E1C0..0x2F_E1C8], rom[0x750..0x758]);
+            assert_eq!(m.ram[0x2F_E1C0..0x2F_E1C8], m.ram[0x200..0x208]);
+            // First and last rows, and nothing between, before or after them.
+            assert_eq!(m.ram[0x2F_B1F0..0x2F_B1F8], rom[0x738..0x740]);
+            assert_eq!(m.ram[0x31_2080..0x31_2088], rom[0x7F0..0x7F8]);
+            let written = m.ram[0x20_0000..].iter().filter(|&&b| b != 0).count();
+            let source = rom[0x738..0x7F8].iter().filter(|&&b| b != 0).count();
+            assert_eq!(written, source);
+        }
     }
 }
