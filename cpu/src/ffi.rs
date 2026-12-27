@@ -949,7 +949,7 @@ pub unsafe extern "C" fn oc_rdp_worker_take_dirty_z(w: *mut crate::rdp::RdpWorke
 }
 
 // ---------------------------------------------------------------------------
-// Clean-room deterministic RSP-to-Wasm (+simd128) microcode JIT hooks
+// Deterministic RSP-to-Wasm (+simd128) microcode JIT hooks
 // ---------------------------------------------------------------------------
 
 /// Safe-quiet RSP helper imported by dynamically compiled RSP microcode Wasm modules (`e.h`).
@@ -993,7 +993,7 @@ pub unsafe extern "C" fn oc_rsp_jit_attach(m: *mut Machine, table_idx: u32) {
 }
 
 // ---------------------------------------------------------------------------
-// Clean-room deterministic single-module VR4300-to-Wasm hot-region JIT hooks
+// Deterministic single-module VR4300-to-Wasm hot-region JIT hooks
 // ---------------------------------------------------------------------------
 
 /// COP1 arithmetic/compare helper imported by compiled VR4300 JIT modules (`e.f`).
