@@ -1,4 +1,4 @@
-// Clean-room deterministic WebGL2 GPU-assisted RDP renderer for Long Couch 64.
+// Deterministic WebGL2 GPU-assisted RDP renderer for Long Couch 64.
 // Consumes the exact binary packet stream emitted by `RdpHostQueue` (`PKT_INIT_STATE`,
 // `PKT_TMEM_PATCH`, `PKT_RAW`), mirroring N64 TMEM into an `R16UI` GPU atlas and running
 // exact N64 edge equations, perspective divide, LOD mipmaps, 3-tap TMEM bilinear filtering,

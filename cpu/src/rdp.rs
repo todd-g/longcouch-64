@@ -1,4 +1,4 @@
-//! The RDP: a clean-room, integer-only software rasterizer that draws into N64 RDRAM.
+//! The RDP: an integer-only software rasterizer, ported from paraLLEl-RDP (MIT), that draws into N64 RDRAM.
 //!
 //! @ref LLP 0004
 //!

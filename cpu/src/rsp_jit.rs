@@ -1,4 +1,4 @@
-//! Clean-room deterministic RSP-to-Wasm (`+simd128`) microcode compiler.
+//! Deterministic RSP-to-Wasm (`+simd128`) microcode compiler.
 //!
 //! Compiles the 4 KiB RSP IMEM (`ImemCache`) into a small, self-contained Wasm 1.0
 //! + fixed-width SIMD module that operates directly on `Rsp` and its 4 KiB `dmem`

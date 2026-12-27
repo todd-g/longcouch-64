@@ -2534,7 +2534,7 @@ fn sp_index(phys: u32) -> Option<u32> {
 }
 
 impl Rsp {
-    // Byte offsets for the clean-room wasm32 RSP JIT (`rsp_jit.rs`), computed at compile time.
+    // Byte offsets for the wasm32 RSP JIT (`rsp_jit.rs`), computed at compile time.
     #[allow(dead_code)]
     pub(crate) const OFF_GPR: u32 = core::mem::offset_of!(Rsp, gpr) as u32;
     #[allow(dead_code)]
