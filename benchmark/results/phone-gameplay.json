@@ -7,8 +7,8 @@
   "ticksPerPass": 360,
   "passesPerEngine": 2,
   "revisions": {
-    "lc64": "f9fd5cf505a7246d5a56d6d43327df0bb420df93",
-    "lc64CoreCommit": "312150933d11854a64c958be33e919772900e121",
+    "lc64": "f1e6b5d9552a5a479a3fb6808efead19ad30ea92",
+    "lc64CoreCommit": "82f9c381a5038b040358f98ea53550cfcbc7feb2",
     "stockMupen": "EmulatorJS Mupen64Plus-Next 4.2.3 · single-threaded",
     "kailleraNext": "44648f3996c13b58ba2e9fa45e254a24afd38291",
     "n64wasm": "bfac222f8a27287022844b47000328531834e9c1",
