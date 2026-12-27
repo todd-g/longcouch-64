@@ -42,7 +42,7 @@ None of these checks covers finishing a game, sound accuracy, battery saves, phy
 
 ## Four-controller gameplay harness
 
-These [recorded runs](../benchmark/GAMEPLAY.md) used a separate WebGL 2 integration with four CouchBots on one device. On December 25, 2026, each scene ran three times for 360 measured ticks in headless Chrome 159 on an M2 Max at `3121509`, and twice for 360 ticks on a Galaxy S21 and an iPhone at `f9fd5cf`, which ships the same Wasm. Each run checked that all four players moved and that inputs, player paths and final RAM repeated.
+These [recorded runs](../benchmark/GAMEPLAY.md) used a separate WebGL 2 integration with four CouchBots on one device. On December 25, 2026, each scene ran three times for 360 measured ticks in headless Chrome 159 on an M2 Max at `82f9c38`, and twice for 360 ticks on a Galaxy S21 and an iPhone at `f1e6b5d`, which ships the same Wasm. Each run checked that all four players moved and that inputs, player paths and final RAM repeated.
 
 | Game | Scene reached | Evidence |
 | --- | --- | --- |

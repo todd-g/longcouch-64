@@ -330,6 +330,9 @@ impl Machine {
             if cart.flash.busy_steps > 0 {
                 safe_steps = safe_steps.min(u64::from(cart.flash.busy_steps - 1));
             }
+            if let Some(n) = cart.state.dp_steps_to_irq() {
+                safe_steps = safe_steps.min(u64::from(n - 1));
+            }
             if cart.audio.state.is_clocking() {
                 let ai_hazard = cart.rdp_queue.active
                     && cart
@@ -502,7 +505,9 @@ impl Machine {
                 // Handle one non-quiet / DMA-landing RSP tick directly inside the idle spin
                 // window so we don't bounce back through `rdp_step_chunk` + `safe_steps` +
                 // `clock_devices` on every SP DMA or DPC_END.
-                if self.video.is_none() {
+                if self.video.is_none()
+                    || self.cartridge.as_deref().unwrap().rsp_starts_timed_draw()
+                {
                     break;
                 }
                 let ram_len = self.ram.len();
@@ -712,6 +717,7 @@ impl Machine {
             if cart.flash.busy_steps > 0 {
                 cart.flash.busy_steps -= folded as u32;
             }
+            cart.state.dp_advance(folded as u32);
             if cart.audio.state.is_clocking() {
                 let mut dummy_mi = 0u32;
                 let irq = cart.audio.advance(folded, &self.ram, &mut dummy_mi);
@@ -972,6 +978,9 @@ impl Machine {
             if cart.flash.busy_steps > 0 {
                 safe_steps = safe_steps.min(u64::from(cart.flash.busy_steps - 1));
             }
+            if let Some(n) = cart.state.dp_steps_to_irq() {
+                safe_steps = safe_steps.min(u64::from(n - 1));
+            }
             if cart.audio.state.is_clocking() {
                 let ai_hazard = cart.rdp_queue.active
                     && cart
@@ -1133,6 +1142,7 @@ impl Machine {
             if cart.flash.busy_steps > 0 {
                 cart.flash.busy_steps -= folded as u32;
             }
+            cart.state.dp_advance(folded as u32);
             if cart.audio.state.is_clocking() {
                 let mut dummy_mi = 0u32;
                 let irq = cart.audio.advance(folded, &self.ram, &mut dummy_mi);
