@@ -1937,7 +1937,7 @@ mod tests {
 
     #[test]
     fn cic_6103_copies_stage2_block_before_os_globals() {
-        // Synthetic clean-room ROM whose IPL3 slice (0x40..0x1000) hashes to CIC-6103's CRC32.
+        // Synthetic ROM whose IPL3 slice (0x40..0x1000) hashes to CIC-6103's CRC32.
         let mut rom = vec![0u8; 0x1000 + PAYLOAD];
         rom[..4].copy_from_slice(&[0x80, 0x37, 0x12, 0x40]);
         // Header entry 0x8010_0400 minus CIC-6103 offset 0x10_0000 -> dest 0x400.

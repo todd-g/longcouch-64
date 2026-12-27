@@ -1,4 +1,4 @@
-//! Clean-room deterministic single-module VR4300-to-Wasm hot-loop JIT compiler (v5).
+//! Deterministic single-module VR4300-to-Wasm hot-loop JIT compiler (v5).
 //!
 //! Uniformly samples VR4300 PCs over a short profiling window (~6 frames, zero
 //! overhead after profiling), selects complete closed hot loops (including
