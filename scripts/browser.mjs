@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import { build } from 'esbuild';
 import { chromium, webkit } from 'playwright';
 import { cartridgeImage } from '../sunset/cartridge.mjs';
-import { controllerLayout, playerPad } from '../demo/controls.mjs';
+import { controllerLayout, gate, playerPad } from '../demo/controls.mjs';
 import { padInputToN64Word } from '@longcouch/n64';
 
 // Verify the final N64 word, including Y inversion and the right stick's C buttons.
@@ -23,6 +23,16 @@ for (const [axis, direction, key, expected] of [
   assert.equal(padInputToN64Word(playerPad(pad, () => false)), expected, key);
   assert.equal(padInputToN64Word(playerPad(undefined, k => k === key)), expected, key);
 }
+
+// Pressing halfway, dragging outside, and returning to center override a connected stick.
+const pointerWord = (x, y) => padInputToN64Word(playerPad(
+  { axes: [1, 1], buttons: [] }, () => false, '', gate(x, y),
+));
+assert.equal(pointerWord(0, 0), 0);
+assert.equal(pointerWord(.5, -.25), 0x2814);
+assert.equal(pointerWord(-3, 0), 0xb000);
+assert.equal(pointerWord(2, -2), 0x3939);
+assert.deepEqual(gate(3, 1), { lx: 80, ly: 27 });
 
 const raw = {
   id: '8BitDo 64 BT (Vendor: 2dc8 Product: 3019)', mapping: '', connected: true,
@@ -256,12 +266,121 @@ async function runRealWebGl2Tests(browser) {
   }
 }
 
+async function checkController(page, engine) {
+  const codes = ['Space', 'KeyZ', 'Enter', 'ShiftLeft', 'KeyQ', 'KeyE', 'KeyW', 'KeyS',
+    'KeyA', 'KeyD', 'KeyI', 'KeyJ', 'KeyK', 'KeyL'];
+  const button = code => page.locator(`#pad [data-code="${code}"]`);
+  const held = (...codes) => page.waitForFunction(expected => {
+    const active = [...document.querySelectorAll('#pad .held')].map(b => b.dataset.code);
+    return active.length === expected.length && expected.every(code => active.includes(code));
+  }, codes);
+  const center = async locator => {
+    const { x, y, width, height } = await locator.boundingBox();
+    return { x: x + width / 2, y: y + height / 2 };
+  };
+  const stick = page.locator('#stick');
+  const deflected = (x, y) => page.waitForFunction(([x, y]) => {
+    const well = document.querySelector('#stick').getBoundingClientRect();
+    const cap = document.querySelector('#cap').getBoundingClientRect();
+    const dx = cap.left + cap.width / 2 - well.left - well.width / 2;
+    const dy = cap.top + cap.height / 2 - well.top - well.height / 2;
+    return Math.abs(dx - x * well.width / 4) < 2 && Math.abs(dy - y * well.height / 4) < 2;
+  }, [x, y]);
+  assert.equal(await page.locator('#pad [data-code]').count(), codes.length);
+  for (const width of [1024, 350, 390]) {
+    await page.setViewportSize({ width, height: 844 });
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
+    assert.ok((await page.locator('#pad').boundingBox()).height <= 220);
+    assert.ok(await page.locator('#pad button').evaluateAll(buttons => buttons.every(b => {
+      const r = b.getBoundingClientRect();
+      const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+      return b.contains(hit) && b.getAttribute('aria-label') && b.querySelector('kbd')?.innerText;
+    })), 'visible button centers and key legends at width ' + width);
+  }
+  for (const code of codes) {
+    const { x, y } = await center(button(code));
+    await page.mouse.move(x, y);
+    await page.mouse.down();
+    await held(code);
+    await page.mouse.up();
+    await held();
+    assert.equal(await button(code).evaluate(b => b === document.activeElement), false);
+    const key = { Space: 'KeyX', ShiftLeft: 'ShiftRight' }[code] ?? code;
+    await page.keyboard.down(key);
+    await held(code);
+    await page.keyboard.up(key);
+    await held();
+  }
+
+  await page.evaluate(() => {
+    window.testPads = [{ connected: true, mapping: 'standard', axes: [-1, 0, -1, 1],
+      buttons: Array.from({ length: 16 }, (_, i) => ({ pressed: [0, 1, 4, 5, 6, 9, 12, 15].includes(i) })) }];
+  });
+  await held('Space','KeyZ','KeyQ','KeyE','ShiftLeft','Enter','KeyW','KeyD','KeyJ','KeyK');
+  await deflected(-1, 0);
+  await page.evaluate(pad => {
+    pad.axes[9] = -1 + 10 / 7; // Down-left hat
+    pad.axes[2] = 1;
+    pad.axes[5] = -1;
+    window.testPads = [pad];
+  }, raw);
+  await held('KeyS','KeyA','KeyL','KeyI');
+  await page.evaluate(() => { window.testPads = []; });
+  await held();
+  await page.keyboard.down('ArrowUp');
+  await deflected(0, -1);
+  await page.keyboard.up('ArrowUp');
+  await deflected(0, 0);
+
+  const { x, y } = await center(stick);
+  await page.mouse.move(x + 8, y);
+  await page.mouse.down();
+  await deflected(.5, 0);
+  await page.mouse.move(x - 90, y + 90);
+  await deflected(-Math.SQRT1_2, Math.SQRT1_2);
+  await page.mouse.up();
+  await deflected(0, 0);
+  await page.mouse.move(x + 24, y);
+  await page.mouse.down();
+  await deflected(1, 0);
+  await page.keyboard.down('KeyZ');
+  await held('KeyZ');
+  await page.evaluate(() => window.dispatchEvent(new Event('blur')));
+  await held();
+  await deflected(0, 0);
+  await page.mouse.up();
+  await page.keyboard.up('KeyZ');
+
+  await page.mouse.down();
+  await deflected(1, 0);
+  await page.keyboard.press('KeyP');
+  await deflected(0, 0);
+  await page.keyboard.press('KeyP');
+  await page.mouse.move(x - 24, y);
+  await page.mouse.up();
+  await deflected(0, 0);
+
+  // Chromium can send simultaneous touch contacts with real pointer capture.
+  if (engine === chromium) {
+    const client = await page.context().newCDPSession(page);
+    const touch = (type, touchPoints) => client.send('Input.dispatchTouchEvent', { type, touchPoints });
+    const points = [{ x, y: y - 20 }, await center(button('Space')), await center(button('ShiftLeft'))];
+    await touch('touchStart', points);
+    await held('Space','ShiftLeft');
+    await deflected(0, -1);
+    await touch('touchCancel', []);
+    await held();
+    await deflected(0, 0);
+    await client.detach();
+  }
+}
+
 const file = new URL('../site/index.html', import.meta.url).href;
 const cartridge = cartridgeImage(readFileSync('sunset/out/four.elf'));
 for (const engine of [chromium, webkit]) {
   const browser = await engine.launch(engine === chromium && process.env.CHROME_CHANNEL ? { channel: process.env.CHROME_CHANNEL } : {});
   try {
-    const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
+    const page = await browser.newPage({ viewport: { width: 390, height: 844 }, hasTouch: true });
     page.setDefaultTimeout(10000);
     const errors = [], requests = [];
     page.on('pageerror', e => errors.push(e.message));
@@ -273,6 +392,7 @@ for (const engine of [chromium, webkit]) {
     await load.waitFor();
     assert.equal(await status.textContent(), 'Local player');
     assert.equal(await page.locator('nav').isVisible(), false);
+    assert.equal(await page.locator('#pad').isVisible(), false);
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
     const controller = page.locator('#controller');
     await page.evaluate(pad => {
@@ -294,6 +414,7 @@ for (const engine of [chromium, webkit]) {
     };
     await choose(load, Buffer.alloc(16));
     await page.locator('#error').waitFor();
+    assert.equal(await page.locator('#pad').isVisible(), false);
     await choose(load, cartridge);
     await status.filter({ hasText: /Local ROM .*Frame [1-9]/ }).waitFor();
     assert.equal(await load.isVisible(), false);
@@ -363,6 +484,7 @@ for (const engine of [chromium, webkit]) {
     assert.equal(await announcement.textContent(), 'Controller disconnected');
     assert.match(await page.locator('#hint').textContent(), /Press Enter/);
     await page.locator('[data-code="Space"].held').waitFor({ state: 'detached' });
+    await checkController(page, engine);
     await page.evaluate(() => {
       Object.defineProperty(navigator, 'getGamepads', { configurable: true, value() { throw new Error('blocked'); } });
     });
@@ -382,12 +504,16 @@ for (const engine of [chromium, webkit]) {
     await page.keyboard.press('Space');
     await page.waitForFunction(before => document.querySelector('canvas').toDataURL() !== before, cartStart);
     assert.equal(await page.locator('#error').isVisible(), false);
+    await page.locator('#reset').click();
+    await page.waitForFunction(before => document.querySelector('canvas').toDataURL() === before, cartStart);
+    await page.locator('[data-code="Space"]').tap();
+    await page.waitForFunction(before => document.querySelector('canvas').toDataURL() !== before, cartStart);
     await page.reload();
     await load.waitFor();
     assert.equal(await status.textContent(), 'Local player');
     assert.deepEqual(errors, []);
     assert.deepEqual(requests, []);
     await runRealWebGl2Tests(browser);
-    console.log(engine.name(), 'ROM picker, 4:3 display, simulated standard and 8BitDo 64 gamepads, offline play, pause, cartridge, reload, WebGL2 RDP passed');
+    console.log(engine.name(), 'ROM picker, 4:3 display, interactive controller, simulated standard and 8BitDo 64 gamepads, offline play, pause, cartridge, reload, WebGL2 RDP passed');
   } finally { await browser.close(); }
 }

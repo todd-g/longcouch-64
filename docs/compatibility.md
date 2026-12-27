@@ -4,7 +4,7 @@ Use this list to choose a test and report what works on your device. Each row re
 
 ## Standalone player
 
-[Load a local cartridge](https://lc64.longcouch.com/) in the one-player software renderer. The player uses 8 MiB of emulated RAM. Reloading or restarting clears progress. The touch controls cover left, right, Start and A. Use a controller or keyboard for the other inputs.
+[Load a local cartridge](https://lc64.longcouch.com/) in the one-player software renderer. The player uses 8 MiB of emulated RAM. Reloading or restarting clears progress. The on-screen controller covers all Player 1 inputs and shows each keyboard binding. You can also play with a keyboard or a USB/Bluetooth controller.
 
 On December 24, 2026, we loaded the 25 cartridges below in Chrome 159, offline, with sound off and keyboard controls. Every game below reached a scene where the player was in control. The Build column says which core that scene was seen on. `42b5dd2` is the build before the [launch fixes](https://github.com/todd-g/longcouch-64/commit/29d795b). Those games were not played again on `29d795b`, except the Diddy Kong Racing race and Pokémon Stadium menus described in their notes.
 
