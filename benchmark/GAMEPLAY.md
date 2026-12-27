@@ -2,7 +2,7 @@
 
 The desktop browser comparison uses the engine Long Couch previously shipped as its baseline. The phone comparison tests LC64 against stock EmulatorJS, Kaillera Next, N64Wasm and n64js on real handheld hardware (Long Couch’s optimized Mupen build was not tested on phones). The [standalone benchmark](README.md) separately measures four browser instances and three native CPU interpreters.
 
-The [desktop run](results/m2-max-gameplay.json) used LC64 `3121509` and the [phone runs](results/phone-gameplay.json) used LC64 `f9fd5cf`, which shipped the identical Wasm binary (`engineSha256.lc64Wasm`).
+The [desktop run](results/m2-max-gameplay.json) used LC64 `82f9c38` and the [phone runs](results/phone-gameplay.json) used LC64 `f1e6b5d`, which shipped the identical Wasm binary (`engineSha256.lc64Wasm`).
 
 ## What we compared
 
@@ -54,7 +54,7 @@ On December 25, 2026, we ran the same four four-player scenes on two phones usin
 
 ### Engines compared on phones
 
-- **LC64 (`f9fd5cf`)** — packaged Rust Wasm + WebGL 2 core, locked at 2× (`640 × 480`) with adaptive graphics turned off (`qualityTicks: [360, 0, 0]` on every pass).
+- **LC64 (`f1e6b5d`)** — packaged Rust Wasm + WebGL 2 core, locked at 2× (`640 × 480`) with adaptive graphics turned off (`qualityTicks: [360, 0, 0]` on every pass).
 - **Stock Mupen** — unmodified single-threaded EmulatorJS Mupen64Plus-Next 4.2.3 (`640 × 480` requested).
 - **Kaillera Next** — upstream [Kaillera Next](https://github.com/kwilson21/kaillera-next/tree/44648f3996c13b58ba2e9fa45e254a24afd38291) patched Mupen browser core (`640 × 480` requested).
 - **N64Wasm** — [N64Wasm](https://github.com/nbarkhina/N64Wasm/tree/bfac222f8a27287022844b47000328531834e9c1) with a 512 MiB heap. A step is one manual run-loop call with no independent VI frame counter.

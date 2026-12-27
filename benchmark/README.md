@@ -4,7 +4,7 @@ For LC64 versus Long Couch’s previous browser engine, Kaillera Next and other 
 
 The two reproducible tests below use the included [Three Frames Late race](../sunset/four.c). The browser test asks whether four independent copies recover from late steering. The native test asks how long three CPU interpreters take to run the same game logic and draw the same pixels.
 
-The [native results](results/m2-max-native.json) record LC64 `3121509`. The [browser results](results/m2-max-browser.json) include the tested binary’s `wasmSha256`. Run the tests below to measure your checkout.
+The [native results](results/m2-max-native.json) record LC64 `82f9c38`. The [browser results](results/m2-max-browser.json) include the tested binary’s `wasmSha256`. Run the tests below to measure your checkout.
 
 ## Run in a browser
 

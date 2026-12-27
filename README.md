@@ -29,7 +29,7 @@ The standalone player takes a local ROM and one controller. The benchmark runs f
 
 ## Benchmark results
 
-**Four players in Chrome, December 25, 2026.** These results record LC64 [`3121509`](benchmark/GAMEPLAY.md). Against Long Couch’s optimized Mupen64Plus-Next browser build, LC64 took **9–44% less time on the median tick**, was about level on p95 in Smash (Mupen had the lower p95 in the other three games), and had **0 over-budget ticks in 4,320 steps**. Both ran at about 60 ticks/s.
+**Four players in Chrome, December 25, 2026.** These results record LC64 [`82f9c38`](benchmark/GAMEPLAY.md). Against Long Couch’s optimized Mupen64Plus-Next browser build, LC64 took **9–44% less time on the median tick**, was about level on p95 in Smash (Mupen had the lower p95 in the other three games), and had **0 over-budget ticks in 4,320 steps**. Both ran at about 60 ticks/s.
 
 | Game | LC64 median / p95 | Optimized Mupen median / p95 |
 | --- | ---: | ---: |
