@@ -61,6 +61,13 @@ pub const RAM_SIZE: usize = 64 * 1024;
 /// Opt-in RDRAM capacities for freestanding ELF programs.
 pub const RDRAM_SIZE: usize = 4 * 1024 * 1024;
 pub const EXPANDED_RDRAM_SIZE: usize = 8 * 1024 * 1024;
+
+/// Overflow-safe check that `[phys, phys + size)` lies within `[0, ram_len)`
+/// on both 32-bit (wasm32) and 64-bit targets.
+#[inline(always)]
+pub(crate) fn in_ram(phys: usize, size: usize, ram_len: usize) -> bool {
+    size <= ram_len && phys <= ram_len - size
+}
 /// Physical address of the synthetic pad latch (read-only word). Not N64 hardware.
 pub const PAD_ADDR: u32 = 0x1FF0_0000;
 /// Physical address of the synthetic frame-done register (any word store ends the frame).
@@ -3134,7 +3141,7 @@ impl Machine {
             if let Some(v) = cart.audio.peek_reg(phys) {
                 return Some(v);
             }
-            if (cartridge::PI_DRAM..=cartridge::PI_STATUS).contains(&phys)
+            if ((cartridge::PI_DRAM..cartridge::PI_DRAM + 0x40).contains(&phys) && phys % 4 == 0)
                 || phys == vi::MI_MODE
                 || ((rdp::START..=rdp::TMEM).contains(&phys) && phys % 4 == 0)
             {
@@ -4807,7 +4814,7 @@ impl Machine {
                 let (pc_vpage, pc_ppage) = cart.tlb.pc_burst_page();
                 if pc_vpage == (pc & !0xFFF) {
                     let p = pc_ppage | (pc as usize & 0xFFF);
-                    if p + 4 <= self.ram.len() {
+                    if in_ram(p, 4, self.ram.len()) {
                         if self.rdp_guard_overlaps(p, 4) {
                             return Err(Trap::RdpSyncBarrier);
                         }
@@ -4822,7 +4829,7 @@ impl Machine {
             }
         }
         let phys = self.translate_mapped(pc, 4, false)?;
-        if (phys as usize) + 4 <= self.ram.len() && self.rdp_guard_overlaps(phys as usize, 4) {
+        if in_ram(phys as usize, 4, self.ram.len()) && self.rdp_guard_overlaps(phys as usize, 4) {
             return Err(Trap::RdpSyncBarrier);
         }
         Ok(self.read_phys(phys, pc, 4)? as u32)
@@ -5472,9 +5479,25 @@ impl Machine {
         }
     }
 
+    /// Decode a 64-bit kernel XKPHYS address (`bits 63..62 == 0b10`, `bits 58..32 == 0`)
+    /// to its 32-bit physical address when `COP0 Status.KX` is set.
+    #[cold]
+    #[inline(never)]
+    fn xkphys(&self, addr: u64) -> Option<u32> {
+        if (addr >> 62) == 2
+            && (addr & 0x07FF_FFFF_0000_0000) == 0
+            && self.system.as_ref().is_some_and(|s| s.status & cop0::KX != 0)
+        {
+            Some(addr as u32)
+        } else {
+            None
+        }
+    }
+
     /// Read-only virtual-to-physical translation for `idle.rs`: supports KSEG0/KSEG1
     /// and (on cartridge machines) TLB-mapped KUSEG/KSSEG/KSEG3 without mutating TLB
-    /// miss registers. Returns `None` on misalignment, non-canonical address, or miss.
+    /// miss registers. Non-canonical addresses (including XKPHYS) return `None` so
+    /// cached idle folding never bypasses code-page tracking or `Status.KX` changes.
     pub(crate) fn translate_readonly(&self, addr: u64, size: u32) -> Option<u32> {
         if addr % size as u64 != 0 || sext32(addr) != addr {
             return None;
@@ -5514,8 +5537,8 @@ impl Machine {
     #[inline(never)]
     fn translate_tlb(&mut self, addr: u64, is_write: bool) -> Result<u32, Trap> {
         let pc = self.cpu.pc;
-        if let Some(cart) = &mut self.cartridge {
-            if sext32(addr) == addr {
+        if sext32(addr) == addr {
+            if let Some(cart) = &mut self.cartridge {
                 return match cart.tlb.translate(addr, is_write) {
                     Ok(phys) => Ok(phys),
                     Err(err) => {
@@ -5533,6 +5556,8 @@ impl Machine {
                     }
                 };
             }
+        } else if let Some(phys) = self.xkphys(addr) {
+            return Ok(phys);
         }
         Err(Fault::Unmapped { pc, addr }.into())
     }
@@ -5579,7 +5604,7 @@ impl Machine {
     }
 
     fn load_phys_guest(&mut self, p: u32, addr: u64, size: u32) -> Result<u64, Trap> {
-        if (p as usize) + (size as usize) <= self.ram.len()
+        if in_ram(p as usize, size as usize, self.ram.len())
             && self.rdp_guard_overlaps(p as usize, size as usize)
         {
             return Err(Trap::RdpSyncBarrier);
@@ -5638,7 +5663,7 @@ impl Machine {
     }
 
     pub(crate) fn read_phys(&self, p: u32, addr: u64, size: u32) -> Result<u64, Fault> {
-        if (p as usize) + size as usize <= self.ram.len() {
+        if in_ram(p as usize, size as usize, self.ram.len()) {
             let b = &self.ram[p as usize..p as usize + size as usize];
             return Ok(b.iter().fold(0, |v, &x| v << 8 | x as u64));
         }
@@ -5689,7 +5714,7 @@ impl Machine {
 
     fn write_phys(&mut self, phys: u32, addr: u64, size: u32, v: u64) -> Result<(), Trap> {
         let p = phys as usize;
-        if p + size as usize <= self.ram.len() {
+        if in_ram(p, size as usize, self.ram.len()) {
             if self.rdp_guard_overlaps(p, size as usize) {
                 return Err(Trap::RdpSyncBarrier);
             }

@@ -1030,3 +1030,268 @@ fn rumble_pak_joybus_and_checkpoint_round_trip() {
         longcouch_64::ffi::oc_free(ptr);
     }
 }
+
+#[test]
+fn xkphys_pi_unused_and_oob_sp_dma_match_hardware() {
+    // Exercise the hardware behaviors required by libdragon boot & runtime:
+    //   1. SP DMA from unmapped RDRAM (> 8 MiB, 0x0080_2000) into IMEM fills IMEM with zeros.
+    //   2. 64-bit kernel XKPHYS loads (0x9000_0000_1000_0000) read physical addresses when KX=1,
+    //      and fault when KX=0.
+    //   3. Unused PI register slots 0x0460_0034..=0x0460_003C read as 0 and ignore writes.
+    // Also verify bit-exact parity between `step_frame` and `step_frame_fast`.
+    let mfc0 = |rt: u32, rd: u32| (0x10 << 26) | (rt << 16) | (rd << 11);
+    let mtc0 = |rt: u32, rd: u32| (0x10 << 26) | (4 << 21) | (rt << 16) | (rd << 11);
+    let dsll32 = |rd: u32, rt: u32, sa: u32| (rt << 16) | (rd << 11) | ((sa & 31) << 6) | 0x3C;
+    let or = |rd: u32, rs: u32, rt: u32| (rs << 21) | (rt << 16) | (rd << 11) | 0x25;
+
+    let mut code = vec![
+        // Pre-fill IMEM[0] with a non-zero sentinel, then clear IMEM via SP DMA from 0x0080_2000.
+        lui(T0, 0xA400),
+        lui(T1, 0xDEAD),
+        ori(T1, T1, 0xBEEF),
+        sw(T1, 0x1000, T0),
+        lui(T0, 0xA404),
+        ori(T1, ZERO, 0x1000),
+        sw(T1, 0x00, T0), // SP_MEM_ADDR = IMEM 0
+        lui(T1, 0x0080),
+        ori(T1, T1, 0x2000),
+        sw(T1, 0x04, T0), // SP_DRAM_ADDR = 0x0080_2000 (> 8 MiB)
+        ori(T1, ZERO, 0x0FFF),
+        sw(T1, 0x08, T0), // SP_RD_LEN = 4096 bytes
+        // Wait for SP_DMA_BUSY to clear.
+        lw(T2, 0x18, T0),
+        bne(T2, ZERO, -2),
+        NOP,
+        // Read cleared IMEM[0] -> S0 (must be 0).
+        lui(T0, 0xA400),
+        lw(S0, 0x1000, T0),
+        // Enable COP0 Status.KX (bit 7) and read ROM magic via XKPHYS 0x9000_0000_1000_0000 -> S1.
+        mfc0(T0, 12),
+        ori(T0, T0, 0x0080), // KX
+        mtc0(T0, 12),
+        lui(T1, 0x9000),
+        dsll32(T1, T1, 0), // T1 = 0x9000_0000_0000_0000
+        lui(T2, 0x1000),   // T2 = 0x0000_0000_1000_0000 (32-bit sign-ext, positive)
+        or(T1, T1, T2),    // T1 = 0x9000_0000_1000_0000
+        lw(S1, 0, T1),     // ROM header magic 0x8037_1240
+        // Probe unused PI register 0x0460_0034 (write ignored, read returns 0 -> S2).
+        lui(T0, 0xA460),
+        ori(T1, ZERO, 0x1234),
+        sw(T1, 0x34, T0),
+        lw(S2, 0x34, T0),
+        // Minimal VI setup so step_frame finishes cleanly.
+        lui(T0, 0xA440),
+        ori(T1, ZERO, 0x0302),
+        sw(T1, 0x00, T0),
+        ori(T1, ZERO, 0x2000),
+        sw(T1, 0x04, T0),
+        ori(T1, ZERO, 4),
+        sw(T1, 0x08, T0),
+        ori(T1, ZERO, 10),
+        sw(T1, 0x0C, T0),
+        lui(T1, 16),
+        ori(T1, T1, 20),
+        sw(T1, 0x24, T0),
+        lui(T1, 2),
+        ori(T1, T1, 10),
+        sw(T1, 0x28, T0),
+        ori(T1, ZERO, 0x0400),
+        sw(T1, 0x30, T0),
+        sw(T1, 0x34, T0),
+        ori(T1, ZERO, 63),
+        sw(T1, 0x1C, T0),
+        ori(T1, ZERO, 11),
+        sw(T1, 0x18, T0),
+    ];
+    code.extend([beq(ZERO, ZERO, -1), NOP]);
+
+    let rom = image(&code);
+    let mut plain = cartridge::load(&rom, 4).unwrap();
+    let mut fast = cartridge::load(&rom, 4).unwrap();
+    let s_plain = plain.step_frame(Pad::default(), 50_000).unwrap();
+    let s_fast = fast.step_frame_fast(Pad::default(), 50_000).unwrap();
+    assert_eq!(s_plain, s_fast);
+    assert_eq!(plain.digest(), fast.digest());
+    assert_eq!(plain.cpu().gpr[S0 as usize], 0, "IMEM zero-filled by OOB SP DMA");
+    assert_eq!(
+        plain.cpu().gpr[S1 as usize] as u32,
+        0x8037_1240,
+        "XKPHYS 0x9000_0000_1000_0000 read ROM header"
+    );
+    assert_eq!(plain.cpu().gpr[S2 as usize], 0, "PI 0x0460_0034 reads as 0");
+
+    // Control: with KX = 0, the same XKPHYS address must fault as Unmapped.
+    let bad_xkphys = vec![
+        lui(T1, 0x9000),
+        dsll32(T1, T1, 0),
+        lui(T2, 0x1000),
+        or(T1, T1, T2),
+        lw(S1, 0, T1),
+        beq(ZERO, ZERO, -1),
+        NOP,
+    ];
+    let mut m_kx0 = cartridge::load(&image(&bad_xkphys), 4).unwrap();
+    let err = m_kx0.step_frame(Pad::default(), 1000).unwrap_err();
+    assert!(
+        matches!(err, Fault::Unmapped { addr: 0x9000_0000_1000_0000, .. }),
+        "expected Unmapped when KX=0, got {err:?}"
+    );
+    assert_eq!(plain.device_peek(0x0460_0034), Some(0));
+    assert_eq!(plain.device_peek(0x0460_0038), Some(0));
+    assert_eq!(plain.device_peek(0x0460_003C), Some(0));
+}
+
+#[test]
+fn xkphys_ram_store_unaligned_bounds_and_self_modifying_spin_parity() {
+    // 1. XKPHYS RAM store + unaligned LWL/LWR/SWL/SWR + paged rollback parity.
+    // 2. Top-of-32-bit-physical-space XKPHYS accesses (0x9000_0000_FFFF_FFF8..=FFFF_FFFF)
+    //    must cleanly return Fault::Unmapped without wrapping on 32-bit targets.
+    // 3. Self-modifying `b .; nop` executed via XKPHYS (overwritten by SP DMA) must produce
+    //    identical results in `step_frame` and `step_frame_fast` (no stale idle-loop fold).
+    let mfc0 = |rt: u32, rd: u32| (0x10 << 26) | (rt << 16) | (rd << 11);
+    let mtc0 = |rt: u32, rd: u32| (0x10 << 26) | (4 << 21) | (rt << 16) | (rd << 11);
+    let dsll32 = |rd: u32, rt: u32, sa: u32| (rt << 16) | (rd << 11) | ((sa & 31) << 6) | 0x3C;
+    let or = |rd: u32, rs: u32, rt: u32| (rs << 21) | (rt << 16) | (rd << 11) | 0x25;
+    let lwl = |rt: u32, off: i16, rs: u32| (0x22 << 26) | (rs << 21) | (rt << 16) | (off as u16 as u32);
+    let lwr = |rt: u32, off: i16, rs: u32| (0x26 << 26) | (rs << 21) | (rt << 16) | (off as u16 as u32);
+    let swl = |rt: u32, off: i16, rs: u32| (0x2A << 26) | (rs << 21) | (rt << 16) | (off as u16 as u32);
+    let swr = |rt: u32, off: i16, rs: u32| (0x2E << 26) | (rs << 21) | (rt << 16) | (off as u16 as u32);
+    let jr = |rs: u32| (rs << 21) | 0x08;
+    let lb = |rt: u32, off: i16, rs: u32| (0x20 << 26) | (rs << 21) | (rt << 16) | (off as u16 as u32);
+    let ld = |rt: u32, off: i16, rs: u32| (0x37 << 26) | (rs << 21) | (rt << 16) | (off as u16 as u32);
+
+    // Part 1 & 3: KX=1, XKPHYS aligned + unaligned RAM store/load, then jump to an XKPHYS
+    // `b .; nop` loop at phys 0x3000 while SP DMA overwrites it with `mfc0 s3, Count; sw s3, 0x3010; b .; nop`.
+    let code = vec![
+        mfc0(T0, 12),
+        ori(T0, T0, 0x0080), // KX
+        mtc0(T0, 12),
+        // Build XKPHYS base 0x9000_0000_0000_0000 in T9 (reg 25).
+        lui(25, 0x9000),
+        dsll32(25, 25, 0),
+        // Aligned store + unaligned SWL/SWR + LWL/LWR at phys 0x2001 via XKPHYS.
+        ori(T1, ZERO, 0x2000),
+        or(T1, 25, T1),
+        lui(T2, 0x1122),
+        ori(T2, T2, 0x3344),
+        sw(T2, 0, T1),
+        sw(ZERO, 4, T1),
+        lui(T3, 0xAABB),
+        ori(T3, T3, 0xCCDD),
+        swl(T3, 1, T1),
+        swr(T3, 4, T1),
+        lwl(S0, 1, T1),
+        lwr(S0, 4, T1),
+        // Write `b .; nop` to phys 0x3000 and replacement (`mfc0 s3, Count; sw s3, 0x3010; b .; nop`) to DMEM[0..16].
+        lui(T0, 0xA000),
+        lui(T2, 0x1000),
+        ori(T2, T2, 0xFFFF), // beq zero, zero, -1
+        sw(T2, 0x3000, T0),
+        sw(ZERO, 0x3004, T0),
+        sw(ZERO, 0x3010, T0),
+        // Replacement in DMEM[0..16]:
+        //   0: mfc0 s3 (19), Count (9)
+        //   4: sw s3, 0x3010(t0)  (t0 = 0xA000_0000)
+        //   8: beq zero, zero, -1
+        //  12: nop
+        lui(T4, 0xA400),
+        lui(T2, (mfc0(19, 9) >> 16) as u16),
+        ori(T2, T2, mfc0(19, 9) as u16),
+        sw(T2, 0, T4),
+        lui(T2, (sw(19, 0x3010, T0) >> 16) as u16),
+        ori(T2, T2, sw(19, 0x3010, T0) as u16),
+        sw(T2, 4, T4),
+        lui(T2, 0x1000),
+        ori(T2, T2, 0xFFFF),
+        sw(T2, 8, T4),
+        sw(ZERO, 12, T4),
+        // Minimal VI setup so step_frame finishes after ~384 steps.
+        lui(T5, 0xA440),
+        ori(T2, ZERO, 0x0302),
+        sw(T2, 0x00, T5),
+        ori(T2, ZERO, 0x2000),
+        sw(T2, 0x04, T5),
+        ori(T2, ZERO, 4),
+        sw(T2, 0x08, T5),
+        ori(T2, ZERO, 10),
+        sw(T2, 0x0C, T5),
+        lui(T2, 16),
+        ori(T2, T2, 20),
+        sw(T2, 0x24, T5),
+        lui(T2, 2),
+        ori(T2, T2, 10),
+        sw(T2, 0x28, T5),
+        ori(T2, ZERO, 0x0400),
+        sw(T2, 0x30, T5),
+        sw(T2, 0x34, T5),
+        ori(T2, ZERO, 63),
+        sw(T2, 0x1C, T5),
+        ori(T2, ZERO, 11),
+        sw(T2, 0x18, T5),
+        // Queue SP DMA (DMEM 0..128 -> RDRAM 0x3000..0x3080, 17 ticks) so it lands while spinning in XKPHYS.
+        lui(T5, 0xA404),
+        sw(ZERO, 0x00, T5),
+        ori(T2, ZERO, 0x3000),
+        sw(T2, 0x04, T5),
+        ori(T2, ZERO, 127),
+        sw(T2, 0x0C, T5), // SP_WR_LEN
+        // Jump to XKPHYS 0x9000_0000_0000_3000!
+        ori(T2, ZERO, 0x3000),
+        or(T2, 25, T2),
+        jr(T2),
+        NOP,
+    ];
+    let rom = image(&code);
+    let mut plain = cartridge::load(&rom, 4).unwrap();
+    let mut fast = cartridge::load(&rom, 4).unwrap();
+    let snap = fast.save_pages(None);
+    let s_plain = plain.step_frame(Pad::default(), 50_000).unwrap();
+    let s_fast = fast.step_frame_fast(Pad::default(), 50_000).unwrap();
+    assert_eq!(s_plain, s_fast);
+    assert_eq!(plain.digest(), fast.digest());
+    assert_eq!(plain.cpu().gpr[S0 as usize] as u32, 0xAABB_CCDD);
+    let stored_count = plain.peek(0x8000_3010).unwrap();
+    assert_ne!(stored_count, 0, "DMA-overwritten XKPHYS loop must execute replacement");
+    assert_eq!(fast.peek(0x8000_3010).unwrap(), stored_count);
+    // Rollback across XKPHYS RAM writes restores cleanly and replays identically.
+    fast.restore_pages(&snap).unwrap();
+    assert_eq!(fast.step_frame_fast(Pad::default(), 50_000).unwrap(), s_plain);
+    assert_eq!(fast.digest(), plain.digest());
+
+    // Part 2: Top-of-physical-space XKPHYS loads/stores must return Fault::Unmapped cleanly.
+    for (op_name, insn, expected_addr) in [
+        ("lw 0xFFFF_FFFC", lw(S1, 0, T1), 0x9000_0000_FFFF_FFFCu64),
+        ("sw 0xFFFF_FFFC", sw(ZERO, 0, T1), 0x9000_0000_FFFF_FFFCu64),
+        ("lb 0xFFFF_FFFF", lb(S1, 3, T1), 0x9000_0000_FFFF_FFFFu64),
+        ("ld 0xFFFF_FFF8", ld(S1, -4, T1), 0x9000_0000_FFFF_FFF8u64),
+    ] {
+        let probe = vec![
+            mfc0(T0, 12),
+            ori(T0, T0, 0x0080),
+            mtc0(T0, 12),
+            lui(T1, 0x9000),
+            dsll32(T1, T1, 0),
+            lui(T2, 0xFFFF),
+            ori(T2, T2, 0xFFFC),
+            // Zero-extend T2 to low 32 bits: dsll32 + dsrl32.
+            dsll32(T2, T2, 0),
+            (T2 << 16) | (T2 << 11) | 0x3E, // dsrl32 T2, T2, 0
+            or(T1, T1, T2),
+            insn,
+            beq(ZERO, ZERO, -1),
+            NOP,
+        ];
+        for use_fast in [false, true] {
+            let mut m = cartridge::load(&image(&probe), 4).unwrap();
+            let err = if use_fast {
+                m.step_frame_fast(Pad::default(), 1000).unwrap_err()
+            } else {
+                m.step_frame(Pad::default(), 1000).unwrap_err()
+            };
+            assert!(
+                matches!(err, Fault::Unmapped { addr, .. } if addr == expected_addr),
+                "{op_name} (fast={use_fast}): expected Unmapped at {expected_addr:#x}, got {err:?}"
+            );
+        }
+    }
+}

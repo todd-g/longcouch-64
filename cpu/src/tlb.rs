@@ -4,7 +4,8 @@
 //! tests on its own with `rustc --test`. Behaviour follows the VR4300 User's
 //! Manual, checked against ares and mupen64plus-core where the manual is vague.
 //!
-//! Addressing is the 32-bit kernel mode N64 software runs in (KX = SX = UX = 0):
+//! TLB translation covers the 32-bit kernel segments (canonical 32-bit addresses;
+//! 64-bit XKPHYS direct mapping when `Status.KX = 1` bypasses the TLB in `lib.rs`):
 //! [`Tlb::translate`] and [`Tlb::populate_miss_regs`] sign-extend bit 31 of the
 //! address first, so `0xC000_0000` and `0xFFFF_FFFF_C000_0000` are the same
 //! address. Address errors (misalignment, a 64-bit address that is not the

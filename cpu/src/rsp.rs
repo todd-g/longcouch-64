@@ -587,8 +587,8 @@ mod simd {
 pub enum RspFault {
     /// An instruction outside the supported set. Nothing changed.
     Unimplemented { pc: u16, instr: u32 },
-    /// MTC0 with a value the register refuses (full DMA queue, out-of-range DMA,
-    /// conflicting status bits, read-only register). Nothing changed.
+    /// MTC0 with a value the register refuses (full DMA queue, conflicting status
+    /// bits, read-only register). Nothing changed.
     BadRegisterWrite { pc: u16, reg: u8, value: u32 },
     /// An in-flight DMA no longer fits the RAM it was validated against.
     DmaOutOfRange,
@@ -651,7 +651,9 @@ impl DpcBus for NoDpc {
     }
 }
 
-/// One validated 2D transfer.
+const DRAM_SPACE: usize = 0x0100_0000;
+
+/// One 2D transfer across the 24-bit SP_DRAM_ADDR space and a 4 KiB SP bank.
 #[derive(Clone, Copy)]
 struct Plan {
     bank: u32,
@@ -663,27 +665,45 @@ struct Plan {
 }
 
 impl Plan {
-    fn new(mem_addr: u32, dram_addr: u32, reg: u32, ram_len: usize) -> Option<Self> {
+    fn new(mem_addr: u32, dram_addr: u32, reg: u32) -> Self {
         let len = ((reg & 0xFFF) | 7) as usize + 1;
         let count = ((reg >> 12) & 0xFF) as usize + 1;
         let skip = ((reg >> 20) & 0xFF8) as usize;
         let dram = (dram_addr & DRAM_ADDR_BITS) as usize;
-        // Rows only move forward, so the last one bounds them all.
-        let last_end = dram + (count - 1) * (len + skip) + len;
-        (last_end <= ram_len).then_some(Self {
+        Self {
             bank: mem_addr & 0x1000,
             off: (mem_addr & 0xFF8) as usize,
             dram,
             len,
             count,
             skip,
-        })
+        }
     }
     fn steps(&self) -> u32 {
         1 + (self.len * self.count).div_ceil(8) as u32
     }
     fn last_end(&self) -> usize {
         self.dram + (self.count - 1) * (self.len + self.skip) + self.len
+    }
+    /// Conservative in-RDRAM `[start, len)` span covered by this transfer,
+    /// or `None` if every byte falls outside `[0, ram_len)`.
+    fn dram_range(&self, ram_len: usize) -> Option<(usize, usize)> {
+        if ram_len == 0 {
+            return None;
+        }
+        let end = self.last_end();
+        if end <= ram_len {
+            Some((self.dram, end - self.dram))
+        } else if end > DRAM_SPACE {
+            // Transfer spans at most ~2.1 MiB (< DRAM_SPACE - 8 MiB), so wrapping
+            // starts past installed RDRAM and lands at 0x0000_0000..wrap_end.
+            let wrap_end = (end - DRAM_SPACE).min(ram_len);
+            (wrap_end > 0).then_some((0, wrap_end))
+        } else if self.dram < ram_len {
+            Some((self.dram, ram_len - self.dram))
+        } else {
+            None
+        }
     }
 }
 
@@ -2807,9 +2827,7 @@ impl Rsp {
         if self.dma_remaining == 0 {
             return None;
         }
-        let plan = Plan::new(self.mem_addr, self.dram_addr, self.dma_len, ram_len)?;
-        let last_row = plan.dram + (plan.count - 1) * (plan.len + plan.skip) + plan.len;
-        Some((plan.dram, last_row - plan.dram))
+        Plan::new(self.mem_addr, self.dram_addr, self.dma_len).dram_range(ram_len)
     }
 
     // ---- CPU-side SP memory ----
@@ -2929,12 +2947,11 @@ impl Rsp {
         }
     }
 
-    /// Clear/set pairs. Both bits of one pair, or any bit above 24, refuses
-    /// the whole write; otherwise every requested change applies at once.
+    /// Clear/set pairs. Upper bits (25..31) are ignored as on hardware (libdragon's
+    /// rspq packs command tags there and writes the word directly to SP_STATUS).
+    /// Setting both bits of one pair refuses the write.
     fn write_status(&mut self, v: u32, mi: &mut u32) -> Result<(), ()> {
-        if v & !STATUS_WRITE_BITS != 0 {
-            return Err(());
-        }
+        let v = v & STATUS_WRITE_BITS;
         let pair = |clr: u32, set: u32| match (v & clr != 0, v & set != 0) {
             (true, true) => Err(()),
             (true, false) => Ok(Some(false)),
@@ -2967,9 +2984,9 @@ impl Rsp {
 
     /// A length write: start from the latch when idle, else queue (the
     /// caller refuses it while the queue is already full).
-    fn queue_dma(&mut self, reg: u32, dir: DmaDir, ram_len: usize) -> Result<(), ()> {
+    fn queue_dma(&mut self, reg: u32, dir: DmaDir, _ram_len: usize) -> Result<(), ()> {
         let reg = reg & LEN_BITS;
-        let plan = Plan::new(self.latch_mem_addr, self.latch_dram_addr, reg, ram_len).ok_or(())?;
+        let plan = Plan::new(self.latch_mem_addr, self.latch_dram_addr, reg);
         if self.dma_remaining == 0 {
             self.mem_addr = self.latch_mem_addr;
             self.dram_addr = self.latch_dram_addr;
@@ -3019,15 +3036,14 @@ impl Rsp {
                 return Ok((dir == DmaDir::ToDram).then_some((dram, dram + len)));
             }
         }
-        let plan = Plan::new(self.mem_addr, self.dram_addr, self.dma_len, ram.len())
-            .ok_or(RspFault::DmaOutOfRange)?;
-        // Check the queued one too before anything moves, so a fault changes nothing.
+        let plan = Plan::new(self.mem_addr, self.dram_addr, self.dma_len);
         let next = match self.pending_dir {
             DmaDir::Idle => None,
-            _ => Some(
-                Plan::new(self.pending_mem_addr, self.pending_dram_addr, self.pending_len, ram.len())
-                    .ok_or(RspFault::DmaOutOfRange)?,
-            ),
+            _ => Some(Plan::new(
+                self.pending_mem_addr,
+                self.pending_dram_addr,
+                self.pending_len,
+            )),
         };
         let mem = if plan.bank != 0 {
             &mut self.imem
@@ -3036,9 +3052,13 @@ impl Rsp {
         };
         let mut off = plan.off;
         let mut imem_changed = false;
+        let ram_len = ram.len();
+        let in_bounds = plan.last_end() <= ram_len;
+        let mut write_lo = usize::MAX;
+        let mut write_hi = 0usize;
         match dir {
             DmaDir::ToRsp => {
-                if plan.count == 1 && off + plan.len <= 4096 {
+                if plan.count == 1 && off + plan.len <= 4096 && in_bounds {
                     let dst_slice = &mut mem[off..off + plan.len];
                     let src_slice = &ram[plan.dram..plan.dram + plan.len];
                     if plan.bank != 0 {
@@ -3064,33 +3084,53 @@ impl Rsp {
                 } else {
                     imem_changed = plan.bank != 0;
                     for row in 0..plan.count {
-                        let d = plan.dram + row * (plan.len + plan.skip);
+                        let mut src = (plan.dram + row * (plan.len + plan.skip)) & (DRAM_SPACE - 1);
                         let mut rem = plan.len;
-                        let mut src = d;
                         while rem > 0 {
-                            let chunk = rem.min(4096 - off);
-                            mem[off..off + chunk].copy_from_slice(&ram[src..src + chunk]);
+                            let dram_avail = if src < ram_len {
+                                ram_len - src
+                            } else {
+                                DRAM_SPACE - src
+                            };
+                            let chunk = rem.min(4096 - off).min(dram_avail);
+                            if src < ram_len {
+                                mem[off..off + chunk].copy_from_slice(&ram[src..src + chunk]);
+                            } else {
+                                // Unmapped RDRAM reads as zero on hardware (used by libdragon IPL3 to zero IMEM/DMEM).
+                                mem[off..off + chunk].fill(0);
+                            }
                             off = (off + chunk) & 0xFFF;
-                            src += chunk;
+                            src = (src + chunk) & (DRAM_SPACE - 1);
                             rem -= chunk;
                         }
                     }
                 }
             }
             DmaDir::ToDram => {
-                if plan.count == 1 && off + plan.len <= 4096 {
+                if plan.count == 1 && off + plan.len <= 4096 && in_bounds {
                     ram[plan.dram..plan.dram + plan.len].copy_from_slice(&mem[off..off + plan.len]);
+                    write_lo = plan.dram;
+                    write_hi = plan.dram + plan.len;
                     off = (off + plan.len) & 0xFFF;
                 } else {
                     for row in 0..plan.count {
-                        let d = plan.dram + row * (plan.len + plan.skip);
+                        let mut dst = (plan.dram + row * (plan.len + plan.skip)) & (DRAM_SPACE - 1);
                         let mut rem = plan.len;
-                        let mut dst = d;
                         while rem > 0 {
-                            let chunk = rem.min(4096 - off);
-                            ram[dst..dst + chunk].copy_from_slice(&mem[off..off + chunk]);
+                            let dram_avail = if dst < ram_len {
+                                ram_len - dst
+                            } else {
+                                DRAM_SPACE - dst
+                            };
+                            let chunk = rem.min(4096 - off).min(dram_avail);
+                            if dst < ram_len {
+                                ram[dst..dst + chunk].copy_from_slice(&mem[off..off + chunk]);
+                                write_lo = write_lo.min(dst);
+                                write_hi = write_hi.max(dst + chunk);
+                            }
+                            // Writes past installed RDRAM are dropped on hardware.
                             off = (off + chunk) & 0xFFF;
-                            dst += chunk;
+                            dst = (dst + chunk) & (DRAM_SPACE - 1);
                             rem -= chunk;
                         }
                     }
@@ -3117,7 +3157,7 @@ impl Rsp {
             self.pending_len = 0;
             self.pending_dir = DmaDir::Idle;
         }
-        Ok((dir == DmaDir::ToDram).then(|| (plan.dram, plan.last_end())))
+        Ok((dir == DmaDir::ToDram && write_lo < write_hi).then_some((write_lo, write_hi)))
     }
 
     /// Read-only view of 4 KiB DMEM (for RDP XBUS command fetches).
@@ -5782,7 +5822,7 @@ impl Rsp {
     /// Also reads the [`LEGACY_STATE_BYTES`] layout, from before the DMA
     /// queue: the latch then takes the current addresses (the old model
     /// started a transfer from them) and nothing is queued.
-    pub fn from_bytes(bytes: &[u8], ram_len: usize) -> Option<Self> {
+    pub fn from_bytes(bytes: &[u8], _ram_len: usize) -> Option<Self> {
         if bytes.len() != STATE_BYTES && bytes.len() != LEGACY_STATE_BYTES {
             return None;
         }
@@ -5808,7 +5848,7 @@ impl Rsp {
             // Idle: power-on zero, or what a completed transfer leaves.
             (0, 0) if dma_len == 0 || dma_len & 0x000F_FFFF == 0xFF8 => DmaDir::Idle,
             (1 | 2, 1..) => {
-                let plan = Plan::new(mem_addr, dram_addr, dma_len, ram_len)?;
+                let plan = Plan::new(mem_addr, dram_addr, dma_len);
                 if remaining > plan.steps() {
                     return None;
                 }
@@ -5852,8 +5892,7 @@ impl Rsp {
                 if dma_dir != DmaDir::Idle
                     && pending_mem_addr == latch_mem_addr
                     && pending_dram_addr == latch_dram_addr
-                    && pending_len & !LEN_BITS == 0
-                    && Plan::new(pending_mem_addr, pending_dram_addr, pending_len, ram_len).is_some() =>
+                    && pending_len & !LEN_BITS == 0 =>
             {
                 if pdir == 1 {
                     DmaDir::ToRsp
@@ -7013,26 +7052,17 @@ mod tests {
     }
 
     #[test]
-    fn dma_out_of_range_or_while_full_is_refused_without_change() {
+    fn dma_while_full_or_read_only_is_refused_without_change() {
         let mut rsp = Rsp::new();
         let mut mi = 0;
         rsp.write_reg(SP_DRAM_ADDR, 0x1F8, 0x200, &mut mi).unwrap();
-        let before = rsp.clone();
-        assert_eq!(rsp.write_reg(SP_RD_LEN, 15, 0x200, &mut mi), Err(()));
-        // The last row of a strided transfer is the one past the end.
-        rsp.write_reg(SP_DRAM_ADDR, 0x100, 0x200, &mut mi).unwrap();
-        assert_eq!(rsp.write_reg(SP_RD_LEN, 7 | 1 << 12 | 0xF8 << 20, 0x200, &mut mi), Err(()));
-        rsp.write_reg(SP_DRAM_ADDR, 0x1F8, 0x200, &mut mi).unwrap();
-        assert_eq!(rsp, before);
         rsp.write_reg(SP_RD_LEN, 0, 0x200, &mut mi).unwrap(); // 8 bytes fit exactly
         assert_eq!(rsp.dma_remaining(), 2);
-        // Busy but not full: the status registers are still read-only, and an
-        // out-of-range transfer can't be queued either.
+        // Busy but not full: the status registers are still read-only.
         let busy = rsp.clone();
         for reg in [SP_DMA_FULL, SP_DMA_BUSY] {
             assert_eq!(rsp.write_reg(reg, 0, 0x200, &mut mi), Err(()));
         }
-        assert_eq!(rsp.write_reg(SP_WR_LEN, 15, 0x200, &mut mi), Err(()));
         assert_eq!(rsp, busy);
         rsp.write_reg(SP_DRAM_ADDR, 0, 0x200, &mut mi).unwrap();
         rsp.write_reg(SP_WR_LEN, 15, 0x200, &mut mi).unwrap();
@@ -7042,6 +7072,123 @@ mod tests {
             assert_eq!(rsp.write_reg(reg, 0, 0x200, &mut mi), Err(()));
         }
         assert_eq!(rsp, full);
+    }
+
+    #[test]
+    fn dma_past_ram_reads_zero_drops_writes_and_wraps_24bit() {
+        let mut ram = vec![0x5Au8; 0x200];
+        let mut rsp = Rsp::new();
+        let mut mi = 0;
+
+        // 1. Libdragon IPL3 pattern: DMA 4 KiB from unmapped RDRAM 0x0080_2000 -> IMEM 0x1000
+        //    to zero-fill IMEM. Must read zeros, touch no RDRAM, and update registers cleanly.
+        rsp.imem.fill(0xCC);
+        rsp.write_reg(SP_MEM_ADDR, 0x1000, ram.len(), &mut mi).unwrap();
+        rsp.write_reg(SP_DRAM_ADDR, 0x0080_2000, ram.len(), &mut mi).unwrap();
+        rsp.write_reg(SP_RD_LEN, 0x0FFF, ram.len(), &mut mi).unwrap();
+        assert_eq!(rsp.dma_dram_range(ram.len()), None);
+        // Checkpoint round-trip mid-flight on an out-of-RAM DMA must succeed.
+        let mid_bytes = rsp.to_bytes();
+        assert_eq!(Rsp::from_bytes(&mid_bytes, ram.len()), Some(rsp.clone()));
+        let mut written = None;
+        while rsp.dma_remaining() > 0 {
+            written = rsp.tick(&mut ram, &mut mi).unwrap().dram_written.or(written);
+        }
+        assert_eq!(written, None);
+        assert!(rsp.imem.iter().all(|&b| b == 0), "OOB SP DMA read fills IMEM with zeros");
+        assert!(ram.iter().all(|&b| b == 0x5A), "RDRAM untouched");
+        assert_eq!(rsp.peek_reg(SP_MEM_ADDR), Some(0x1000));
+        assert_eq!(rsp.peek_reg(SP_DRAM_ADDR), Some(0x0080_3000));
+        assert_eq!(rsp.peek_reg(SP_RD_LEN), Some(0xFF8));
+
+        // 2. Completely out-of-bounds ToDram write is dropped without modifying RDRAM.
+        rsp.dmem[0..16].fill(0xEE);
+        rsp.write_reg(SP_MEM_ADDR, 0x0000, ram.len(), &mut mi).unwrap();
+        rsp.write_reg(SP_DRAM_ADDR, 0x0080_0000, ram.len(), &mut mi).unwrap();
+        rsp.write_reg(SP_WR_LEN, 15, ram.len(), &mut mi).unwrap();
+        assert_eq!(rsp.dma_dram_range(ram.len()), None);
+        while rsp.dma_remaining() > 0 {
+            assert_eq!(rsp.tick(&mut ram, &mut mi).unwrap().dram_written, None);
+        }
+        assert!(ram.iter().all(|&b| b == 0x5A));
+
+        // 3. Partial-OOB strided ToRsp read: row 0 crosses ram.len() (8 in-RAM + 8 OOB),
+        //    row 1 is completely OOB.
+        ram[0x1F8..0x200].copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+        rsp.dmem[0..32].fill(0xFF);
+        rsp.write_reg(SP_MEM_ADDR, 0x0000, ram.len(), &mut mi).unwrap();
+        rsp.write_reg(SP_DRAM_ADDR, 0x01F8, ram.len(), &mut mi).unwrap();
+        rsp.write_reg(SP_RD_LEN, 15 | (1 << 12) | (8 << 20), ram.len(), &mut mi).unwrap();
+        assert_eq!(rsp.dma_dram_range(ram.len()), Some((0x1F8, 8)));
+        while rsp.dma_remaining() > 0 {
+            rsp.tick(&mut ram, &mut mi).unwrap();
+        }
+        assert_eq!(&rsp.dmem[0..8], &[1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(&rsp.dmem[8..32], &[0u8; 24]);
+
+        // 4. Partial-OOB ToDram write: writes in-bounds bytes, drops OOB bytes,
+        //    and clamps `dram_written` to installed RDRAM.
+        rsp.dmem[0..16].copy_from_slice(&[0x11; 16]);
+        rsp.write_reg(SP_MEM_ADDR, 0x0000, ram.len(), &mut mi).unwrap();
+        rsp.write_reg(SP_DRAM_ADDR, 0x01F8, ram.len(), &mut mi).unwrap();
+        rsp.write_reg(SP_WR_LEN, 15, ram.len(), &mut mi).unwrap();
+        let mut written = None;
+        while rsp.dma_remaining() > 0 {
+            written = rsp.tick(&mut ram, &mut mi).unwrap().dram_written.or(written);
+        }
+        assert_eq!(written, Some((0x1F8, 0x200)));
+        assert_eq!(&ram[0x1F8..0x200], &[0x11; 8]);
+
+        // 5. 24-bit SP_DRAM_ADDR wraparound at 0x0100_0000 -> 0x0000_0000.
+        ram[0..16].copy_from_slice(&[
+            0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0xA6, 0xA7,
+            0xB0, 0xB1, 0xB2, 0xB3, 0xB4, 0xB5, 0xB6, 0xB7,
+        ]);
+        rsp.dmem[0..32].fill(0x99);
+        rsp.write_reg(SP_MEM_ADDR, 0x0000, ram.len(), &mut mi).unwrap();
+        rsp.write_reg(SP_DRAM_ADDR, 0x00FF_FFF0, ram.len(), &mut mi).unwrap();
+        rsp.write_reg(SP_RD_LEN, 31, ram.len(), &mut mi).unwrap();
+        assert_eq!(rsp.dma_dram_range(ram.len()), Some((0, 16)));
+        while rsp.dma_remaining() > 0 {
+            rsp.tick(&mut ram, &mut mi).unwrap();
+        }
+        assert_eq!(&rsp.dmem[0..16], &[0u8; 16], "0x00FF_FFF0..0x0100_0000 reads as zero");
+        assert_eq!(&rsp.dmem[16..32], &ram[0..16], "wrapped 0x0000_0000..0x0000_0010 reads RAM");
+        assert_eq!(rsp.peek_reg(SP_DRAM_ADDR), Some(0x0000_0010));
+
+        // 6. 24-bit SP_DRAM_ADDR wraparound on ToDram write: drops 0x00FF_FFF0..0x0100_0000,
+        //    writes wrapped 0x0000_0000..0x0000_0010, and reports exact in-RAM `dram_written`.
+        ram[0..32].fill(0x33);
+        rsp.dmem[0..16].fill(0x77);
+        rsp.dmem[16..32].fill(0x88);
+        rsp.write_reg(SP_MEM_ADDR, 0x0000, ram.len(), &mut mi).unwrap();
+        rsp.write_reg(SP_DRAM_ADDR, 0x00FF_FFF0, ram.len(), &mut mi).unwrap();
+        rsp.write_reg(SP_WR_LEN, 31, ram.len(), &mut mi).unwrap();
+        let mut written = None;
+        while rsp.dma_remaining() > 0 {
+            written = rsp.tick(&mut ram, &mut mi).unwrap().dram_written.or(written);
+        }
+        assert_eq!(written, Some((0, 16)));
+        assert_eq!(&ram[0..16], &[0x88; 16]);
+        assert_eq!(&ram[16..32], &[0x33; 16]);
+        assert_eq!(rsp.peek_reg(SP_DRAM_ADDR), Some(0x0000_0010));
+
+        // 7. Queued OOB DMA behind an active OOB DMA completes and round-trips cleanly.
+        rsp.imem[0..16].fill(0xDD);
+        rsp.dmem[0..16].fill(0xEE);
+        rsp.write_reg(SP_MEM_ADDR, 0x1000, ram.len(), &mut mi).unwrap();
+        rsp.write_reg(SP_DRAM_ADDR, 0x0080_2000, ram.len(), &mut mi).unwrap();
+        rsp.write_reg(SP_RD_LEN, 15, ram.len(), &mut mi).unwrap();
+        rsp.write_reg(SP_MEM_ADDR, 0x0000, ram.len(), &mut mi).unwrap();
+        rsp.write_reg(SP_DRAM_ADDR, 0x0080_4000, ram.len(), &mut mi).unwrap();
+        rsp.write_reg(SP_RD_LEN, 15, ram.len(), &mut mi).unwrap();
+        assert_eq!(rsp.peek_reg(SP_DMA_FULL), Some(1));
+        assert_eq!(Rsp::from_bytes(&rsp.to_bytes(), ram.len()), Some(rsp.clone()));
+        while rsp.dma_remaining() > 0 {
+            assert_eq!(rsp.tick(&mut ram, &mut mi).unwrap().dram_written, None);
+        }
+        assert_eq!(&rsp.imem[0..16], &[0u8; 16]);
+        assert_eq!(&rsp.dmem[0..16], &[0u8; 16]);
     }
 
     /// CPU-side DMASPRD with no waiting.
@@ -7241,13 +7388,13 @@ mod tests {
             (q + 2, 0x900),       // queued from somewhere other than the latch
             (q + 3, 0x1008),
             (q + 4, 0x0070_000F), // pending skip low bits
-            (q + 4, 0xFF80_100F), // pending rows run past RAM (skip 0xFF8)
             (q + 5, 0),           // idle queue with leftover fields
             (q + 5, 3),           // unknown direction
         ] {
             assert!(Rsp::from_bytes(&word(i, v), 0x2000).is_none(), "word {i} = {v:#x}");
         }
-        assert!(Rsp::from_bytes(&bytes, 0x1010).is_none(), "queued DMA past RAM");
+        // A queued DMA whose range extends past installed RAM is valid hardware state.
+        assert!(Rsp::from_bytes(&bytes, 0x1010).is_some());
         // Queued with nothing active (the same queue behind a transfer loads).
         let mut idle = rsp.clone();
         idle.pending_mem_addr = idle.latch_mem_addr;
@@ -7287,11 +7434,18 @@ mod tests {
     fn status_pairs_apply_together_and_conflicts_refuse() {
         let mut rsp = Rsp::new();
         let mut mi = 0;
-        for bad in [CLR_HALT | SET_HALT, CLR_INTR | SET_INTR, clr_sig(7) | set_sig(7), 1 << 25, 1 << 31] {
+        for bad in [CLR_HALT | SET_HALT, CLR_INTR | SET_INTR, clr_sig(7) | set_sig(7)] {
             let before = rsp.clone();
             assert_eq!(rsp.write_reg(SP_STATUS, bad | SET_SSTEP, 0, &mut mi), Err(()));
             assert_eq!(rsp, before);
         }
+        // Upper reserved bits (25..31) are ignored on hardware (e.g. libdragon rspq command tags).
+        rsp.write_reg(SP_STATUS, (1 << 27) | (1 << 31) | SET_INTR | set_sig(2), 0, &mut mi).unwrap();
+        assert_eq!(mi, MI_SP);
+        assert_eq!(rsp.peek_reg(SP_STATUS), Some(HALT | SIG2));
+        rsp.write_reg(SP_STATUS, CLR_INTR | clr_sig(2), 0, &mut mi).unwrap();
+        assert_eq!(mi, 0);
+        assert_eq!(rsp.peek_reg(SP_STATUS), Some(HALT));
         rsp.write_reg(SP_STATUS, SET_INTR | SET_SSTEP | SET_INTBREAK | set_sig(0) | set_sig(7), 0, &mut mi).unwrap();
         assert_eq!(mi, MI_SP);
         assert_eq!(rsp.peek_reg(SP_STATUS), Some(HALT | SINGLE_STEP | INT_ON_BREAK | SIG0 | SIG7));
@@ -7926,7 +8080,7 @@ mod tests {
         rsp.write_reg(SP_RD_LEN, 0x7F, 0x200, &mut mi).unwrap(); // 128 bytes, 17 steps
         let good = rsp.to_bytes();
         assert!(Rsp::from_bytes(&good, 0x200).is_some());
-        assert!(Rsp::from_bytes(&good, 0x17F).is_none(), "in-flight DMA past RAM");
+        assert!(Rsp::from_bytes(&good, 0x17F).is_some(), "in-flight DMA past RAM is valid hardware state");
         assert!(Rsp::from_bytes(&good[1..], 0x200).is_none());
         let word = |i: usize, v: u32| {
             let mut b = good.clone();

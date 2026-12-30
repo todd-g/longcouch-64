@@ -19,6 +19,8 @@ pub const IE: u32 = 1 << 0;
 pub const EXL: u32 = 1 << 1;
 pub const ERL: u32 = 1 << 2;
 pub const KSU: u32 = 3 << 3;
+/// Kernel 64-bit addressing (enables XKPHYS direct physical mapping).
+pub const KX: u32 = 1 << 7;
 pub const BEV: u32 = 1 << 22;
 pub const RE: u32 = 1 << 25;
 /// FPU register mode: 1 = 32 x 64-bit FPRs (IPL3 default), 0 = 16 even-odd pairs.
