@@ -847,7 +847,9 @@ impl Machine {
                     return Ok(0);
                 };
                 let phys_start = phys_0 as usize;
-                if phys_start + 4 * len > self.ram.len() || self.rdp_guard_overlaps(phys_start, 4 * len) {
+                if !crate::in_ram(phys_start, 4 * len, self.ram.len())
+                    || self.rdp_guard_overlaps(phys_start, 4 * len)
+                {
                     return Ok(0);
                 }
                 let code_bytes = &self.ram[phys_start..phys_start + 4 * len];
@@ -891,7 +893,7 @@ impl Machine {
                 let read_word_at = |idx: usize| -> Option<u32> {
                     let va = pc_0.wrapping_add(4 * idx as u64);
                     let p = self.translate_readonly(va, 4)? as usize;
-                    if p + 4 > self.ram.len() || self.rdp_guard_overlaps(p, 4) {
+                    if !crate::in_ram(p, 4, self.ram.len()) || self.rdp_guard_overlaps(p, 4) {
                         return None;
                     }
                     Some(u32::from_be_bytes([

@@ -1126,6 +1126,9 @@ impl Cartridge {
             p if (PI_BSD_START..=PI_BSD_END).contains(&p) && p % 4 == 0 => {
                 u32::from(self.state.pi_bsd[((p - PI_BSD_START) / 4) as usize])
             }
+            // Unused PI register slots 0x34..=0x3C read as 0 here (hardware returns the
+            // PI bus latch for 0x34/0x38 and 0 for 0x3C; writes are ignored).
+            p if (PI_BSD_END + 4..PI_DRAM + 0x40).contains(&p) && p % 4 == 0 => 0,
             // Post-IPL3 initialized RDRAM Interface defaults (libultra osInitialize checks RI_SELECT).
             p if (RI_BASE..=RI_END).contains(&p) && p % 4 == 0 => match (p - RI_BASE) / 4 {
                 0 => 0x0e,        // RI_MODE
@@ -1233,6 +1236,7 @@ impl Cartridge {
                 let idx = ((p - PI_BSD_START) / 4) as usize;
                 self.state.pi_bsd[idx] = (value as u8) & PI_BSD_MASKS[idx];
             }
+            p if (PI_BSD_END + 4..PI_DRAM + 0x40).contains(&p) && p % 4 == 0 => {}
             RI_BASE..=RI_END if p % 4 == 0 => {} // RDRAM already initialized.
             RDRAM_REGS..RDRAM_REGS_END if p % 4 == 0 => {}
             p if (rdp::START..=rdp::TMEM).contains(&p) && p % 4 == 0 => {
