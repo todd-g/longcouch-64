@@ -689,8 +689,12 @@ impl Vr4300Jit {
         if safe_gen != 0
             && safe_gen == self.safe_map_fast_gen
             && (c_len | z_len) == 0
-            && (ai_lo & !7) >= self.safe_map_ai_lo
-            && (ai_lo.saturating_add(ai_len).saturating_add(7) & !7) <= self.safe_map_ai_hi
+            && if ai_len == 0 {
+                self.safe_map_ai_hi == 0
+            } else {
+                (ai_lo & !7) >= self.safe_map_ai_lo
+                    && (ai_lo.saturating_add(ai_len).saturating_add(7) & !7) <= self.safe_map_ai_hi
+            }
         {
             return;
         }
