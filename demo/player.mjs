@@ -3,8 +3,7 @@ import { controllerLayout, gate, playerPad } from './controls.mjs';
 
 const $ = id => document.getElementById(id);
 const bytes = text => Uint8Array.from(atob(text), c => c.charCodeAt(0));
-const gpuParam = new URLSearchParams(location.search).get('gpu');
-let wantGpu = gpuParam === '1' || gpuParam === 'true' || gpuParam === 'webgl2';
+let gpuAvailable = true;
 let wasm;
 let canvas = document.querySelector('canvas');
 let canvasKind = null;
@@ -83,16 +82,11 @@ function makeCanvas() {
   next.setAttribute('aria-label', canvas.getAttribute('aria-label') || 'Emulator video');
   return next;
 }
-function syncRendererUi() {
-  const active = Boolean(gpuRenderer);
-  $('renderer').textContent = active ? 'WebGL2 2x' : 'Software';
-  $('renderer').setAttribute('aria-pressed', String(active));
-}
-async function fallbackToSoftware(reason) {
+async function fallbackToSoftware() {
   if (!machine || !gpuRenderer || busy) return;
-  wantGpu = false;
+  gpuAvailable = false;
   busy = true;
-  $('load').disabled = $('change').disabled = $('renderer').disabled = true;
+  $('load').disabled = $('change').disabled = true;
   const wasPaused = paused;
   const savedFrame = machine.frame;
   let cp = null;
@@ -114,24 +108,21 @@ async function fallbackToSoftware(reason) {
     });
     if (cp) next.importCheckpointBytes(cp, savedFrame);
     machine = next;
-    syncRendererUi();
-    $('announcement').textContent = reason;
     pause(wasPaused || document.hidden);
   } catch (e) {
     pause(true);
     error(e);
   } finally {
     busy = false;
-    $('load').disabled = $('change').disabled = $('renderer').disabled = false;
+    $('load').disabled = $('change').disabled = false;
   }
 }
-async function load(file, { preserveState = false } = {}) {
+async function load(file) {
   if (busy) return;
   busy = true;
   $('error').hidden = true;
-  $('load').disabled = $('change').disabled = $('renderer').disabled = true;
+  $('load').disabled = $('change').disabled = true;
   $('status').textContent = 'Loading…';
-  const wasPaused = paused;
   let nextGpu = null;
   let swappedCanvas = false;
   const prevCanvas = canvas;
@@ -139,11 +130,9 @@ async function load(file, { preserveState = false } = {}) {
   try {
     const image = file ? await cartridge(file) : current;
     wasm ??= await WebAssembly.compile(bytes(CORE_BYTES));
-    const savedFrame = preserveState && machine ? machine.frame : 0;
-    const savedCp = preserveState && machine ? machine.exportCheckpointBytes() : null;
     let targetCanvas = canvas;
     let targetKind = '2d';
-    if (wantGpu) {
+    if (gpuAvailable) {
       if (canvasKind !== null) {
         targetCanvas = makeCanvas();
         prevCanvas.replaceWith(targetCanvas);
@@ -154,15 +143,14 @@ async function load(file, { preserveState = false } = {}) {
       if (nextGpu) {
         targetKind = 'webgl2';
       } else {
-        // Graceful fallback to Software RDP if WebGL2 is unavailable or shader init failed.
-        wantGpu = false;
+        // Silent fallback to Software RDP if WebGL2 is unavailable or shader init fails.
+        gpuAvailable = false;
         const swCanvas = makeCanvas();
         targetCanvas.replaceWith(swCanvas);
         targetCanvas = swCanvas;
         canvas = swCanvas;
         swappedCanvas = true;
         targetKind = '2d';
-        $('announcement').textContent = 'WebGL2 unavailable · Using Software RDP';
       }
     } else if (canvasKind === 'webgl2') {
       targetCanvas = makeCanvas();
@@ -177,7 +165,6 @@ async function load(file, { preserveState = false } = {}) {
       gameId: 'local', contentId: image.name, canvas: targetCanvas,
       ...(nextGpu ? { rdpGpuRenderer: nextGpu, rdpQualityTier: 0 } : {}),
     });
-    if (savedCp) next.importCheckpointBytes(savedCp, savedFrame);
     const oldGpu = gpuRenderer;
     machine?.close();
     oldGpu?.close({ loseContext: swappedCanvas });
@@ -189,16 +176,13 @@ async function load(file, { preserveState = false } = {}) {
       const boundGpu = nextGpu;
       targetCanvas.addEventListener('webglcontextlost', ev => {
         ev.preventDefault();
-        if (gpuRenderer === boundGpu) {
-          void fallbackToSoftware('WebGL2 context lost · Switched to Software');
-        }
+        if (gpuRenderer === boundGpu) void fallbackToSoftware();
       }, { once: true });
     }
-    syncRendererUi();
-    if (!preserveState) soundOff();
+    soundOff();
     $('welcome').hidden = true;
     $('change').hidden = $('pad').hidden = document.querySelector('nav').hidden = false;
-    pause(preserveState ? (wasPaused || document.hidden) : document.hidden);
+    pause(document.hidden);
     updateHint();
   } catch (e) {
     nextGpu?.close({ loseContext: true });
@@ -216,7 +200,7 @@ async function load(file, { preserveState = false } = {}) {
     if (!machine) $('status').textContent = 'Local player';
   } finally {
     busy = false;
-    $('load').disabled = $('change').disabled = $('renderer').disabled = false;
+    $('load').disabled = $('change').disabled = false;
   }
 }
 $('load').onclick = $('change').onclick = () => $('file').click();
@@ -239,11 +223,6 @@ async function cartridge(file) {
 }
 $('pause').onclick = () => pause(!paused);
 $('reset').onclick = () => load();
-$('renderer').onclick = () => {
-  if (!current || busy) return;
-  wantGpu = !gpuRenderer;
-  void load(undefined, { preserveState: true });
-};
 for (const button of document.querySelectorAll('button,summary')) button.addEventListener('click', e => {
   if (e.detail) button.blur();
 });
@@ -354,11 +333,7 @@ function tick(now) {
       }
     } catch (e) { pause(true); error(e); }
   }
-  if (machine && !busy) {
-    $('status').textContent =
-      (gpuRenderer ? 'Local ROM · WebGL2 · ' : 'Local ROM · ') +
-      (paused ? 'Paused' : 'Frame ' + machine.frame);
-  }
+  if (machine && !busy) $('status').textContent = 'Local ROM · ' + (paused ? 'Paused' : 'Frame ' + machine.frame);
   requestAnimationFrame(tick);
 }
 requestAnimationFrame(tick);
