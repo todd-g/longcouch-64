@@ -1295,3 +1295,58 @@ fn xkphys_ram_store_unaligned_bounds_and_self_modifying_spin_parity() {
         }
     }
 }
+
+#[test]
+fn pif_ram_2k_mirror_writes_and_dmtc0_epc_xkphys() {
+    // 1) Direct CPU store to a 2 KiB mirror of PIF RAM (`0xBFC0_0FC0..0xBFC0_1000`) writes
+    //    PIF RAM, runs the CIC-6105 challenge on control byte 0x02, and reads back through
+    //    canonical PIF RAM (`0xBFC0_07C0`), while `0xBFC0_0800` (locked PIF ROM mirror) drops.
+    // 2) DMTC0 writing a 64-bit XKPHYS address to EPC and ErrorEPC preserves all 64 bits
+    //    so ERET returns directly into XKPHYS (with Status.KX=1), while MTC0 sign-extends 32 bits.
+    let dmtc0 = |rt: u32, rd: u32| (16 << 26) | (5 << 21) | (rt << 16) | (rd << 11);
+    let dmfc0 = |rt: u32, rd: u32| (16 << 26) | (1 << 21) | (rt << 16) | (rd << 11);
+    let eret = 0x4200_0018u32;
+
+    let code = vec![
+        // Write 0x1234_5678 to PIF RAM via 2 KiB mirror 0xBFC0_0FC0, read back via 0xBFC0_07C0.
+        lui(T0, 0xBFC0),
+        lui(T1, 0x1234),
+        ori(T1, T1, 0x5678),
+        sw(T1, 0x0FC0, T0),
+        lw(S0, 0x07C0, T0),
+        // Write to locked PIF ROM mirror 0xBFC0_0800 (must drop cleanly, not fault).
+        sw(T1, 0x0800, T0),
+        // Enable KX (bit 7), clear ERL (bit 2), set EXL (bit 1) so ERET jumps to EPC.
+        ori(T2, ZERO, 0x0082),
+        mtc0(T2, 12),
+        // Build 64-bit XKPHYS target 0x9000_0000_0000_2000 in T3.
+        lui(T3, 0x9000),
+        dsll32(T3, T3, 0),
+        ori(T3, T3, 0x2000),
+        // Place `ori S2, ZERO, 0x5A5A; beq ZERO, ZERO, -1; nop` at RDRAM 0x2000.
+        lui(T4, 0x8000),
+        lui(T5, (ori(S2, ZERO, 0x5A5A) >> 16) as u16),
+        ori(T5, T5, ori(S2, ZERO, 0x5A5A) as u16),
+        sw(T5, 0x2000, T4),
+        lui(T5, (beq(ZERO, ZERO, -1) >> 16) as u16),
+        ori(T5, T5, beq(ZERO, ZERO, -1) as u16),
+        sw(T5, 0x2004, T4),
+        sw(ZERO, 0x2008, T4),
+        // DMTC0 ErrorEPC = T3, DMFC0 back into S1 to verify 64-bit ErrorEPC preservation.
+        dmtc0(T3, 30),
+        dmfc0(S1, 30),
+        // DMTC0 EPC = T3, then ERET directly into XKPHYS 0x9000_0000_0000_2000.
+        dmtc0(T3, 14),
+        eret,
+        NOP,
+    ];
+    let rom = image(&code);
+    let mut m = cartridge::load(&rom, 4).unwrap();
+    for _ in 0..32 {
+        m.step().unwrap();
+    }
+    assert_eq!(m.cpu().gpr[S0 as usize] as u32, 0x1234_5678);
+    assert_eq!(m.cpu().gpr[S1 as usize], 0x9000_0000_0000_2000);
+    assert_eq!(m.cpu().gpr[S2 as usize], 0x5A5A);
+    assert_eq!(m.cpu().pc, 0x9000_0000_0000_2004);
+}

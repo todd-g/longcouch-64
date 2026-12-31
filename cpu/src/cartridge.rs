@@ -221,22 +221,42 @@ pub fn tv_type(rom: &[u8]) -> u32 {
     }
 }
 
-/// Games whose save chip is the 16 Kbit EEPROM, by the header game code
-/// (bytes 0x3C..0x3E). Every other real cartridge gets the 4 Kbit chip.
-const EEPROM_16K: [[u8; 2]; 9] = [
-    *b"B7", // Banjo-Tooie
-    *b"FU", // Conker's Bad Fur Day
-    *b"DO", // Donkey Kong 64
-    *b"EP", // Star Wars Episode I: Racer
-    *b"MX", // Excitebike 64
-    *b"MV", // Mario Party 3
-    *b"M8", // Mario Tennis
-    *b"PD", // Perfect Dark
-    *b"YS", // Yoshi's Story
+/// Commercial cartridges known to use the 16 Kbit EEPROM, by 3-byte header
+/// game ID (`rom[0x3B..0x3E]`, verified against N64brew / retail cart PCBs).
+const EEPROM_16K: [[u8; 3]; 15] = [
+    *b"NB7", // Banjo-Tooie
+    *b"NFU", // Conker's Bad Fur Day
+    *b"NCW", // Cruis'n World
+    *b"NDO", // Donkey Kong 64
+    *b"NMX", // Excitebike 64
+    *b"NPG", // Hey You, Pikachu! / Pikachu Genki Dechu
+    *b"NNB", // Kobe Bryant in NBA Courtside
+    *b"NMV", // Mario Party 3
+    *b"NM8", // Mario Tennis
+    *b"NEV", // Neon Genesis Evangelion
+    *b"NPD", // Perfect Dark
+    *b"CPS", // Pocket Monsters Stadium (Japan)
+    *b"NNA", // Star Wars Episode I: Battle for Naboo
+    *b"NEP", // Star Wars Episode I: Racer
+    *b"NYS", // Yoshi's Story
 ];
 
+/// Detect the Joybus channel-4 EEPROM chip from the ROM header:
+/// - N64brew Advanced Homebrew ROM Header (`rom[0x3C..0x3E] == b"ED"`, nibble `rom[0x3F] >> 4`:
+///   1 = 4 Kbit, 2 = 16 Kbit, other save types = None)
+/// - Known commercial 16 Kbit 3-byte game IDs at `rom[0x3B..0x3E]`
+/// - Default 4 Kbit EEPROM for other non-FlashRAM real cartridges.
 pub fn eeprom_kind(rom: &[u8]) -> EepromKind {
-    match rom.get(0x3C..0x3E) {
+    if rom.get(0x3C..0x3E) == Some(b"ED") {
+        if let Some(&cfg) = rom.get(0x3F) {
+            return match cfg >> 4 {
+                1 => EepromKind::Eeprom4K,
+                2 => EepromKind::Eeprom16K,
+                _ => EepromKind::None,
+            };
+        }
+    }
+    match rom.get(0x3B..0x3E) {
         Some(code) if EEPROM_16K.iter().any(|c| c == code) => EepromKind::Eeprom16K,
         _ => EepromKind::Eeprom4K,
     }
@@ -338,7 +358,7 @@ pub fn load(bytes: &[u8], ram_mib: u32) -> Result<Machine, LoadError> {
         state: CartState::default(),
         rsp: Box::new(rsp::Rsp::new()),
         fpu: fpu::Fpu::new(),
-        audio: Box::new(ai::Audio::default()),
+        audio: Box::new(ai::Audio::new(ai::vi_clock_for_tv(tv))),
         tlb: Box::new(tlb::Tlb::new()),
         rdp: Box::new(rdp::RdpState::new()),
         rdp_queue: Box::new(rdp::RdpHostQueue::new()),
@@ -1789,6 +1809,24 @@ mod tests {
             Some(0x0000_3F3F)
         );
         assert_eq!(eeprom_kind(&real_rom(b"NPDE")), EepromKind::Eeprom16K);
+        assert_eq!(eeprom_kind(&real_rom(b"NCWE")), EepromKind::Eeprom16K);
+        assert_eq!(eeprom_kind(&real_rom(b"NNBE")), EepromKind::Eeprom16K);
+        assert_eq!(eeprom_kind(&real_rom(b"NNAE")), EepromKind::Eeprom16K);
+        assert_eq!(eeprom_kind(&real_rom(b"NPGE")), EepromKind::Eeprom16K);
+        assert_eq!(eeprom_kind(&real_rom(b"NEVJ")), EepromKind::Eeprom16K);
+        assert_eq!(eeprom_kind(&real_rom(b"CPSJ")), EepromKind::Eeprom16K);
+        // N64brew Advanced Homebrew ROM Header ("ED" + save nibble at 0x3F).
+        for (cfg, want) in [
+            (0x00u8, EepromKind::None),
+            (0x10u8, EepromKind::Eeprom4K),
+            (0x20u8, EepromKind::Eeprom16K),
+            (0x30u8, EepromKind::None),
+            (0x50u8, EepromKind::None),
+        ] {
+            let mut hb = real_rom(b"NEDE");
+            hb[0x3F] = cfg;
+            assert_eq!(eeprom_kind(&hb), want, "homebrew cfg {cfg:#x}");
+        }
         assert_eq!(tv_type(&real_rom(b"NXXE")), 1);
         assert_eq!(tv_type(&real_rom(b"NXXB")), 2);
     }

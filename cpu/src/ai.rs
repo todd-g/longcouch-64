@@ -23,9 +23,22 @@ pub const STATUS_BUSY: u32 = 1 << 30;
 pub const STATUS_DMA_ENABLE: u32 = 1 << 25;
 pub const STATUS_FULL_LOW: u32 = 1 << 0;
 
-// @ref LLP 0005#d3 [implements] — sound speed assumes a North American console
-/// NTSC VI master clock used by N64 hardware to derive the AI DAC rate.
+// @ref LLP 0005#d3 [implements] — TV-region VI master clocks (NTSC, PAL, MPAL)
+/// PAL VI master clock (`osTvType == 0`) used by N64 hardware to derive the AI DAC rate.
+pub const PAL_VI_CLOCK: u32 = 49_656_530;
+/// NTSC VI master clock (`osTvType == 1`) used by N64 hardware to derive the AI DAC rate.
 pub const NTSC_VI_CLOCK: u32 = 48_681_812;
+/// MPAL VI master clock (`osTvType == 2`) used by N64 hardware to derive the AI DAC rate.
+pub const MPAL_VI_CLOCK: u32 = 48_628_316;
+
+/// Hardware VI master clock in Hz for `osTvType` (`0` PAL, `1` NTSC, `2` MPAL).
+pub const fn vi_clock_for_tv(tv_type: u32) -> u32 {
+    match tv_type {
+        0 => PAL_VI_CLOCK,
+        2 => MPAL_VI_CLOCK,
+        _ => NTSC_VI_CLOCK,
+    }
+}
 
 /// Hardware masks.
 const DRAM_MASK: u32 = 0x00FF_FFF8;
@@ -68,14 +81,20 @@ impl AiState {
         self.dacrate + 1
     }
 
-    /// Output sample rate in Hz (`NTSC_VI_CLOCK / (dacrate + 1)`), or 0 when unconfigured.
+    /// Output sample rate in Hz for the given hardware VI clock, or 0 when unconfigured.
     #[inline]
-    pub fn sample_rate(&self) -> u32 {
+    pub fn sample_rate_for_clock(&self, vi_clock: u32) -> u32 {
         if self.dacrate == 0 {
             0
         } else {
-            NTSC_VI_CLOCK / (self.dacrate + 1)
+            vi_clock / (self.dacrate + 1)
         }
+    }
+
+    /// Output sample rate in Hz (`NTSC_VI_CLOCK / (dacrate + 1)`), or 0 when unconfigured.
+    #[inline]
+    pub fn sample_rate(&self) -> u32 {
+        self.sample_rate_for_clock(NTSC_VI_CLOCK)
     }
 
     #[inline]
@@ -208,24 +227,46 @@ impl AiState {
 
 /// Complete AI device: checkpointed hardware state plus transient PCM output
 /// buffer produced during the current host frame (cleared on restore and at the
-/// start of each `step_frame`).
-#[derive(Clone, Debug, Default)]
+/// start of each `step_frame`). `vi_clock` is fixed by the loaded ROM's TV region.
+#[derive(Clone, Debug)]
 pub struct Audio {
     pub state: AiState,
     /// Interleaved 16-bit signed stereo PCM `[L0, R0, L1, R1, ...]`.
     pub pcm: Vec<i16>,
     /// Sample rate in Hz of the buffered PCM samples.
     pub pcm_rate: u32,
+    /// Master VI clock in Hz for this console/ROM (`PAL_VI_CLOCK`, `NTSC_VI_CLOCK`, or `MPAL_VI_CLOCK`).
+    pub vi_clock: u32,
+}
+
+impl Default for Audio {
+    fn default() -> Self {
+        Self::new(NTSC_VI_CLOCK)
+    }
 }
 
 impl Audio {
+    pub fn new(vi_clock: u32) -> Self {
+        Self {
+            state: AiState::default(),
+            pcm: Vec::new(),
+            pcm_rate: 0,
+            vi_clock,
+        }
+    }
+
     pub fn decodes(phys: u32) -> bool {
         (AI_BASE..AI_END).contains(&phys)
     }
 
+    #[inline]
+    pub fn sample_rate(&self) -> u32 {
+        self.state.sample_rate_for_clock(self.vi_clock)
+    }
+
     pub fn clear_output(&mut self) {
         self.pcm.clear();
-        self.pcm_rate = self.state.sample_rate();
+        self.pcm_rate = self.sample_rate();
     }
 
     /// Side-effect-free host register readback.
@@ -301,7 +342,7 @@ impl Audio {
                     // MI_AI when a FIFO slot *starts* (or finishes on refill).
                     // Raising on completion matches DMA-busy polling loops cleanly.
                     self.state.phase = 0;
-                    self.pcm_rate = self.state.sample_rate();
+                    self.pcm_rate = self.sample_rate();
                 }
                 Ok(())
             }
@@ -318,7 +359,7 @@ impl Audio {
                 if self.state.phase >= self.state.step_period() {
                     self.state.phase = 0;
                 }
-                self.pcm_rate = self.state.sample_rate();
+                self.pcm_rate = self.sample_rate();
                 Ok(())
             }
             AI_BITRATE => {
@@ -351,7 +392,7 @@ impl Audio {
         let mut samples = total / period;
         self.state.phase = (total % period) as u32;
         let before_mi = *mi_interrupt;
-        let rate = self.state.sample_rate();
+        let rate = self.sample_rate();
 
         while samples > 0 && self.state.fifo_count > 0 {
             let entry = &mut self.state.fifo[0];
@@ -496,5 +537,24 @@ mod tests {
         let stereo_frames = ai.pcm.len() / 2;
         assert_eq!(stereo_frames, 813_722 / 2208);
         assert!((368..=369).contains(&stereo_frames));
+    }
+
+    #[test]
+    fn pal_and_mpal_vi_clocks_report_accurate_sample_rates() {
+        assert_eq!(vi_clock_for_tv(0), PAL_VI_CLOCK);
+        assert_eq!(vi_clock_for_tv(1), NTSC_VI_CLOCK);
+        assert_eq!(vi_clock_for_tv(2), MPAL_VI_CLOCK);
+        let ram = vec![0u8; 4096];
+        let mut pal = Audio::new(PAL_VI_CLOCK);
+        let mut mi = 0u32;
+        pal.write(AI_CONTROL, 1, ram.len(), &mut mi).unwrap();
+        // PAL 32 kHz: dacrate = 49_656_530 / 32000 - 1 = 1551 -> 31,995 Hz.
+        pal.write(AI_DACRATE, 1551, ram.len(), &mut mi).unwrap();
+        pal.write(AI_DRAM_ADDR, 0, ram.len(), &mut mi).unwrap();
+        pal.write(AI_LEN, 3072, ram.len(), &mut mi).unwrap();
+        assert_eq!(pal.pcm_rate, PAL_VI_CLOCK / 1552);
+        // PAL VI frame: 313 lines * 3178 = 994,714 VI clocks (~50 Hz) -> 640 stereo pairs.
+        pal.advance(994_714, &ram, &mut mi);
+        assert_eq!(pal.pcm.len() / 2, 994_714 / 1552);
     }
 }

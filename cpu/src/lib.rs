@@ -5395,10 +5395,10 @@ impl Machine {
                 wb_val = v;
             }
             (4, _) | (5, _) if word & 0x7FF == 0 && (rs == 4 || self.cartridge.is_some()) => {
-                if Cop0::writable(reg, t) {
-                    sys_op = Some(SysOp::Write(reg, t));
+                let val = if rs == 4 { sext32(t) } else { t };
+                if Cop0::writable(reg, val) {
+                    sys_op = Some(SysOp::Write(reg, val));
                 } else if let Some(cart) = &mut self.cartridge {
-                    let val = if rs == 4 { sext32(t) } else { t };
                     if !cart.tlb.write_reg(reg, val) {
                         return Err(unimpl.into());
                     }
@@ -5638,7 +5638,13 @@ impl Machine {
                     }
                     drive_ip2(v, self.system.as_mut().unwrap());
                 }
-            } else if p == rsp::SP_SEMAPHORE && size == 4 {
+            } else if (p == rsp::SP_SEMAPHORE && size == 4)
+                || ((flashram::BASE..flashram::END).contains(&p)
+                    && self
+                        .cartridge
+                        .as_ref()
+                        .is_some_and(|c| c.flash.is_present()))
+            {
                 let v = self.video.as_ref().unwrap();
                 return self
                     .cartridge
@@ -5744,7 +5750,7 @@ impl Machine {
             if let Some(device) = &mut self.cartridge {
                 let phys = p as u32;
                 if let Some(serial) = self.serial.as_mut() {
-                    if (si::PIF_RAM..si::PIF_RAM + 64).contains(&phys) {
+                    if (si::PIF_START..si::PIF_END).contains(&phys) && (phys & 0x7FF) >= 0x7C0 {
                         if serial
                             .dma_dram_range()
                             .is_some_and(|(a, l)| device.rdp_queue.overlaps(a, l))

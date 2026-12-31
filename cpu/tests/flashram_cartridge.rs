@@ -224,3 +224,57 @@ fn flashram_checkpoint_rejects_tampering() {
     assert_eq!(m.restore_checkpoint(&bad), Err(RestoreError::Cop0));
     assert_eq!(m.digest(), before);
 }
+
+#[test]
+fn guest_cpu_flashram_reads_update_status_latch_and_open_bus() {
+    // Verify guest CPU loads from FlashRAM execute `read_cpu` side effects rather than
+    // side-effect-free `peek_cpu`:
+    // 1. In Status mode after ProgramPage, the first `lw` consumes the stale upper halfword
+    //    (0x0000 initial latch) and clears `status_stale`; the second `lw` sees
+    //    `(status << 16) | status`.
+    // 2. Reading Status mode with address bit 17 set (`0xA802_0000`) latches open bus, so a
+    //    subsequent read at `0xA800_0000` returns PI open bus until a new CIR command clears it.
+    let prog = vec![
+        lui(2, 0xA800), // Flash BASE
+        lui(3, 0xA801), // Flash CIR
+        lui(4, 0xA802), // Status open-bus trigger (offset bit 17)
+        // Issue ProgramPage 0 (0xA500_0000): enters Status mode with status_stale = true,
+        // busy status = 0x0D (programBusy | eraseOk | programOk).
+        lui(6, 0xA500),
+        sw(6, 0, 3),
+        // First CPU read consumes stale halfword (0x0000 initial stale_value) in upper 16 bits,
+        // live status (0x000D) in lower 16 bits, and clears status_stale.
+        lw(10, 0, 2),
+        // Second CPU read must see live status in BOTH halfwords (0x000D_000D).
+        lw(11, 0, 2),
+        // Wait for program completion, then read ready status (0x008C_008C).
+        ori(7, 0, (PROGRAM_STEPS + 4) as u16),
+        addi(7, 7, -1),
+        bne(7, 0, -2),
+        NOP,
+        lw(12, 0, 2),
+        // Read Status mode at offset 0x2_0000 -> triggers open_bus latch (returns open bus 0x0000_0000).
+        lw(13, 0, 4),
+        // Subsequent read at offset 0x0004 stays in open bus (0x0004_0004) instead of status.
+        lw(14, 4, 2),
+        // Silicon ID command (0xE100_0000) clears open_bus; CPU read sees 0x1111_8001.
+        lui(6, 0xE100),
+        sw(6, 0, 3),
+        lw(15, 0, 2),
+    ];
+    let rom = flash_image(&prog, false);
+    let mut m = cartridge::load(&rom, 4).unwrap();
+    let end_pc = 0xFFFF_FFFF_8000_1000u64 + (prog.len() as u64) * 4;
+    let mut steps = 0;
+    while m.cpu().pc != end_pc {
+        m.step().unwrap();
+        steps += 1;
+        assert!(steps < 500, "loop did not finish");
+    }
+    assert_eq!(m.cpu().gpr[10] as u32, 0x0000_000D);
+    assert_eq!(m.cpu().gpr[11] as u32, 0x000D_000D);
+    assert_eq!(m.cpu().gpr[12] as u32, 0x008C_008C);
+    assert_eq!(m.cpu().gpr[13] as u32, 0x0000_0000);
+    assert_eq!(m.cpu().gpr[14] as u32, 0x0004_0004);
+    assert_eq!(m.cpu().gpr[15] as u32, 0x1111_8001);
+}

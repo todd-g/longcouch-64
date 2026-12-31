@@ -344,17 +344,18 @@ impl Serial {
         self.packet[0x24..0x28].copy_from_slice(&[0x00, 0x00, seed, 0x3F]);
     }
 
-    /// Direct CPU store to PIF RAM (cartridge machines). `None` outside PIF
-    /// RAM. The caller completes a pending SI transfer first, as for loads.
+    /// Direct CPU store to PIF RAM (cartridge machines, including 2 KiB mirrors
+    /// across `PIF_START..PIF_END`, matching [`Serial::pif_read`]). `None` outside
+    /// PIF RAM. The caller completes a pending SI transfer first, as for loads.
     /// A store to the control byte acts on it: the CIC-6105 challenge runs,
     /// boot and checksum bits are acknowledged, and bit 0 arms a Joybus run
     /// for the next PIF_RD64B.
     pub(crate) fn pif_write(&mut self, p: u32, size: u32, value: u64) -> Option<Result<(), ()>> {
-        let start = p.checked_sub(PIF_RAM)? as usize;
-        let n = size as usize;
-        if start >= 64 {
+        if !(PIF_START..PIF_END).contains(&p) {
             return None;
         }
+        let start = ((p & 0x7FF) as usize).checked_sub(0x7C0)?;
+        let n = size as usize;
         if !matches!(n, 1 | 2 | 4 | 8) || start + n > 64 || self.remaining != 0 {
             return Some(Err(()));
         }
@@ -821,6 +822,10 @@ mod tests {
         assert_eq!(s.packet[60..64], [0; 4]);
         assert_eq!(s.pif_write(PIF_RAM + 64, 4, 0), None);
         assert_eq!(s.pif_write(PIF_RAM + 62, 4, 0), Some(Err(())));
+        // 2 KiB mirror of PIF RAM writes through identically to PIF_RAM.
+        assert_eq!(s.pif_write(PIF_RAM + 0x800, 4, 0xDEAD_BEEF), Some(Ok(())));
+        assert_eq!(s.pif_read(PIF_RAM, 4), Some(0xDEAD_BEEF));
+        assert_eq!(s.pif_read(PIF_RAM + 0x800, 4), Some(0xDEAD_BEEF));
     }
 
     #[test]

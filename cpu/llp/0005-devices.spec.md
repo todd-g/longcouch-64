@@ -4,17 +4,17 @@
 
 [Cartridge startup](../src/cartridge.rs) initializes machine state without distributing console firmware. Check the selected memory size and boot variant. Unused PI register slots `0x0460_0034..=0x0460_003C` read as zero and ignore writes. Use original instruction fixtures in shared tests. The standalone player waits for a local ROM before it compiles Wasm or starts a machine. Test games belong in the harness.
 
-Aligned 1, 2, 4 and 8-byte CPU stores to read-only cartridge ROM (`0x1000_0000..0x1FC0_0000`) drop without faulting and leave ROM bytes unchanged, matching RDRAM-to-ROM PI DMA. PI DMA from unmapped PI Domain 1 Address 3 (`0x1FD0_0000..0x8000_0000`) fills RDRAM with PI open bus and marks dirty pages. DMA writes there drop. Partial stores (SWL, SWR, SDL and SDR) still fault outside RAM. The model omits the transient PI write latch and IO_BUSY timing. Unmapped stores outside ROM, SRAM, FlashRAM and locked PIF ROM still fault explicitly.
+Aligned 1, 2, 4 and 8-byte CPU stores to read-only cartridge ROM (`0x1000_0000..0x1FC0_0000`) drop without faulting and leave ROM bytes unchanged, matching RDRAM-to-ROM PI DMA. PI DMA from unmapped PI Domain 1 Address 3 (`0x1FD0_0000..0x8000_0000`) fills RDRAM with PI open bus and marks dirty pages. DMA writes there drop. Partial stores (SWL, SWR, SDL and SDR) still fault outside RAM. The model omits the transient PI write latch and IO_BUSY timing. Unmapped stores outside ROM, SRAM, FlashRAM and locked PIF ROM still fault explicitly. Guest CPU reads from cartridge FlashRAM (`0x0800_0000..0x1000_0000`) execute hardware status-latch and open-bus side effects, while host peeks remain side-effect-free. EEPROM detection honors the N64brew Advanced Homebrew ROM Header (`"ED"` + save nibble) alongside the commercial 16 Kbit table.
 
 ### D2
 
 Test all four controller ports independently through [SI](../src/si.rs). Check neutral, press, release and both signs of a stick. Verify the guest sees the right port after restore.
 
-Cartridge SI DMA transfers that invoke PIF command handling (`PIF_WR64B` with a non-zero control byte or Joybus `PIF_RD64B`) complete after `CART_DMA_STEPS` (`1152`) emulated steps to allow guest OS threads to yield before the SI interrupt fires. Non-cartridge machines and raw non-Joybus transfers keep `DMA_STEPS` (`32`). This fixed delay approximates device latency. A saved read no longer records whether it was raw, so restore accepts either cartridge read duration. A pending write retains its control byte and has a mode-specific bound.
+Cartridge SI DMA transfers that invoke PIF command handling (`PIF_WR64B` with a non-zero control byte or Joybus `PIF_RD64B`) complete after `CART_DMA_STEPS` (`1152`) emulated steps to allow guest OS threads to yield before the SI interrupt fires. Non-cartridge machines and raw non-Joybus transfers keep `DMA_STEPS` (`32`). This fixed delay approximates device latency. A saved read no longer records whether it was raw, so restore accepts either cartridge read duration. A pending write retains its control byte and has a mode-specific bound. Direct CPU loads and stores to PIF RAM both decode the 2 KiB mirrors across `0x1FC0_0000..0x1FD0_0000` (`(p & 0x7FF) >= 0x7C0`) and serialize any pending SI DMA.
 
 ### D3
 
-[Audio timing](../src/ai.rs) assumes the North American console clock. Host playback rate and muting must leave the emulated DMA schedule unchanged. Check FIFO completion and interrupts separately from listening tests.
+[Audio timing](../src/ai.rs) derives the reported PCM sample rate from the cartridge TV region's hardware VI master clock (`49_656_530 Hz` PAL, `48_681_812 Hz` NTSC, `48_628_316 Hz` MPAL; default NTSC without a PAL/MPAL header). Because both VI scanlines and AI sample periods (`dacrate + 1`) clock in VI master ticks, the checkpointed DMA schedule and V14 state layout remain unchanged across regions. Host playback rate and muting must leave the emulated DMA schedule unchanged. Check FIFO completion and interrupts separately from listening tests.
 
 ### D4
 
