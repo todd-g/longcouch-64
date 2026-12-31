@@ -115,7 +115,7 @@ function makeMockCanvas() {
     ) => {
       ops.push({ op: 'texSubImage2D', args: [gl._activeTex, y, w, h] });
       if (gl._activeTex === 0x84c0 && src instanceof Int32Array) {
-        primUploads.push({ y, h, data: src.slice(srcOffset, srcOffset + h * 64) });
+        primUploads.push({ y, h, data: src.slice(srcOffset, srcOffset + h * 60) });
       } else if (gl._activeTex === 0x84c2 && src instanceof Uint16Array) {
         tmemUploads.push({ y, h, data: src.slice(srcOffset, srcOffset + h * 2048) });
       }
@@ -170,7 +170,10 @@ function makeMockCanvas() {
     disable: (cap: number) => {
       if (cap === 0x0b71) ops.push({ op: 'disableDepth', args: [] });
     },
-    depthFunc: () => {},
+    depthFunc: (fn: number) => { ops.push({ op: 'depthFunc', args: [fn] }); },
+    invalidateFramebuffer: (target: number, attachments: number[]) => {
+      ops.push({ op: 'invalidateFramebuffer', args: [target, ...attachments] });
+    },
     depthMask: (flag: boolean) => {
       ops.push({ op: 'depthMask', args: [flag] });
     },
@@ -422,8 +425,8 @@ test('WebGL2 renderer derives noise seed from deterministic rdpPrims (invariant 
   rSep.executeBatch(b2, 0x300000, 0, false, 320, 240);
   rSep.flush!();
   assert.equal(mSep.primUploads.length, 2);
-  const sepSeed1 = mSep.primUploads[0].data[62];
-  const sepSeed2 = mSep.primUploads[1].data[62];
+  const sepSeed1 = mSep.primUploads[0].data[34];
+  const sepSeed2 = mSep.primUploads[1].data[34];
 
   // Run 2: coalesced into one flush (b2 sits at staging slot v_prim = 1)
   const mCoal = makeMockCanvas();
@@ -433,8 +436,8 @@ test('WebGL2 renderer derives noise seed from deterministic rdpPrims (invariant 
   rCoal.executeBatch(b2, 0x300000, 0, false, 320, 240);
   rCoal.flush!();
   assert.equal(mCoal.primUploads.length, 1);
-  const coalSeed1 = mCoal.primUploads[0].data[62];
-  const coalSeed2 = mCoal.primUploads[0].data[64 + 62];
+  const coalSeed1 = mCoal.primUploads[0].data[34];
+  const coalSeed2 = mCoal.primUploads[0].data[60 + 34];
 
   assert.equal(sepSeed1, 42);
   assert.equal(sepSeed2, 43);
@@ -594,7 +597,7 @@ test('WebGL2 renderer LUT usageFlags matches reference combiner/blender analysis
   assert.equal(mock.primUploads.length, 1);
   const data = mock.primUploads[0].data;
   for (let i = 0; i < expected.length; i++) {
-    const actual = data[i * 64 + 11] & 0xff;
+    const actual = data[i * 60 + 11] & 0xff;
     assert.equal(actual, expected[i], `usageFlags mismatch at case ${i}`);
   }
   r.close();
@@ -649,9 +652,9 @@ test('WebGL2 renderer handles even and odd PKT_TMEM_PATCH offsets and subline kn
   for (let k = 0; k < evenVals.length; k++) {
     assert.equal(tmem[10 + k], evenVals[k], `even patch mismatch at offset ${10 + k}`);
   }
-  // Upper band [10..20) + knee [20..21) + lower band [21..30) = 3 indexed quads = 12 vertices = 48 floats.
+  // Upper band [10..20) + knee [20..21) + lower band [21..30) = 3 indexed quads = 12 vertices = 36 floats.
   assert.equal(mock.vertUploads.length, 1);
-  assert.equal(mock.vertUploads[0].data.length, 48);
+  assert.equal(mock.vertUploads[0].data.length, 36);
   r.close();
 });
 
@@ -724,7 +727,7 @@ test('WebGL2 renderer rejects misaligned views and stops cleanly on truncated IN
   assert.equal(mock.primUploads.length, 1);
   // Prim 0 is the 1-cycle textured triangle (cycleMode=0), prim 1 is the FILL-mode triangle (cycleMode=3).
   assert.equal((mock.primUploads[0].data[0] >>> 20) & 3, 0, 'cycleMode must remain 0 before setFillCycle');
-  assert.equal(mock.primUploads[0].data[64 + 57] >>> 0, 0x11223344, 'fill register must remain unmutated');
+  assert.equal(mock.primUploads[0].data[60 + 57] >>> 0, 0x11223344, 'fill register must remain unmutated');
   assert.equal(mock.tmemUploads.length, 1);
   assert.equal(mock.tmemUploads[0].data[0], 0x5555, 'TMEM[0] must remain unmutated');
   assert.equal(mock.tmemUploads[0].data[3], 0x5555, 'TMEM[3] must remain unmutated');
@@ -1366,8 +1369,8 @@ test('WebGL2 renderer deduplicates identical TMEM rows (with exact memcmp safety
   // 3 unique TMEM states (texA, texB, texACollide) across 6 textured draws!
   assert.equal(mock.tmemUploads[0].h, 3, 'duplicate texA must reuse TMEM row while unsampled-offset diff allocates new row');
   const p = mock.primUploads[0].data;
-  const tmemRowOf = (i: number) => (p[i * 64 + 9] >>> 16) & 0x3ff;
-  const tileRowOf = (i: number) => p[i * 64 + 10];
+  const tmemRowOf = (i: number) => (p[i * 60 + 9] >>> 16) & 0x3ff;
+  const tileRowOf = (i: number) => p[i * 60 + 10];
   assert.equal(tmemRowOf(0), 0);
   assert.equal(tmemRowOf(1), 1);
   assert.equal(tmemRowOf(2), 0, 'reloaded identical texA must reuse row 0');
@@ -1402,7 +1405,7 @@ test('WebGL2 renderer merges integer-aligned knees and packs short straddling tr
     ];
   };
 
-  // 1) Integer-aligned knee ym = 20*4 (split=0): upper [10..20) + merged lower [20..30) = 2 quads (8 verts = 32 floats).
+  // 1) Integer-aligned knee ym = 20*4 (split=0): upper [10..20) + merged lower [20..30) = 2 quads (8 verts = 24 floats).
   r.executeBatch(
     makePacket([...pktInitState({ cycleMode: 0 }), ...makeTri(10 * 4, 20 * 4, 30 * 4)]),
     0x300000,
@@ -1412,9 +1415,9 @@ test('WebGL2 renderer merges integer-aligned knees and packs short straddling tr
     240,
   );
   r.flush!();
-  assert.equal(mock.vertUploads[0].data.length, 32, 'integer-aligned knee must emit 2 quads (8 verts = 32 floats)');
+  assert.equal(mock.vertUploads[0].data.length, 24, 'integer-aligned knee must emit 2 quads (8 verts = 24 floats)');
 
-  // 2) Short triangle (height 3 scanlines) with fractional knee ym = 11*4+2: 1 tight quad (4 verts = 16 floats).
+  // 2) Short triangle (height 3 scanlines) with fractional knee ym = 11*4+2: 1 tight quad (4 verts = 12 floats).
   mock.clearOps();
   r.executeBatch(
     makePacket([...pktInitState({ cycleMode: 0 }), ...makeTri(10 * 4, 11 * 4 + 2, 13 * 4)]),
@@ -1425,7 +1428,7 @@ test('WebGL2 renderer merges integer-aligned knees and packs short straddling tr
     240,
   );
   r.flush!();
-  assert.equal(mock.vertUploads[0].data.length, 16, 'short straddling triangle must emit 1 quad (4 verts = 16 floats)');
+  assert.equal(mock.vertUploads[0].data.length, 12, 'short straddling triangle must emit 1 quad (4 verts = 12 floats)');
   r.close();
 });
 
@@ -1630,7 +1633,7 @@ test('WebGL2 renderer active-range TMEM deduplication ignores stale trailing byt
   assert.equal(mock.tmemUploads.length, 1);
   assert.equal(mock.tmemUploads[0].h, 2, 'only 2 unique active TMEM states should upload across 4 draws');
   const p = mock.primUploads[0].data;
-  const tmemRowOf = (i: number) => (p[i * 64 + 9] >>> 16) & 0x3ff;
+  const tmemRowOf = (i: number) => (p[i * 60 + 9] >>> 16) & 0x3ff;
   assert.equal(tmemRowOf(0), 0);
   assert.equal(tmemRowOf(1), 0, 'stale trailing bytes and unused CI4 bank must reuse row 0');
   assert.equal(tmemRowOf(2), 1, 'active CI4 palette bank change must allocate new row 1');
@@ -1701,7 +1704,7 @@ test('WebGL2 renderer retains persistent TMEM and tile-set rows across flushes a
   );
   const p2 = mock.primUploads[0].data;
   assert.equal((p2[9] >>> 16) & 0x3ff, 0, 'reused texA must stay on resident TMEM row 0');
-  assert.equal((p2[64 + 9] >>> 16) & 0x3ff, 1, 'reused texB must stay on resident TMEM row 1');
+  assert.equal((p2[60 + 9] >>> 16) & 0x3ff, 1, 'reused texB must stay on resident TMEM row 1');
   assert.equal(p2[10], 0, 'reused tile-0 must stay on resident tile row 0');
 
   // Flush 3: append 1 brand-new texture texC -> uploads ONLY delta row y=2, h=1!
@@ -1785,7 +1788,7 @@ test('WebGL2 renderer rotates persistent TMEM and tile-set atlas banks cleanly o
     assert.ok(u.y >= 0 && u.y + u.h <= 1024, `TMEM upload [${u.y}..${u.y + u.h}) must stay inside 1024-row cap`);
   }
   const lastPrim = mock.primUploads[mock.primUploads.length - 1].data;
-  const lastTmemRow = (lastPrim[(lastPrim.length / 64 - 1) * 64 + 9] >>> 16) & 0x3ff;
+  const lastTmemRow = (lastPrim[(lastPrim.length / 60 - 1) * 60 + 9] >>> 16) & 0x3ff;
   assert.equal(lastTmemRow, totalUnique - 1024 - 1, 'wrapped TMEM row index must restart cleanly from 0 on alternate bank');
   r.close();
 });
@@ -1902,7 +1905,7 @@ test('WebGL2 renderer clamps wide splitscreen triangle bands to scissor bounds w
   r.flush!();
   assert.equal(mock.vertUploads.length, 1);
   const verts = mock.vertUploads[0].data;
-  for (let i = 0; i < verts.length; i += 4) {
+  for (let i = 0; i < verts.length; i += 3) {
     const x = verts[i];
     assert.ok(x >= 160 && x <= 320, `clamped splitscreen vertex x=${x} must stay within scissor [160..320]`);
   }
@@ -2180,5 +2183,134 @@ test('WebGL2 renderer handles >1024 distinct 2-cycle tile sets without hash-tabl
     };
     assert.equal(r.presentFboIfFresh(viField), true, `tiled 0..511 interlaced field odd=${odd} must recover and present`);
   }
+  r.close();
+});
+
+test('WebGL2 groups equivalent Z modes, preserves decal comparison and discards only dead depth', () => {
+  const mock = makeMockCanvas();
+  const r = createWebGl2RdpRenderer(mock.canvas, { qualityTier: 0 })!;
+  const tri = nonShadedTriangleWords(2, 18, 0, 12);
+  const c = 0x300000, z = 0x200000;
+  const setMode = (mode: number) => (0x2fn << 56n) | 0x30n | (BigInt(mode) << 10n);
+  const batch = makePacket([...pktInitState({ zCmp: true, zUpd: true }), ...tri,
+    setMode(1), ...tri, setMode(2), ...tri, setMode(3), ...tri]);
+  const clear = (x1: number) => makePacket([
+    ...pktInitState({ cycleMode: 3, maskImage: z }), fillRectWord(0, 0, x1, 239),
+  ]);
+  mock.clearOps();
+  r.executeBatch(batch, c, z, true, 320, 240);
+  r.flush!();
+  assert.deepEqual(mock.ops.filter(o => o.op === 'drawElements').map(o => o.args[1]), [18, 6]);
+  assert.deepEqual(mock.ops.filter(o => o.op === 'depthFunc').map(o => o.args[0]), [0x0201, 0x0203]);
+  assert.equal(mock.primUploads[0].data.length, 4 * 60);
+  for (let i = 0; i < 4; i++) {
+    assert.equal((mock.primUploads[0].data[i * 60 + 49] >>> 10) & 3, i);
+  }
+  const discards = () => mock.ops.filter(o => o.op === 'invalidateFramebuffer');
+  r.executeBatch(clear(159), z, 0, false, 320, 240);
+  assert.equal(discards().length, 0, 'a partial viewport clear needs the other half');
+  r.executeBatch(batch, c, z, true, 320, 240);
+  r.presentFboIfFresh({ origin: c, width: 320, ctrl: 2, hVideo: 320, vVideo: 480, xScale: 1024, yScale: 1024 });
+  assert.equal(discards().length, 0, 'depth survives presentation');
+  r.executeBatch(batch, c, z, true, 320, 240);
+  r.executeBatch(clear(319), z, 0, false, 320, 240);
+  assert.deepEqual(discards().map(o => o.args), [[0x8d40, 0x8d00]]);
+  assert.equal(mock.ops.at(-1)?.op, 'invalidateFramebuffer', 'discard follows outstanding draws');
+  r.executeBatch(batch, c, z, true, 320, 240);
+  r.invalidateAll();
+  assert.equal(discards().length, 2);
+  r.close();
+});
+
+test('WebGL2 bypasses depth writes on HUD draws and restores compare-only and update modes', () => {
+  const mock = makeMockCanvas();
+  const r = createWebGl2RdpRenderer(mock.canvas, { qualityTier: 0 })!;
+  const tri = nonShadedTriangleWords(2, 18, 0, 12);
+  const mode = 0x2fn << 56n;
+  mock.clearOps();
+  r.executeBatch(makePacket([
+    ...pktInitState({ zCmp: true, zUpd: true }), ...tri,
+    mode, ...tri, mode | 0x30n, ...tri,
+    mode | 0x10n, ...tri, mode, ...tri, mode | 0x30n, ...tri,
+  ]), 0x300000, 0x200000, true, 320, 240);
+  r.flush!();
+  assert.deepEqual(mock.ops.filter(o => o.op === 'depthMask').map(o => o.args[0]), [false, true]);
+  assert.equal(mock.ops.filter(o => o.op === 'drawElements').length, 6);
+  r.close();
+});
+
+test('WebGL2 packed vertices preserve fractional Y at both depth planes and primitive row 1023', () => {
+  const mock = makeMockCanvas();
+  const r = createWebGl2RdpRenderer(mock.canvas, { qualityTier: 0 })!;
+  const words = pktInitState({ zCmp: true, zUpd: true });
+  const tri = nonShadedTriangleWords(5, 18, 10, 20);
+  for (let i = 0; i < 1023; i++) words.push(...tri);
+  // Z runs from -1/8 to 19/8 across ten rows. Decal tolerance saturates
+  // at 4096/262144, so the near and far intersections both have fractional Y.
+  tri[0] |= 1n << 56n;
+  words.push((0x2fn << 56n) | 0xc30n, ...tri, 0xf000000000000000n, 0x2000000020000000n);
+  r.executeBatch(makePacket(words), 0x300000, 0x200000, true, 320, 240);
+  r.flush!();
+  assert.equal(mock.vertUploads.length, 1);
+  const v = mock.vertUploads[0].data;
+  const gaps = new Set<number>();
+  for (let i = 1023 * 12; i < v.length; i += 3) {
+    const code = v[i + 2] < -1.5 ? -v[i + 2] - 2 : v[i + 1];
+    assert.equal(code & 1023, 1023);
+    if (v[i + 2] < -1.5) {
+      const gap = code >>> 10;
+      gaps.add(gap);
+      assert.equal(v[i + 1], gap === 0 ? 10.5625 : 14.5 - 4 / 262144);
+    }
+  }
+  assert.deepEqual(gaps, new Set([0, 4097]));
+  r.close();
+});
+
+test('WebGL2 repeated software fallback uploads select unit 3 after a draw', () => {
+  const mock = makeMockCanvas();
+  const r = createWebGl2RdpRenderer(mock.canvas, { qualityTier: 1 })!;
+  const rgba = new Uint8Array(16);
+  r.executeBatch(makePacket([...pktInitState({}), ...nonShadedTriangleWords(4, 18, 0, 12)]),
+    0x300000, 0, false, 320, 240);
+  r.presentRgba(rgba, 2, 2);
+  mock.clearOps();
+  r.executeBatch(makePacket([...pktInitState({}), ...nonShadedTriangleWords(5, 16, 2, 14)]),
+    0x300000, 0, false, 320, 240);
+  r.presentRgba(rgba, 2, 2);
+  assert.deepEqual(mock.ops.filter(o => o.op === 'texSubImage2D').at(-1)?.args, [0x84c3, 0, 2, 2]);
+  r.close();
+});
+
+test('WebGL2 replay compares full geometry, vertex offsets and clipping before reusing a run', () => {
+  const mock = makeMockCanvas();
+  const r = createWebGl2RdpRenderer(mock.canvas, { qualityTier: 1 })!;
+  const zTri = nonShadedTriangleWords(16, 72, 5, 22);
+  zTri[0] |= 1n << 56n;
+  const draw = (first: bigint[], z: bigint, scXhi: number, hasZ: boolean) => {
+    mock.clearOps();
+    r.executeBatch(makePacket([
+      ...pktInitState({ zCmp: true, zUpd: true, scXhi }), ...first,
+      ...zTri, z << 32n, 0n,
+    ]), 0x300000, 0x200000, hasZ, 320, 240);
+    r.flush!();
+    return mock.vertUploads[0].data;
+  };
+  const original = nonShadedTriangleWords(8, 32, 4, 20);
+  const control = draw(original, 0x10000000n, 320, true);
+  assert.deepEqual(draw(original, 0x10000000n, 320, true), control);
+  const changedZ = draw(original, 0x20000000n, 320, true);
+  assert.equal(changedZ[14], -0.5);
+  assert.equal(control[14], -0.75);
+  const noDepth = draw(original, 0x20000000n, 320, false);
+  assert.equal(noDepth[14], 0);
+  const clipped = draw(original, 0x20000000n, 40, false);
+  assert.equal(clipped[15], 40);
+  // Same first command word, but the first triangle is now fully clipped.
+  // The second must move to vertex zero, retaining primitive row one.
+  const shifted = draw(nonShadedTriangleWords(80, 96, 4, 20), 0x20000000n, 40, false);
+  assert.deepEqual(shifted, clipped.slice(12));
+  r.invalidateAll();
+  assert.deepEqual(draw(original, 0x10000000n, 320, true), control);
   r.close();
 });

@@ -178,7 +178,8 @@ function makeMockCanvas(verify) {
     if (scissorOn) { hash.i32(scRect[0]); hash.i32(scRect[1]); hash.i32(scRect[2]); hash.i32(scRect[3]); }
     hash.i32(depthOn ? 1 : 0);
     if (depthOn) hash.i32(depthFn);
-    hash.i32(depthMask ? 1 : 0);
+    // Depth writes require testing on draws. Depth clears hash the raw mask below.
+    hash.i32(depthOn && depthMask ? 1 : 0);
     hash.i32(blendOn ? 1 : 0);
     if (blendOn) { hash.i32(blendFunc[0]); hash.i32(blendFunc[1]); }
     if (boundProg && boundProg.kind === 1) {
@@ -201,6 +202,10 @@ function makeMockCanvas(verify) {
         const x0 = vbo[o0], y0 = vbo[o0 + 1], z0 = vbo[o0 + 2];
         const x1 = vbo[o1], y1 = vbo[o1 + 1], z1 = vbo[o1 + 2];
         const x2 = vbo[o2], y2 = vbo[o2 + 1], z2 = vbo[o2 + 2];
+        // Compare every vertex, including affine Z, clipping intersections and row IDs.
+        for (const offset of [o0, o1, o2]) {
+          for (let k = 0; k < 4; k++) hash.f32(vbo[offset + k]);
+        }
         if ((x0 === x1 && y0 === y1) || (x1 === x2 && y1 === y2) || (x0 === x2 && y0 === y2)) {
           continue;
         }
@@ -211,12 +216,17 @@ function makeMockCanvas(verify) {
         if (!b) {
           b = { minY: triMinY, maxY: triMaxY, zConst: z0, zSame: z0 === z1 && z1 === z2 };
           primBounds.set(pid, b);
-          const po = pid * 64;
+          const compact = texUnits[0].w === 15;
+          const po = pid * texUnits[0].w * 4;
           // Hash all prim words EXCEPT raw atlas row indices (tmemRow in p2.y>>16 and tileSetRow in p2.z)
           for (let k = 0; k < 64; k++) {
             if (k === 9) hash.i32(primData[po + 9] & 0xffff);
             else if (k === 10) continue;
-            else hash.i32(primData[po + k]);
+            else if (compact && (k === 34 || k === 38 || k === 42 || k === 63)) hash.i32(0);
+            else if (compact && k >= 60) {
+              // Restore the original key (GB, R) and noise slots from unused STW lanes.
+              hash.i32(primData[po + [38, 42, 34][k - 60]]);
+            } else hash.i32(primData[po + k]);
           }
           const om0 = primData[po + 48];
           const cycle = (om0 >>> 20) & 3;
@@ -483,13 +493,31 @@ function makeMockCanvas(verify) {
         bufferSubData: (_target, offset, data, srcOff, len) => {
           counters.bufUploads++;
           counters.bufBytes += len * 4;
-          if (boundArrayBuf?.f32 && data instanceof Float32Array) {
+          if (boundVao?.components === 3 && boundArrayBuf?.f32 && data instanceof Float32Array) {
+            // Expand VS_RDP's packed scanline / depth-plane representation before
+            // comparing vertices with builds that use four floats per vertex.
+            const v = boundArrayBuf.f32;
+            let dst = (offset / 12) * 4;
+            for (let i = srcOff; i < srcOff + len; i += 3) {
+              const y = data[i + 1], z = data[i + 2];
+              const code = z < -1.5 ? -z - 2 : y;
+              const hi = code >> 10;
+              v[dst++] = data[i];
+              v[dst++] = z < -1.5 ? y : hi;
+              v[dst++] = z < -1.5 ? (hi ? 1 - hi / 131072 : -1) : z;
+              v[dst++] = code & 1023;
+            }
+          } else if (boundArrayBuf?.f32 && data instanceof Float32Array) {
             boundArrayBuf.f32.set(data.subarray(srcOff, srcOff + len), offset >>> 2);
           }
         },
         enableVertexAttribArray: () => {},
-        vertexAttribPointer: () => {
-          if (boundVao && boundArrayBuf) boundVao.vbo = boundArrayBuf;
+        vertexAttribPointer: (_index, components) => {
+          if (boundVao && boundArrayBuf) {
+            boundVao.vbo = boundArrayBuf;
+            boundVao.components = components;
+            if (components === 3) boundArrayBuf.f32 = new Float32Array(boundArrayBuf.f32.length / 3 * 4);
+          }
         },
         useProgram: (p) => { boundProg = p; },
         uniform1i: (loc, v) => { if (loc && boundProg) boundProg.uniforms[loc.name] = v; },
@@ -518,8 +546,13 @@ function makeMockCanvas(verify) {
           hash.i32(31); hash.i32(mask);
           hash.i32(boundFbo ? (boundFbo.colorTex ? boundFbo.colorTex.tag : -1) : 0);
           hash.i32(boundFbo ? (boundFbo.depthRbo ? boundFbo.depthRbo.tag : -1) : 0);
-          hash.i32(scissorOn ? 1 : 0);
-          if (scissorOn) { hash.i32(scRect[0]); hash.i32(scRect[1]); hash.i32(scRect[2]); hash.i32(scRect[3]); }
+          // Compare the exact cleared extent. Scissor disabled and an exact
+          // allocation-sized scissor cover the same attachment.
+          const attachment = boundFbo?.colorTex;
+          hash.i32(scissorOn ? scRect[0] : 0);
+          hash.i32(scissorOn ? scRect[1] : 0);
+          hash.i32(scissorOn ? scRect[2] : (attachment?.w ?? canvas.width));
+          hash.i32(scissorOn ? scRect[3] : (attachment?.h ?? canvas.height));
           if (mask & GL_CONSTS.COLOR_BUFFER_BIT) { hash.f32(clearCol[0]); hash.f32(clearCol[1]); hash.f32(clearCol[2]); hash.f32(clearCol[3]); }
           if (mask & GL_CONSTS.DEPTH_BUFFER_BIT) { hash.f32(clearD); hash.i32(depthMask ? 1 : 0); }
         },
@@ -796,7 +829,7 @@ const VI_META = {
   yScale: 0x0000_0400,
 };
 
-function buildSplit4pFixture() {
+function buildSplit4pFixture(shift = 0) {
   const rng = mulberry32(0x4a11ce01);
   const cBase = 0x300000;
   const zBases = [0x200000, 0x220000, 0x240000, 0x260000];
@@ -843,7 +876,7 @@ function buildSplit4pFixture() {
       }),
     ];
     for (let t = 0; t < 8; t++) {
-      skyWords.push(...cmdTriangle(0x0c, rng, x0, x1, y0, y1));
+      skyWords.push(...cmdTriangle(0x0c, rng, x0 + shift, x1 + shift, y0, y1));
       primCounter++;
     }
     rawBatches.push({ words: skyWords, cBase, zBase: 0, hasZ: false, fbW: 320, rows: 240 });
@@ -865,7 +898,7 @@ function buildSplit4pFixture() {
         w3d.push(cmdSetCombine(Number((combShade1c >> 32n) & 0xffffffffn), Number(combShade1c & 0xffffffffn)));
       }
       const op = t < 95 ? 0x0f : t < 115 ? 0x0b : 0x0d;
-      w3d.push(...cmdTriangle(op, rng, x0, x1, y0, y1, { forceZClip: t % 23 === 0 }));
+      w3d.push(...cmdTriangle(op, rng, x0 + shift, x1 + shift, y0, y1, { forceZClip: t % 23 === 0 }));
       primCounter++;
     }
     rawBatches.push({ words: w3d, cBase, zBase: zb, hasZ: true, fbW: 320, rows: 240 });
@@ -1028,10 +1061,11 @@ function buildTmemTilesFixture() {
 }
 
 const WORKLOAD_SPECS = [
-  { name: 'split4p_3d', iters: 160, verifyIters: 4 },
+  { name: 'split4p_3d', iters: 160, verifyIters: 10 },
+  { name: 'moving4p_3d', iters: 160, verifyIters: 10 },
   { name: 'mixed_stream', iters: 220, verifyIters: 4 },
-  { name: 'tmem_tiles', iters: 180, verifyIters: 4 },
-  { name: 'rollback_cycle', iters: 120, verifyIters: 4 },
+  { name: 'tmem_tiles', iters: 180, verifyIters: 10 },
+  { name: 'rollback_cycle', iters: 120, verifyIters: 10 },
   { name: 'adapter_four', iters: 60, verifyIters: 30 },
 ];
 
@@ -1051,6 +1085,9 @@ async function createWorkloadRunner(distDir) {
 
   const fixtures = {
     split4p_3d: buildSplit4pFixture(),
+    // Same lookup tags, materials and scissors, different edge words every
+    // frame. Separate changing geometry from repeated-list throughput.
+    moving4p_3d: buildSplit4pFixture(1),
     mixed_stream: buildMixedStreamFixture(),
     tmem_tiles: buildTmemTilesFixture(),
   };
@@ -1112,11 +1149,11 @@ async function createWorkloadRunner(distDir) {
     return steadyState.adapter_four;
   }
 
-  function stepSplit4p(r, iters) {
-    const fx = fixtures.split4p_3d;
-    const batches = fx.batches;
-    const n = batches.length;
+  function stepSplit4p(r, iters, moving = false) {
     for (let it = 0; it < iters; it++) {
+      const fx = moving && (it & 1) ? fixtures.moving4p_3d : fixtures.split4p_3d;
+      const batches = fx.batches;
+      const n = batches.length;
       for (let b = 0; b < n; b++) {
         const batch = batches[b];
         r.executeBatch(batch.bytes, batch.cBase, batch.zBase, batch.hasZ, batch.fbW, batch.rows);
@@ -1210,6 +1247,7 @@ async function createWorkloadRunner(distDir) {
 
   function dispatchRendererWorkload(name, r, iters) {
     if (name === 'split4p_3d') stepSplit4p(r, iters);
+    else if (name === 'moving4p_3d') stepSplit4p(r, iters, true);
     else if (name === 'mixed_stream') stepMixedStream(r, iters);
     else if (name === 'tmem_tiles') stepTmemTiles(r, iters);
     else if (name === 'rollback_cycle') stepRollbackCycle(r, iters);
@@ -1525,7 +1563,10 @@ async function main() {
       const hashMatch = vBase.checksum === vCand.checksum;
       const ok = hashMatch && statsMatch;
       if (!ok) allMatch = false;
-      const bw = `tmem=${(vBase.counters.tmemBytes / 1024).toFixed(0)}->${(vCand.counters.tmemBytes / 1024).toFixed(0)}KB tile=${(vBase.counters.tileBytes / 1024).toFixed(0)}->${(vCand.counters.tileBytes / 1024).toFixed(0)}KB buf=${(vBase.counters.bufBytes / 1024).toFixed(0)}->${(vCand.counters.bufBytes / 1024).toFixed(0)}KB`;
+      const bw = ['prim', 'tmem', 'tile', 'buf'].map((name) => {
+        const kb = (v) => (v.counters[name + 'Bytes'] / 1024).toFixed(0);
+        return `${name}=${kb(vBase)}->${kb(vCand)}KiB`;
+      }).join(' ');
       console.log(
         `[verify] ${wl.name.padEnd(15)} ${ok ? 'PASS' : 'FAIL'} checksum=${vCand.checksum} (${bw})` +
           (ok ? '' : ` (base=${vBase.checksum} statsMatch=${statsMatch})`),

@@ -114,7 +114,7 @@ const VS_RDP = `#version 300 es
 precision highp float;
 precision highp int;
 precision highp isampler2D;
-layout(location = 0) in vec4 a_pos;
+layout(location = 0) in vec3 a_pos;
 uniform vec2 u_invFbSize;
 uniform isampler2D u_prims;
 flat out int v_prim;
@@ -124,9 +124,20 @@ flat out ivec4 v_p2;
 flat out ivec4 v_p3;
 flat out ivec4 v_p12;
 void main() {
-  vec2 ndc = a_pos.xy * u_invFbSize * 2.0 - 1.0;
-  gl_Position = vec4(ndc, a_pos.z, 1.0);
-  int pid = int(a_pos.w + 0.5);
+  // Scanline vertices pack Y and the 10-bit row in one exact integer.
+  // Depth-plane intersections keep fractional Y and encode the row in Z.
+  float z = a_pos.z;
+  int code = int(a_pos.y);
+  float y = float(code >> 10);
+  if (z < -1.5) {
+    code = int(-z) - 2;
+    y = a_pos.y;
+    int gap = code >> 10;
+    z = gap == 0 ? -1.0 : 1.0 - float(gap) * (1.0 / 131072.0);
+  }
+  vec2 ndc = vec2(a_pos.x, y) * u_invFbSize * 2.0 - 1.0;
+  gl_Position = vec4(ndc, z, 1.0);
+  int pid = code & 1023;
   v_prim = pid;
   v_p0 = texelFetch(u_prims, ivec2(0, pid), 0);
   v_p1 = texelFetch(u_prims, ivec2(1, pid), 0);
@@ -1137,21 +1148,19 @@ void main() {
   ivec3 keyScale = ivec3(0);
   int noise = 0;
 #if !defined(RDP_FLAT) && !defined(RDP_1C)
-  int noiseSeed = 0;
-  if ((usageFlags & 192) != 0) {
-    ivec4 p15 = texelFetch(u_prims, ivec2(15, v_prim), 0);
-    if ((usageFlags & 64) != 0) {
-      uint gb1 = uint(p15.x);
-      uint r1 = uint(p15.y);
-      keyCenter = ivec3(int((r1 >> 8u) & 0xffu), int((gb1 >> 24u) & 0xffu), int((gb1 >> 8u) & 0xffu));
-      keyScale = ivec3(int(r1 & 0xffu), int((gb1 >> 16u) & 0xffu), int(gb1 & 0xffu));
-    }
-    noiseSeed = p15.z;
+  // STW interpolation never consumes the Z lane. Reuse it for key and noise
+  // registers so a primitive fits in 15 RGBA32I texels.
+  if ((usageFlags & 64) != 0) {
+    uint gb1 = uint(texelFetch(u_prims, ivec2(9, v_prim), 0).z);
+    uint r1 = uint(texelFetch(u_prims, ivec2(10, v_prim), 0).z);
+    keyCenter = ivec3(int((r1 >> 8u) & 0xffu), int((gb1 >> 24u) & 0xffu), int((gb1 >> 8u) & 0xffu));
+    keyScale = ivec3(int(r1 & 0xffu), int((gb1 >> 16u) & 0xffu), int(gb1 & 0xffu));
   }
-  // @ref LLP 0004#d5 — Derive noise from deterministic RDP primitive count (p15.z),
+  // @ref LLP 0004#d5 — Derive noise from deterministic RDP primitive count,
   // never the staging slot index v_prim, so coalesced batches and replays match.
   // Bit-mix (px, py, noiseSeed) so G_CCMUX_NOISE / alphaDith avoid linear diagonal banding.
   if ((usageFlags & 128) != 0) {
+    int noiseSeed = texelFetch(u_prims, ivec2(8, v_prim), 0).z;
     uint nh = uint(px) * 0x27d4eb2du ^ uint(py) * 0x165667b1u ^ uint(noiseSeed) * 0x9e3779b1u;
     nh ^= nh >> 15u;
     nh *= 0x85ebca6bu;
@@ -1678,7 +1687,7 @@ export function createWebGl2RdpRenderer(
   const uF2tP1 = gl.getUniformLocation(fbToTmemProg, 'u_p1');
   const uF2tP2 = gl.getUniformLocation(fbToTmemProg, 'u_p2');
 
-  // Data textures: u_prims (16 x MAX_PRIMS RGBA32I), u_tiles (32 x MAX_TILE_SETS RGBA32I), u_tmem (2048 x MAX_TMEM_ROWS R16UI)
+  // Data textures: u_prims (15 x MAX_PRIMS RGBA32I), u_tiles (32 x MAX_TILE_SETS RGBA32I), u_tmem (2048 x MAX_TMEM_ROWS R16UI)
   const makeIntTex = (
     unit: number,
     internalFormat: number,
@@ -1707,7 +1716,7 @@ export function createWebGl2RdpRenderer(
 
   const primTexs: WebGLTexture[] = [];
   for (let r = 0; r < RING_SLOTS; r++) {
-    primTexs.push(makeIntTex(0, gl.RGBA32I, 16, maxPrims, gl.RGBA_INTEGER, gl.INT));
+    primTexs.push(makeIntTex(0, gl.RGBA32I, 15, maxPrims, gl.RGBA_INTEGER, gl.INT));
   }
   const tileTexs: WebGLTexture[] = [];
   const tmemTexs: WebGLTexture[] = [];
@@ -1831,6 +1840,38 @@ export function createWebGl2RdpRenderer(
       glScissorOn = on;
     }
   }
+  let scissorX = -1, scissorY = -1, scissorW = -1, scissorH = -1;
+  function setClearScissor(ct: ColorTarget, x: number, y: number, w: number, h: number): void {
+    // Allow a tile load clear only when the *allocation*, including overscan
+    // rows, is completely overwritten. A viewport clear must stay clipped.
+    if (x === 0 && y === 0 && w >= ct.physW && h >= ct.physH) {
+      setScissor(false);
+      return;
+    }
+    setScissor(true);
+    if (x !== scissorX || y !== scissorY || w !== scissorW || h !== scissorH) {
+      gl.scissor(x, y, w, h);
+      scissorX = x; scissorY = y; scissorW = w; scissorH = h;
+    }
+  }
+
+  let lastClearDepth = NaN;
+  function setClearDepth(depth: number): void {
+    if (lastClearDepth !== depth) {
+      gl.clearDepth(depth);
+      lastClearDepth = depth;
+    }
+  }
+
+  const discardDepth = [gl.DEPTH_ATTACHMENT];
+  function discardBoundDepth(): void {
+    // @ref LLP 0004#d9 — Presenting or switching colors does not retire shared
+    // depth. Discard only a bound depth attachment whose contents are dead.
+    if (glFbo && activeColor && glFbo === activeColor.lastZFbo) {
+      gl.invalidateFramebuffer?.(gl.FRAMEBUFFER, discardDepth);
+    }
+  }
+
   function setDepth(on: boolean, func: number, mask: boolean): void {
     if (glDepthOn !== on) {
       if (on) gl.enable(gl.DEPTH_TEST);
@@ -1841,7 +1882,9 @@ export function createWebGl2RdpRenderer(
       gl.depthFunc(func);
       glDepthFn = func;
     }
-    if (glDepthWrite !== mask) {
+    // With DEPTH_TEST off, draws cannot write depth regardless of the mask.
+    // Clears explicitly enable the write mask before clearing depth.
+    if (on && glDepthWrite !== mask) {
       gl.depthMask(mask);
       glDepthWrite = mask;
     }
@@ -1883,7 +1926,7 @@ export function createWebGl2RdpRenderer(
   }
   const quadIbo = gl.createBuffer()!;
 
-  // Multi-buffered VAO + VBO ring for RDP draw quads (vec4: x, y, zNdc, primIdx).
+  // Multi-buffered VAO + VBO ring for RDP draw quads (vec3, see VS_RDP).
   // Rotating to an idle (primTex, tileTex, tmemTex, vbo) slot each flush eliminates implicit
   // Metal/ANGLE/mobile-GLES pipeline stalls & full-texture shadow copies on texSubImage2D/bufferSubData.
   const vaos: WebGLVertexArrayObject[] = [];
@@ -1893,9 +1936,9 @@ export function createWebGl2RdpRenderer(
     setVao(v);
     const b = gl.createBuffer()!;
     gl.bindBuffer(gl.ARRAY_BUFFER, b);
-    gl.bufferData(gl.ARRAY_BUFFER, maxVerts * 4 * 4, gl.STREAM_DRAW);
+    gl.bufferData(gl.ARRAY_BUFFER, maxVerts * 3 * 4, gl.STREAM_DRAW);
     gl.enableVertexAttribArray(0);
-    gl.vertexAttribPointer(0, 4, gl.FLOAT, false, 16, 0);
+    gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 12, 0);
     gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, quadIbo);
     if (r === 0) {
       gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, quadIndices, gl.STATIC_DRAW);
@@ -1915,15 +1958,43 @@ export function createWebGl2RdpRenderer(
   gl.bindTexture(gl.TEXTURE_2D, tileTexs[0]);
   setActiveTex(gl.TEXTURE2);
   gl.bindTexture(gl.TEXTURE_2D, tmemTexs[0]);
-  bindPrimRingSlot(0);
 
   // Staging CPU buffers (reused across frames, zero GC)
-  const primBuf = new Int32Array(maxPrims * 64);
+  const primBuf = new Int32Array(maxPrims * 60);
   const tileBuf = new Int32Array(maxTileSets * 128);
   const tmemAtlas = new Uint16Array(maxTmemRows * 2048);
   const tmemAtlasI32 = new Int32Array(tmemAtlas.buffer);
   const tmemAtlasI64 = new BigInt64Array(tmemAtlas.buffer);
-  const vertBuf = new Float32Array(maxVerts * 4);
+  // @ref LLP 0004#d9 — Cache only CPU vertex staging, never draw state or
+  // GPU contents. Four recent runs accommodate separately flushed viewports.
+  // Changing scenes probe a short prefix. Each exact match extends the search
+  // so static geometry and rollback replays can skip repeated clipping.
+  const KEY_WORDS = 18;
+  const maxCachedPrims = Math.min(512, maxPrims);
+  const runs = Array.from({ length: 4 }, () => ({
+    vertices: new Float32Array(maxVerts * 3),
+    keys: new Int32Array(maxCachedPrims * KEY_WORDS),
+    count: 0, tag: -2,
+  }));
+  let run = runs[0];
+  let vertBuf = run.vertices;
+  let runCursor = 0;
+  let probeLimit = 0;
+
+  function beginRun(tag: number): void {
+    probeLimit = tag < 0 ? 0 : 8;
+    for (let k = 0; k < runs.length; k++) {
+      if (runs[k].tag === tag) {
+        run = runs[k];
+        vertBuf = run.vertices;
+        return;
+      }
+    }
+    run = runs[runCursor++ & 3];
+    run.tag = tag;
+    run.count = 0;
+    vertBuf = run.vertices;
+  }
 
   // Live RDP register mirror stored in an unboxed Uint32Array so unsigned 32-bit values
   // (>= 2^30) never box into V8 HeapNumbers in closure context slots.
@@ -1998,8 +2069,6 @@ export function createWebGl2RdpRenderer(
   let curTmemRowIsCpu = false;
   let curTmemRowPatched = false;
   let curTmemRowFullFailed = false;
-  let curTmemOk = false;
-  let curTmemOkKey = -1;
   let curTmemOkMask = 0;
   let curFastTexKey = -1;
   let curFastTexNeed = 0;
@@ -2265,6 +2334,7 @@ export function createWebGl2RdpRenderer(
       gl.uniform1i(rdpUScaleShift[0], scaleShiftVal);
     }
     if (scaleChanged) {
+      discardBoundDepth();
       // Drop depth targets and cached (color, depth) FBOs at the old scale so `bindTarget` /
       // `clearDepthRect` never bind mismatched-size renderbuffers; deferred Z-clears stay intact
       // and replay on next bind.
@@ -2895,13 +2965,14 @@ export function createWebGl2RdpRenderer(
       }
     }
     // @ref LLP 0004#d9 — Keep `ct.activeFbo` bound on `!hasZ` passes (`activeDepth === null`
-    // disables `DEPTH_TEST` and `depthMask`), avoiding redundant FBO switches between sky/HUD and 3D.
+    // disables `DEPTH_TEST`), avoiding redundant FBO switches between sky/HUD and 3D.
     if (dt !== null) {
       ct.activeFbo = getOrCreateZFbo(ct, dt);
     }
-    setFbo(ct.activeFbo);
-    setViewport(ct.physW, ct.physH);
+    // A staging-only pass may acquire a different depth target before the
+    // first draw. Defer the physical bind to the first clear or flush.
     if (ct.needsClearOnBind) {
+      setFbo(ct.activeFbo);
       setScissor(false);
       gl.clearColor(0, 0, 0, 1);
       gl.clear(gl.COLOR_BUFFER_BIT);
@@ -2920,9 +2991,10 @@ export function createWebGl2RdpRenderer(
     // and apply any deferred physical-address-aliased Z-clears in order before drawing.
     if (dt) {
       if (!dt.initialized) {
+        setFbo(ct.activeFbo);
         setScissor(false);
         if (!glDepthWrite) { gl.depthMask(true); glDepthWrite = true; }
-        gl.clearDepth(1.0);
+        setClearDepth(1.0);
         gl.clear(gl.DEPTH_BUFFER_BIT);
         stats.clears = (stats.clears ?? 0) + 1;
         dt.initialized = true;
@@ -2952,10 +3024,9 @@ export function createWebGl2RdpRenderer(
     const zVal = zDecompress((z16 >>> 2) & 0x3fff);
     const depth = zVal >= 0x3ffff ? 1.0 : Math.max(0.0, zVal * INV_262144);
     setFbo(getOrCreateZFbo(ct, dt));
-    setScissor(true);
-    gl.scissor(x0 * scale, y0 * scale, Math.max(0, x1 - x0 + 1) * scale, Math.max(0, y1 - y0 + 1) * scale);
+    setClearScissor(ct, x0 * scale, y0 * scale, Math.max(0, x1 - x0 + 1) * scale, Math.max(0, y1 - y0 + 1) * scale);
     if (!glDepthWrite) { gl.depthMask(true); glDepthWrite = true; }
-    gl.clearDepth(depth);
+    setClearDepth(depth);
     gl.clear(gl.DEPTH_BUFFER_BIT);
     stats.clears = (stats.clears ?? 0) + 1;
     setScissor(false);
@@ -2980,8 +3051,7 @@ export function createWebGl2RdpRenderer(
     const g = ((g5 << 3) | (g5 >>> 2)) / 255.0;
     const b = ((b5 << 3) | (b5 >>> 2)) / 255.0;
     setFbo(ct.activeFbo);
-    setScissor(true);
-    gl.scissor(x0 * scale, y0 * scale, Math.max(0, x1 - x0 + 1) * scale, Math.max(0, y1 - y0 + 1) * scale);
+    setClearScissor(ct, x0 * scale, y0 * scale, Math.max(0, x1 - x0 + 1) * scale, Math.max(0, y1 - y0 + 1) * scale);
     gl.clearColor(r, g, b, 1.0);
     gl.clear(gl.COLOR_BUFFER_BIT);
     stats.clears = (stats.clears ?? 0) + 1;
@@ -3033,12 +3103,15 @@ export function createWebGl2RdpRenderer(
     const zUpd = hasD && (om1 & 0x20) !== 0 ? 1 : 0;
     const zMode = (om1 >>> 10) & 3;
     const hwBlend = classifyHwBlend(om0, om1);
-    cachedPipelineKey = zCmp | (zUpd << 1) | (zMode << 2) | (hwBlend << 4);
+    // Only decal comparison changes fixed-function state. Vertex bias and the
+    // fragment shader still use each primitive's original mode.
+    cachedPipelineKey = zCmp | (zUpd << 1) | (zCmp && zMode === 3 ? 12 : 0) | (hwBlend << 4);
     pipelineKeyDirty = false;
     return cachedPipelineKey;
   }
 
   function resetPrimStaging(): void {
+    if (primCount) run.count = Math.min(primCount, probeLimit);
     primBase = 0;
     primCount = 0;
     vertBase = 0;
@@ -3060,7 +3133,6 @@ export function createWebGl2RdpRenderer(
     curTileSetRow = -1;
     curTileSetValidMask = 0;
     singleTileRow.fill(-1);
-    curTmemOk = false;
     curFastTexKey = -1;
     if (++tileCacheGen === 0) {
       tileCacheGen = 1;
@@ -3080,8 +3152,6 @@ export function createWebGl2RdpRenderer(
     curTmemRowIsCpu = false;
     curTmemRowPatched = false;
     curTmemRowFullFailed = false;
-    curTmemOk = false;
-    curTmemOkKey = -1;
     curTmemOkMask = 0;
     curFastTexKey = -1;
     if (++tmemCacheGen === 0) {
@@ -3135,7 +3205,6 @@ export function createWebGl2RdpRenderer(
     if (nVerts === 0 || segLen === 0 || !activeColor) {
       if (resetRing) {
         ringIdx = (ringIdx + 1) % RING_SLOTS;
-        bindPrimRingSlot(ringIdx);
         resetPrimStaging();
       } else if (primCount > primBase || segLen > 0) {
         // Only clipped-away zero-vertex primitives were staged; clear prim staging state
@@ -3153,10 +3222,12 @@ export function createWebGl2RdpRenderer(
 
     // Upload only newly appended staging rows ONCE for all pipeline segments in this batch.
     // Persistent TMEM/tile atlases retain rows [0..base) across flushes on TEXTURE1/TEXTURE2.
+    // Select the next ring slot only when needed. A presentation or TMEM
+    // pass between flushes uses a different VAO and texture unit.
+    bindPrimRingSlot(ringIdx);
     const nPrims = primCount - primBase;
     if (nPrims > 0) {
-      setActiveTex(gl.TEXTURE0);
-      gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, primBase, 16, nPrims, gl.RGBA_INTEGER, gl.INT, primBuf, primBase * 64);
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, primBase, 15, nPrims, gl.RGBA_INTEGER, gl.INT, primBuf, primBase * 60);
     }
     const nTiles = tileSetCount - tileSetBase;
     if (nTiles > 0) {
@@ -3171,15 +3242,20 @@ export function createWebGl2RdpRenderer(
       tmemRowBase = tmemRowCount;
     }
 
-    setVao(vaos[ringIdx]);
-    gl.bufferSubData(gl.ARRAY_BUFFER, vertBase * 16, vertBuf, vertBase * 4, nVerts * 4);
+    gl.bufferSubData(gl.ARRAY_BUFFER, vertBase * 12, vertBuf, vertBase * 3, nVerts * 3);
 
     const fbWCur = activeColor.width;
     const fbHCur = activeColor.height;
     const invFbW = 1.0 / fbWCur;
     const invFbH = 1.0 / fbHCur;
     for (let s = 0; s < segLen; s++) {
-      const tier = segProg[s];
+      // A tiny simpler segment between two identical superset shaders can
+      // keep that program bound. Depth/blend transitions and order are unchanged.
+      let tier = segProg[s];
+      if (s > 0 && s + 1 < segLen && segCount[s] <= 12 &&
+          segProg[s - 1] > tier && segProg[s - 1] === segProg[s + 1]) {
+        tier = segProg[s - 1];
+      }
       setProgram(rdpProgs[tier]);
       if (progUniformFbW[tier] !== fbWCur || progUniformFbH[tier] !== fbHCur) {
         gl.uniform2f(rdpUInvFbSize[tier], invFbW, invFbH);
@@ -3197,7 +3273,6 @@ export function createWebGl2RdpRenderer(
 
     // Rotate only the per-flush primTex + VBO ring slot; keep persistent TMEM & tile atlases live!
     ringIdx = (ringIdx + 1) % RING_SLOTS;
-    bindPrimRingSlot(ringIdx);
     resetPrimStaging();
   }
 
@@ -3479,7 +3554,6 @@ export function createWebGl2RdpRenderer(
       gl.bindFramebuffer(gl.READ_FRAMEBUFFER, liveTmemFbo);
       gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, tmemAtlasFbos[tmemBank]);
       gl.blitFramebuffer(0, 0, 2048, 1, 0, curTmemRow, 2048, curTmemRow + 1, gl.COLOR_BUFFER_BIT, gl.NEAREST);
-      gl.bindFramebuffer(gl.READ_FRAMEBUFFER, null);
       const restoreFbo = activeColor ? activeColor.activeFbo : null;
       gl.bindFramebuffer(gl.FRAMEBUFFER, restoreFbo);
       glFbo = restoreFbo;
@@ -3504,7 +3578,6 @@ export function createWebGl2RdpRenderer(
       }
       curChunkDirty = -1;
       curTmemRowValidMask = 0;
-      curTmemOk = false;
       curFastTexKey = -1;
     }
     // Intern only the active chunks modified since last draw (1-3 chunks on typical TMEM patches).
@@ -3659,11 +3732,8 @@ export function createWebGl2RdpRenderer(
         ensureTmemRow(activeMask);
       }
     }
-    const okKey = neededTileMask | (cycleMode << 8) | (tlut ? 1024 : 0) | (neededTileMask === 0xff ? ((tileBase << 11) | (((om0 >>> 16) & 7) << 17)) : 0);
     // 3. Fast path: current tile-set row already holds valid decoded descriptors for all needed tiles.
     if (curTileSetRow >= 0 && (curTileSetValidMask & neededTileMask) === neededTileMask) {
-      curTmemOk = true;
-      curTmemOkKey = okKey;
       curTmemOkMask = activeMask === 0 ? -1 : activeMask;
       curFastTexKey = cachedTexKeyBase | tileBase;
       curFastTexNeed = neededTileMask;
@@ -3676,8 +3746,6 @@ export function createWebGl2RdpRenderer(
       if (cachedRow >= 0) {
         curTileSetRow = cachedRow;
         curTileSetValidMask = neededTileMask;
-        curTmemOk = true;
-        curTmemOkKey = okKey;
         curTmemOkMask = activeMask === 0 ? -1 : activeMask;
         curFastTexKey = cachedTexKeyBase | tileBase;
         curFastTexNeed = neededTileMask;
@@ -3702,8 +3770,6 @@ export function createWebGl2RdpRenderer(
           singleTileRow[t] = hitRow;
           curTileSetRow = hitRow;
           curTileSetValidMask = neededTileMask;
-          curTmemOk = true;
-          curTmemOkKey = okKey;
           curTmemOkMask = activeMask === 0 ? -1 : activeMask;
           curFastTexKey = cachedTexKeyBase | tileBase;
           curFastTexNeed = neededTileMask;
@@ -3731,8 +3797,6 @@ export function createWebGl2RdpRenderer(
       singleTileRow[t] = row;
       curTileSetRow = row;
       curTileSetValidMask = neededTileMask;
-      curTmemOk = true;
-      curTmemOkKey = okKey;
       curTmemOkMask = activeMask === 0 ? -1 : activeMask;
       curFastTexKey = cachedTexKeyBase | tileBase;
       curFastTexNeed = neededTileMask;
@@ -3804,8 +3868,6 @@ export function createWebGl2RdpRenderer(
         if (eq) {
           curTileSetRow = tileMultiRow[slot];
           curTileSetValidMask = neededTileMask;
-          curTmemOk = true;
-          curTmemOkKey = okKey;
           curTmemOkMask = activeMask === 0 ? -1 : activeMask;
           curFastTexKey = cachedTexKeyBase | tileBase;
           curFastTexNeed = neededTileMask;
@@ -3848,8 +3910,6 @@ export function createWebGl2RdpRenderer(
     tileMultiRow[slot] = row;
     curTileSetRow = row;
     curTileSetValidMask = neededTileMask;
-    curTmemOk = true;
-    curTmemOkKey = okKey;
     curTmemOkMask = activeMask === 0 ? -1 : activeMask;
     curFastTexKey = cachedTexKeyBase | tileBase;
     curFastTexNeed = neededTileMask;
@@ -3953,12 +4013,8 @@ export function createWebGl2RdpRenderer(
     const xh1r = xh + (s1b - yhBase) * dxhdy;
     const ob0r = ob + (s0a - oRef) * os;
     const ob1r = ob + (s1b - oRef) * os;
-    const minH = xh0r < xh1r ? xh0r : xh1r;
-    const maxH = xh0r > xh1r ? xh0r : xh1r;
-    const minO = ob0r < ob1r ? ob0r : ob1r;
-    const maxO = ob0r > ob1r ? ob0r : ob1r;
-    const allMin = minH < minO ? minH : minO;
-    const allMax = maxH > maxO ? maxH : maxO;
+    const allMin = Math.min(xh0r, xh1r, ob0r, ob1r);
+    const allMax = Math.max(xh0r, xh1r, ob0r, ob1r);
     let x0l: number, x0r: number, x1l: number, x1r: number;
     if (allMax >= 0x400_0000 || allMin < -0x400_0000) {
       if (scXMax <= scXMin) return;
@@ -3968,33 +4024,20 @@ export function createWebGl2RdpRenderer(
       if (allMax < ((scXMin - 1) << 15) || allMin > ((scXMax + 1) << 15)) return;
       const qx0r = (allMin >> 15) - 1;
       const qx1r = ((allMax + 32767) >> 15) + 1;
-      const qx0 = qx0r > scXMin ? qx0r : scXMin;
-      const qx1 = qx1r < scXMax ? qx1r : scXMax;
+      const qx0 = Math.max(qx0r, scXMin);
+      const qx1 = Math.min(qx1r, scXMax);
       if (qx1 <= qx0) return;
       x0l = x1l = qx0;
       x0r = x1r = qx1;
     } else {
       if (allMax < ((scXMin - 1) << 15) || allMin > ((scXMax + 1) << 15)) return;
-      const dxh3 = dxhdy + dxhdy + dxhdy;
-      const os3 = os + os + os;
-      const tMinH = dxh3 < 0 ? xh0r + dxh3 : xh0r;
-      const tMaxH = dxh3 > 0 ? xh0r + dxh3 : xh0r;
-      const tMinO = os3 < 0 ? ob0r + os3 : ob0r;
-      const tMaxO = os3 > 0 ? ob0r + os3 : ob0r;
-      const lTi = tMinH < tMinO ? tMinH : tMinO;
-      const rTi = tMaxH > tMaxO ? tMaxH : tMaxO;
-
-      const bMinH = dxh3 > 0 ? xh1r - dxh3 : xh1r;
-      const bMaxH = dxh3 < 0 ? xh1r - dxh3 : xh1r;
-      const bMinO = os3 > 0 ? ob1r - os3 : ob1r;
-      const bMaxO = os3 < 0 ? ob1r - os3 : ob1r;
-      const lBi = bMinH < bMinO ? bMinH : bMinO;
-      const rBi = bMaxH > bMaxO ? bMaxH : bMaxO;
-
-      const lT = lTi * INV_32768;
-      const rT = rTi * INV_32768;
-      const lB = lBi * INV_32768;
-      const rB = rBi * INV_32768;
+      // The extrema of each linear edge on a scanline occur at subline 0 or 3.
+      const dxh3 = dxhdy * 3;
+      const os3 = os * 3;
+      const lT = Math.min(xh0r, xh0r + dxh3, ob0r, ob0r + os3) * INV_32768;
+      const rT = Math.max(xh0r, xh0r + dxh3, ob0r, ob0r + os3) * INV_32768;
+      const lB = Math.min(xh1r, xh1r - dxh3, ob1r, ob1r - os3) * INV_32768;
+      const rB = Math.max(xh1r, xh1r - dxh3, ob1r, ob1r - os3) * INV_32768;
       const halfInv = h < 512 ? HALF_INV_HM1[h] : 0.5 / (h - 1);
       const hsl = (lB - lT) * halfInv;
       const hsr = (rB - rT) * halfInv;
@@ -4004,8 +4047,8 @@ export function createWebGl2RdpRenderer(
       x1r = Math.ceil(rB + hsr) + 1;
       // Exact scissor clamp when both endpoints of an edge lie outside the scissor box
       // (trims wide 4P splitscreen triangles without shifting any in-scissor edge slope).
-      if (x0l < scXMin && x1l < scXMin) { x0l = scXMin; x1l = scXMin; }
-      if (x0r > scXMax && x1r > scXMax) { x0r = scXMax; x1r = scXMax; }
+      if (Math.max(x0l, x1l) < scXMin) { x0l = scXMin; x1l = scXMin; }
+      if (Math.min(x0r, x1r) > scXMax) { x0r = scXMax; x1r = scXMax; }
       if (x0r <= x0l && x1r <= x1l) return;
     }
     emitConvQuad(x0l, x0r, ya, x1r, x1l, yb, pIdx);
@@ -4064,6 +4107,23 @@ export function createWebGl2RdpRenderer(
     return outN;
   }
 
+  // @ref LLP 0004#d9 — All original band vertices lie on integer scanlines.
+  // Clipping can create fractional Y only at the near or far plane. At those
+  // intersections Z is exactly -1 or 1 - (1 + decalBias * 262144) / 131072.
+  // Pack that gap (0 for near, 1..4097 for far) with the primitive row, tagged
+  // below -1. Both encodings fit in 24 bits, preserving every float32 coordinate.
+  function writeFanVertex(o: number, x: number, y: number, z: number, pIdx: number): void {
+    vertBuf[o] = x;
+    if (Number.isInteger(y)) {
+      vertBuf[o + 1] = (y << 10) | pIdx;
+      vertBuf[o + 2] = z;
+    } else {
+      const gap = z === -1 ? 0 : (1 - z) * 131072;
+      vertBuf[o + 1] = y;
+      vertBuf[o + 2] = -2 - ((gap << 10) | pIdx);
+    }
+  }
+
   function emitPolyFanConstZ(
     n: number,
     xs: Float64Array,
@@ -4072,17 +4132,15 @@ export function createWebGl2RdpRenderer(
     pIdx: number,
   ): void {
     if (n < 3) return;
-    const vb = vertBuf;
-    let o = vertCount << 2;
+    let o = vertCount * 3;
     const x0 = xs[0], y0 = ys[0];
     for (let k = 1; k < n - 1; k += 2) {
       const k2 = k + 2 < n ? k + 2 : k + 1;
-      vb[o + 15] = pIdx;
-      vb[o] = x0; vb[o + 1] = y0; vb[o + 2] = zNdc; vb[o + 3] = pIdx;
-      vb[o + 4] = xs[k]; vb[o + 5] = ys[k]; vb[o + 6] = zNdc; vb[o + 7] = pIdx;
-      vb[o + 8] = xs[k + 1]; vb[o + 9] = ys[k + 1]; vb[o + 10] = zNdc; vb[o + 11] = pIdx;
-      vb[o + 12] = xs[k2]; vb[o + 13] = ys[k2]; vb[o + 14] = zNdc;
-      o += 16;
+      writeFanVertex(o + 0, x0, y0, zNdc, pIdx);
+      writeFanVertex(o + 3, xs[k], ys[k], zNdc, pIdx);
+      writeFanVertex(o + 6, xs[k + 1], ys[k + 1], zNdc, pIdx);
+      writeFanVertex(o + 9, xs[k2], ys[k2], zNdc, pIdx);
+      o += 12;
       vertCount += 4;
     }
   }
@@ -4096,8 +4154,7 @@ export function createWebGl2RdpRenderer(
     pIdx: number,
   ): void {
     if (n < 3) return;
-    const vb = vertBuf;
-    let o = vertCount << 2;
+    let o = vertCount * 3;
     const x0 = xs[0], y0 = ys[0];
     const z0 = (ds[0] - decalBias) * 2.0 - 1.0;
     for (let k = 1; k < n - 1; k += 2) {
@@ -4105,12 +4162,11 @@ export function createWebGl2RdpRenderer(
       const z1 = (ds[k] - decalBias) * 2.0 - 1.0;
       const z2 = (ds[k + 1] - decalBias) * 2.0 - 1.0;
       const z3 = (ds[k2] - decalBias) * 2.0 - 1.0;
-      vb[o + 15] = pIdx;
-      vb[o] = x0; vb[o + 1] = y0; vb[o + 2] = z0; vb[o + 3] = pIdx;
-      vb[o + 4] = xs[k]; vb[o + 5] = ys[k]; vb[o + 6] = z1; vb[o + 7] = pIdx;
-      vb[o + 8] = xs[k + 1]; vb[o + 9] = ys[k + 1]; vb[o + 10] = z2; vb[o + 11] = pIdx;
-      vb[o + 12] = xs[k2]; vb[o + 13] = ys[k2]; vb[o + 14] = z3;
-      o += 16;
+      writeFanVertex(o + 0, x0, y0, z0, pIdx);
+      writeFanVertex(o + 3, xs[k], ys[k], z1, pIdx);
+      writeFanVertex(o + 6, xs[k + 1], ys[k + 1], z2, pIdx);
+      writeFanVertex(o + 9, xs[k2], ys[k2], z3, pIdx);
+      o += 12;
       vertCount += 4;
     }
   }
@@ -4120,21 +4176,22 @@ export function createWebGl2RdpRenderer(
   function emitConvQuadClipped(
     x0l: number, x0r: number, y0: number,
     x1r: number, x1l: number, y1: number,
-    d0: number, d1: number, d2: number, d3: number,
-    minD: number, maxD: number, zLo: number, pIdx: number,
+    pIdx: number,
   ): void {
     const zHi = MAX_DEPTH;
+    const zLo = zState[ZS_DECAL];
+    const minD = Math.min(polyD[0], polyD[1], polyD[2], polyD[3]);
+    const maxD = Math.max(polyD[0], polyD[1], polyD[2], polyD[3]);
     if (maxD <= zLo || minD >= zHi) {
-      const z = maxD <= zLo ? -1.0 : Math.max(0.0, zHi - zLo) * 2.0 - 1.0;
+      const z = maxD <= zLo ? -1.0 : (zHi - zLo) * 2.0 - 1.0;
       writeQuadVerts(x0l, x0r, y0, x1r, x1l, y1, z, z, z, z, pIdx);
       return;
     }
 
-    polyX[0] = x0l; polyY[0] = y0; polyD[0] = d0;
-    polyX[1] = x0r; polyY[1] = y0; polyD[1] = d1;
-    polyX[2] = x1r; polyY[2] = y1; polyD[2] = d2;
-    polyX[3] = x1l; polyY[3] = y1; polyD[3] = d3;
-
+    polyX[0] = x0l; polyY[0] = y0;
+    polyX[1] = x0r; polyY[1] = y0;
+    polyX[2] = x1r; polyY[2] = y1;
+    polyX[3] = x1l; polyY[3] = y1;
     if (minD < zLo) {
       const loN = clipPolyByDepth(4, polyX, polyY, polyD, tmpPX, tmpPY, tmpPD, zLo, false);
       emitPolyFanConstZ(loN, tmpPX, tmpPY, -1.0, pIdx);
@@ -4164,12 +4221,14 @@ export function createWebGl2RdpRenderer(
     pIdx: number,
   ): void {
     const vb = vertBuf;
-    const o = vertCount << 2;
-    vb[o + 15] = pIdx;
-    vb[o] = x0l; vb[o + 1] = y0; vb[o + 2] = z0; vb[o + 3] = pIdx;
-    vb[o + 4] = x0r; vb[o + 5] = y0; vb[o + 6] = z1; vb[o + 7] = pIdx;
-    vb[o + 8] = x1r; vb[o + 9] = y1; vb[o + 10] = z2; vb[o + 11] = pIdx;
-    vb[o + 12] = x1l; vb[o + 13] = y1; vb[o + 14] = z3;
+    const o = vertCount * 3;
+    const top = (y0 << 10) | pIdx;
+    const bottom = (y1 << 10) | pIdx;
+    vb[o + 11] = z3;
+    vb[o] = x0l; vb[o + 1] = top; vb[o + 2] = z0;
+    vb[o + 3] = x0r; vb[o + 4] = top; vb[o + 5] = z1;
+    vb[o + 6] = x1r; vb[o + 7] = bottom; vb[o + 8] = z2;
+    vb[o + 9] = x1l; vb[o + 10] = bottom;
     vertCount += 4;
   }
 
@@ -4181,41 +4240,35 @@ export function createWebGl2RdpRenderer(
     x1r: number, x1l: number, y1: number,
     pIdx: number,
   ): void {
+    let z0: number, z1: number, z2: number, z3: number;
     if (!curZAffine) {
-      const z = zState[ZS_CONST];
-      writeQuadVerts(x0l, x0r, y0, x1r, x1l, y1, z, z, z, z, pIdx);
-      return;
+      z0 = z1 = z2 = z3 = zState[ZS_CONST];
+    } else {
+      const zs = zState;
+      const dx = zs[ZS_DX];
+      const zb0 = zs[ZS_BASE] + y0 * zs[ZS_DY];
+      const zb1 = zs[ZS_BASE] + y1 * zs[ZS_DY];
+      const d0 = zb0 + x0l * dx;
+      const d1 = zb0 + x0r * dx;
+      const d2 = zb1 + x1r * dx;
+      const d3 = zb1 + x1l * dx;
+      const zLo = zs[ZS_DECAL];
+      if (Math.min(d0, d1, d2, d3) < zLo || Math.max(d0, d1, d2, d3) > MAX_DEPTH) {
+        // Keep fractional depths in unboxed scratch across the slow-path call.
+        polyD[0] = d0;
+        polyD[1] = d1;
+        polyD[2] = d2;
+        polyD[3] = d3;
+        emitConvQuadClipped(x0l, x0r, y0, x1r, x1l, y1, pIdx);
+        return;
+      }
+      const bias = zLo * 2.0 + 1.0;
+      z0 = d0 * 2.0 - bias;
+      z1 = d1 * 2.0 - bias;
+      z2 = d2 * 2.0 - bias;
+      z3 = d3 * 2.0 - bias;
     }
-    const zs = zState;
-    const zBaseS = zs[ZS_BASE];
-    const zDxS = zs[ZS_DX];
-    const zDyS = zs[ZS_DY];
-    const zb0 = zBaseS + y0 * zDyS;
-    const zb1 = zBaseS + y1 * zDyS;
-    const d0 = zb0 + x0l * zDxS;
-    const d1 = zb0 + x0r * zDxS;
-    const d2 = zb1 + x1r * zDxS;
-    const d3 = zb1 + x1l * zDxS;
-    const zLo = zs[ZS_DECAL];
-    const min01 = d0 < d1 ? d0 : d1;
-    const min23 = d2 < d3 ? d2 : d3;
-    const minD = min01 < min23 ? min01 : min23;
-    const max01 = d0 > d1 ? d0 : d1;
-    const max23 = d2 > d3 ? d2 : d3;
-    const maxD = max01 > max23 ? max01 : max23;
-    if (minD < zLo || maxD > MAX_DEPTH) {
-      emitConvQuadClipped(x0l, x0r, y0, x1r, x1l, y1, d0, d1, d2, d3, minD, maxD, zLo, pIdx);
-      return;
-    }
-    const zBias = zLo * 2.0 + 1.0;
-    writeQuadVerts(
-      x0l, x0r, y0, x1r, x1l, y1,
-      d0 * 2.0 - zBias,
-      d1 * 2.0 - zBias,
-      d2 * 2.0 - zBias,
-      d3 * 2.0 - zBias,
-      pIdx,
-    );
+    writeQuadVerts(x0l, x0r, y0, x1r, x1l, y1, z0, z1, z2, z3, pIdx);
   }
 
   // Direct-to-primBuf fast path for Fill_Rectangle (non-FILL) and Texture_Rectangle / Flip.
@@ -4296,7 +4349,9 @@ export function createWebGl2RdpRenderer(
     }
     if (primProg > openSegProg) openSegProg = primProg;
     const pIdx = primCount++;
-    const o = pIdx << 6;
+    if (pIdx === 0) beginRun(-1);
+    if (pIdx < probeLimit) run.keys[pIdx * KEY_WORDS] = -1; // rectangle replaces any prior triangle
+    const o = pIdx * 60;
     const pb = primBuf;
     const hwBlend = (pKey >>> 4) & 7;
     pb[o + 51] = regs[R_COMB1];
@@ -4351,11 +4406,11 @@ export function createWebGl2RdpRenderer(
     }
 
     if ((usageFlags & 64) !== 0) {
-      pb[o + 61] = regs[R_KEY_R_LO];
-      pb[o + 60] = regs[R_KEY_GB_LO];
+      pb[o + 42] = regs[R_KEY_R_LO];
+      pb[o + 38] = regs[R_KEY_GB_LO];
     }
     if ((usageFlags & 128) !== 0) {
-      pb[o + 62] = regs[R_RDP_PRIMS];
+      pb[o + 34] = regs[R_RDP_PRIMS];
     }
 
     // Rects always have constant vertex Z (zero slopes).
@@ -4373,18 +4428,12 @@ export function createWebGl2RdpRenderer(
 
     const scXMin = curScXMin;
     const scXMax = curScXMax;
-    const yTop = minLine > 0 ? minLine : 0;
-    const yBot = activeColorH < maxLine + 1 ? activeColorH : maxLine + 1;
+    const yTop = Math.max(0, minLine);
+    const yBot = Math.min(activeColorH, maxLine + 1);
     const rx0 = cycleMode === 3 ? Math.max(0, xh >> 15) : Math.max(scXMin, (xh >> 15) - 1);
     const rx1 = cycleMode === 3 ? Math.min(activeColorW, (xl >> 15) + 1) : Math.min(scXMax, (xl >> 15) + 2);
     if (rx1 > rx0 && yBot > yTop) {
-      const vb = vertBuf;
-      const vo = vertCount << 2;
-      vb[vo + 15] = pIdx;
-      vb[vo] = rx0; vb[vo + 1] = yTop; vb[vo + 2] = zConst; vb[vo + 3] = pIdx;
-      vb[vo + 4] = rx1; vb[vo + 5] = yTop; vb[vo + 6] = zConst; vb[vo + 7] = pIdx;
-      vb[vo + 8] = rx1; vb[vo + 9] = yBot; vb[vo + 10] = zConst; vb[vo + 11] = pIdx;
-      vb[vo + 12] = rx0; vb[vo + 13] = yBot; vb[vo + 14] = zConst;
+      writeQuadVerts(rx0, rx1, yTop, rx1, rx0, yBot, zConst, zConst, zConst, zConst, pIdx);
       const ex0 = Math.max(scXMin, xh >> 15);
       const ex1 = Math.min(scXMax, (xl >> 15) + 1);
       // Only opaque non-blended, non-alpha-tested, non-Z-compared rectangles establish
@@ -4440,7 +4489,6 @@ export function createWebGl2RdpRenderer(
           }
         }
       }
-      vertCount += 4;
     }
     batchDrawCount++;
   }
@@ -4456,8 +4504,8 @@ export function createWebGl2RdpRenderer(
   ): void {
     const yl = sext14(w0);
     const yh = sext14(w1);
-    const minLine = (yh > scYlo ? yh : scYlo) >> 2;
-    const maxLine = ((yl < scYhi ? yl : scYhi) - 1) >> 2;
+    const minLine = Math.max(yh, scYlo) >> 2;
+    const maxLine = (Math.min(yl, scYhi) - 1) >> 2;
     if (maxLine < minLine || scXhi <= scXlo) return;
 
     if (!curBatchTargetBound) {
@@ -4549,7 +4597,7 @@ export function createWebGl2RdpRenderer(
     if (primProg > openSegProg) openSegProg = primProg;
 
     const pIdx = primCount++;
-    const o = pIdx << 6;
+    const o = pIdx * 60;
     const pb = primBuf;
     const hwBlend = (pKey >>> 4) & 7;
     // Touch highest primBuf offset first so TurboFan can eliminate intermediate bounds checks.
@@ -4649,141 +4697,159 @@ export function createWebGl2RdpRenderer(
       pb[o + 56] = regs[R_BLEND];
     }
     if ((triUsage & 64) !== 0) {
-      pb[o + 61] = regs[R_KEY_R_LO];
-      pb[o + 60] = regs[R_KEY_GB_LO];
+      pb[o + 42] = regs[R_KEY_R_LO];
+      pb[o + 38] = regs[R_KEY_GB_LO];
     }
     if ((triUsage & 128) !== 0) {
-      pb[o + 62] = regs[R_RDP_PRIMS];
+      pb[o + 34] = regs[R_RDP_PRIMS];
     }
 
-    if ((pKey & 3) === 0) {
-      curZAffine = false;
-      zState[ZS_CONST] = 0.0;
-    } else {
+    const hasDepth = (pKey & 3) !== 0;
+    if (hasDepth) {
       pendingDrawsUsedDepth = true;
       pendingDepthTarget = activeDepth;
-      let z0i = 0, dzDx = 0, dzDe = 0, dzDy = 0;
-      if ((op & 1) !== 0) {
-        dzDe = i32[at2 + 3];
-        dzDy = i32[at2 + 2];
-        z0i = i32[at2 + 1];
-        dzDx = i32[at2];
-      }
-      const zMode = (om1 >>> 10) & 3;
-      let decalBias = 0.0;
-      if (zMode === 3) {
-        // Match N64 ZMODE_DEC dz tolerance (pixel.rs:1113): hardware rounds dz up and
-        // doubles memory_dz for precision < 3, so sloped decals need >128 18-bit Z units.
-        const dz18 = Math.abs(dzDx >> 13) + Math.abs(dzDy >> 13);
-        const tol18 = Math.min(Math.max(dz18 * 2, 128), 4096);
-        decalBias = tol18 * INV_262144;
-      }
-      const primDepthMode = (om1 & 4) !== 0;
-      const z0Unwrapped = z0i < -0x40000000 ? z0i + 4294967296.0 : z0i;
-      if (primDepthMode || (dzDx === 0 && dzDe === 0 && dzDy === 0)) {
-        const zVal = primDepthMode
-          ? ((regs[R_PRIM_DEPTH] >>> 16) & 0x7fff) << 3
-          : Math.max(0, Math.min(0x3ffff, Math.floor(z0Unwrapped * INV_8192)));
-        const depth = Math.max(0.0, Math.min(MAX_DEPTH, zVal * INV_262144) - decalBias);
-        curZAffine = false;
-        zState[ZS_CONST] = depth * 2.0 - 1.0;
-      } else {
-        const doOff = (flags & 2) !== 0;
-        const deh = dzDe & ~0x1ff;
-        const dyh = dzDy & ~0x1ff;
-        const diffZ = doOff ? deh - (deh >> 2) - dyh + (dyh >> 2) : 0;
-        const zOrig = z0Unwrapped + diffZ;
-        const zRefX = (xh + (doOff ? 3 * dxhdy : 0)) * INV_32768;
-        const zRefY = yh >> 2;
-        const zDy = dzDe - (dxhdy * INV_8192) * dzDx;
-        curZAffine = true;
-        zState[ZS_BASE] = (zOrig - zRefX * dzDx - zRefY * zDy) * INV_Z_SCALE;
-        zState[ZS_DX] = dzDx * INV_Z_SCALE;
-        zState[ZS_DY] = zDy * INV_Z_SCALE;
-        zState[ZS_DECAL] = decalBias;
-      }
     }
-
+    const useZ = hasDepth && (op & 1) !== 0;
+    const dzDe = useZ ? i32[at2 + 3] : 0;
+    const dzDy = useZ ? i32[at2 + 2] : 0;
+    const z0i = useZ ? i32[at2 + 1] : 0;
+    const dzDx = useZ ? i32[at2] : 0;
     const scXMin = curScXMin;
     const scXMax = curScXMax;
-    const yTop = minLine > 0 ? minLine : 0;
-    const yBot = activeColorH < maxLine + 1 ? activeColorH : maxLine + 1;
+    const yTop = Math.max(0, minLine);
+    const yBot = Math.min(activeColorH, maxLine + 1);
     const yhBase = yh & ~3;
     const yMidSub = ym;
-    const yMidLine = yMidSub >> 2;
-    const split = yMidSub & 3;
-    const totalH = yBot - yTop;
-    if (totalH > 0 && totalH <= 4 && yMidLine >= yTop && yMidLine < yBot && split !== 0) {
-      // Short triangle straddling a fractional knee: emit 1 tight bounding quad instead of 2-3 stacked quads.
-      const s0 = yTop << 2;
-      const s1 = (yBot << 2) - 1;
-      const xh0 = xh + (s0 - yhBase) * dxhdy;
-      const xh1 = xh + (s1 - yhBase) * dxhdy;
-      const xm0 = xm + (s0 - yhBase) * dxmdy;
-      const xm1 = xm + (yMidSub - 1 - yhBase) * dxmdy;
-      const xl1 = xl + (s1 - yMidSub) * dxldy;
-      let bMin = xh0 < xh1 ? xh0 : xh1;
-      let bMax = xh0 > xh1 ? xh0 : xh1;
-      if (xm0 < bMin) bMin = xm0;
-      if (xm0 > bMax) bMax = xm0;
-      if (xm1 < bMin) bMin = xm1;
-      if (xm1 > bMax) bMax = xm1;
-      if (xl < bMin) bMin = xl;
-      if (xl > bMax) bMax = xl;
-      if (xl1 < bMin) bMin = xl1;
-      if (xl1 > bMax) bMax = xl1;
-      if (bMax >= 0x400_0000 || bMin < -0x400_0000) {
-        if (scXMax > scXMin) emitConvQuad(scXMin, scXMax, yTop, scXMax, scXMin, yBot, pIdx);
-      } else if (bMax >= ((scXMin - 1) << 15) && bMin <= ((scXMax + 1) << 15)) {
-        const qx0r = (bMin >> 15) - 1;
-        const qx1r = ((bMax + 32767) >> 15) + 1;
-        const qx0 = qx0r > scXMin ? qx0r : scXMin;
-        const qx1 = qx1r < scXMax ? qx1r : scXMax;
-        if (qx1 > qx0) emitConvQuad(qx0, qx1, yTop, qx1, qx0, yBot, pIdx);
+    if (pIdx === 0) beginRun(w0);
+    const k = pIdx * KEY_WORDS;
+    const key = run.keys;
+    let reused = false;
+    if (pIdx < probeLimit) {
+      // w0 is only a lookup hint. Verify the eight raw edge words, clipped
+      // bounds, and all depth inputs. Since writes append in order, matching
+      // the start cursor proves no preceding primitive overwrote this range.
+      const clipX = (scXMin << 16) | scXMax;
+      const clipY = (yTop << 16) | yBot;
+      const depthMode = hasDepth ? om1 & 0xc04 : -1;
+      if (pIdx < run.count && key[k] === w0 && key[k + 1] === w1 &&
+          key[k + 2] === w2 && key[k + 3] === w3 && key[k + 4] === w4 && key[k + 5] === w5 &&
+          key[k + 6] === w6 && key[k + 7] === w7 &&
+          key[k + 8] === clipX && key[k + 9] === clipY &&
+          key[k + 10] === depthMode && key[k + 11] === regs[R_PRIM_DEPTH] &&
+          key[k + 12] === dzDe && key[k + 13] === dzDy && key[k + 14] === z0i && key[k + 15] === dzDx &&
+          key[k + 16] === vertCount) {
+        vertCount = key[k + 17];
+        probeLimit = Math.min(maxCachedPrims, pIdx + 33);
+        reused = true;
+      } else {
+        key[k] = w0; key[k + 1] = w1; key[k + 2] = w2; key[k + 3] = w3;
+        key[k + 4] = w4; key[k + 5] = w5; key[k + 6] = w6; key[k + 7] = w7;
+        key[k + 8] = clipX; key[k + 9] = clipY;
+        key[k + 10] = depthMode; key[k + 11] = regs[R_PRIM_DEPTH];
+        key[k + 12] = dzDe; key[k + 13] = dzDy; key[k + 14] = z0i; key[k + 15] = dzDx;
+        key[k + 16] = vertCount;
       }
-    } else {
-      const uEnd = yBot < (yTop > yMidLine ? yTop : yMidLine) ? yBot : (yTop > yMidLine ? yTop : yMidLine);
-      if (uEnd > yTop) {
-        emitLinearBand(yTop, uEnd, xh, dxhdy, yhBase, xm, dxmdy, yhBase, pIdx);
+    }
+    if (!reused) {
+      if (!hasDepth) {
+        curZAffine = false;
+        zState[ZS_CONST] = 0.0;
+      } else {
+        const zMode = (om1 >>> 10) & 3;
+        let decalBias = 0.0;
+        if (zMode === 3) {
+          // Match N64 ZMODE_DEC dz tolerance (pixel.rs:1113): hardware rounds dz up and
+          // doubles memory_dz for precision < 3, so sloped decals need >128 18-bit Z units.
+          const dz18 = Math.abs(dzDx >> 13) + Math.abs(dzDy >> 13);
+          const tol18 = Math.min(Math.max(dz18 * 2, 128), 4096);
+          decalBias = tol18 * INV_262144;
+        }
+        const primDepthMode = (om1 & 4) !== 0;
+        const z0Unwrapped = z0i < -0x40000000 ? z0i + 4294967296.0 : z0i;
+        if (primDepthMode || (dzDx === 0 && dzDe === 0 && dzDy === 0)) {
+          const zVal = primDepthMode
+            ? ((regs[R_PRIM_DEPTH] >>> 16) & 0x7fff) << 3
+            : Math.max(0, Math.min(0x3ffff, Math.floor(z0Unwrapped * INV_8192)));
+          const depth = Math.max(0.0, Math.min(MAX_DEPTH, zVal * INV_262144) - decalBias);
+          curZAffine = false;
+          zState[ZS_CONST] = depth * 2.0 - 1.0;
+        } else {
+          const doOff = (flags & 2) !== 0;
+          const deh = dzDe & ~0x1ff;
+          const dyh = dzDy & ~0x1ff;
+          const diffZ = doOff ? deh - (deh >> 2) - dyh + (dyh >> 2) : 0;
+          const zOrig = z0Unwrapped + diffZ;
+          const zRefX = (xh + (doOff ? 3 * dxhdy : 0)) * INV_32768;
+          const zRefY = yh >> 2;
+          const zDy = dzDe - (dxhdy * INV_8192) * dzDx;
+          curZAffine = true;
+          zState[ZS_BASE] = (zOrig - zRefX * dzDx - zRefY * zDy) * INV_Z_SCALE;
+          zState[ZS_DX] = dzDx * INV_Z_SCALE;
+          zState[ZS_DY] = zDy * INV_Z_SCALE;
+          zState[ZS_DECAL] = decalBias;
+        }
       }
-      if (split === 0) {
-        // Integer-aligned knee: scanline yMidLine uses (xh, xl) across all 4 sublines, merging cleanly into lower band.
-        if (yBot > uEnd) {
-          emitLinearBand(uEnd, yBot, xh, dxhdy, yhBase, xl, dxldy, yMidSub, pIdx);
+
+      const yMidLine = yMidSub >> 2;
+      const split = yMidSub & 3;
+      const totalH = yBot - yTop;
+      if (totalH > 0 && totalH <= 4 && yMidLine >= yTop && yMidLine < yBot && split !== 0) {
+        // Short triangle straddling a fractional knee: emit 1 tight bounding quad instead of 2-3 stacked quads.
+        const s0 = yTop << 2;
+        const s1 = (yBot << 2) - 1;
+        const xh0 = xh + (s0 - yhBase) * dxhdy;
+        const xh1 = xh + (s1 - yhBase) * dxhdy;
+        const xm0 = xm + (s0 - yhBase) * dxmdy;
+        const xm1 = xm + (yMidSub - 1 - yhBase) * dxmdy;
+        const xl1 = xl + (s1 - yMidSub) * dxldy;
+        const bMin = Math.min(xh0, xh1, xm0, xm1, xl, xl1);
+        const bMax = Math.max(xh0, xh1, xm0, xm1, xl, xl1);
+        if (bMax >= 0x400_0000 || bMin < -0x400_0000) {
+          if (scXMax > scXMin) emitConvQuad(scXMin, scXMax, yTop, scXMax, scXMin, yBot, pIdx);
+        } else if (bMax >= ((scXMin - 1) << 15) && bMin <= ((scXMax + 1) << 15)) {
+          const qx0r = (bMin >> 15) - 1;
+          const qx1r = ((bMax + 32767) >> 15) + 1;
+          const qx0 = Math.max(qx0r, scXMin);
+          const qx1 = Math.min(qx1r, scXMax);
+          if (qx1 > qx0) emitConvQuad(qx0, qx1, yTop, qx1, qx0, yBot, pIdx);
         }
       } else {
-        if (yMidLine >= yTop && yMidLine < yBot) {
-          const baseSub = yMidLine << 2;
-          const xh0 = xh + (baseSub - yhBase) * dxhdy;
-          const xh3 = xh0 + 3 * dxhdy;
-          const xm0 = xm + (baseSub - yhBase) * dxmdy;
-          const xm1 = xm0 + (split - 1) * dxmdy;
-          const xl1 = xl + (3 - split) * dxldy;
-          let mMin = xh0 < xh3 ? xh0 : xh3;
-          let mMax = xh0 > xh3 ? xh0 : xh3;
-          if (xm0 < mMin) mMin = xm0;
-          if (xm0 > mMax) mMax = xm0;
-          if (xm1 < mMin) mMin = xm1;
-          if (xm1 > mMax) mMax = xm1;
-          if (xl < mMin) mMin = xl;
-          if (xl > mMax) mMax = xl;
-          if (xl1 < mMin) mMin = xl1;
-          if (xl1 > mMax) mMax = xl1;
-          if (mMax >= 0x400_0000 || mMin < -0x400_0000) {
-            if (scXMax > scXMin) emitConvQuad(scXMin, scXMax, yMidLine, scXMax, scXMin, yMidLine + 1, pIdx);
-          } else {
-            const qx0r = (mMin >> 15) - 1;
-            const qx1r = ((mMax + 32767) >> 15) + 1;
-            const qx0 = qx0r > scXMin ? qx0r : scXMin;
-            const qx1 = qx1r < scXMax ? qx1r : scXMax;
-            if (qx1 > qx0) emitConvQuad(qx0, qx1, yMidLine, qx1, qx0, yMidLine + 1, pIdx);
+        const uEnd = Math.min(yBot, Math.max(yTop, yMidLine));
+        if (uEnd > yTop) {
+          emitLinearBand(yTop, uEnd, xh, dxhdy, yhBase, xm, dxmdy, yhBase, pIdx);
+        }
+        if (split === 0) {
+          // Integer-aligned knee: scanline yMidLine uses (xh, xl) across all 4 sublines, merging cleanly into lower band.
+          if (yBot > uEnd) {
+            emitLinearBand(uEnd, yBot, xh, dxhdy, yhBase, xl, dxldy, yMidSub, pIdx);
+          }
+        } else {
+          if (yMidLine >= yTop && yMidLine < yBot) {
+            const baseSub = yMidLine << 2;
+            const xh0 = xh + (baseSub - yhBase) * dxhdy;
+            const xh3 = xh0 + 3 * dxhdy;
+            const xm0 = xm + (baseSub - yhBase) * dxmdy;
+            const xm1 = xm0 + (split - 1) * dxmdy;
+            const xl1 = xl + (3 - split) * dxldy;
+            const mMin = Math.min(xh0, xh3, xm0, xm1, xl, xl1);
+            const mMax = Math.max(xh0, xh3, xm0, xm1, xl, xl1);
+            if (mMax >= 0x400_0000 || mMin < -0x400_0000) {
+              if (scXMax > scXMin) emitConvQuad(scXMin, scXMax, yMidLine, scXMax, scXMin, yMidLine + 1, pIdx);
+            } else {
+              const qx0r = (mMin >> 15) - 1;
+              const qx1r = ((mMax + 32767) >> 15) + 1;
+              const qx0 = Math.max(qx0r, scXMin);
+              const qx1 = Math.min(qx1r, scXMax);
+              if (qx1 > qx0) emitConvQuad(qx0, qx1, yMidLine, qx1, qx0, yMidLine + 1, pIdx);
+            }
+          }
+          const lStart = Math.max(yTop, yMidLine + 1);
+          if (yBot > lStart) {
+            emitLinearBand(lStart, yBot, xh, dxhdy, yhBase, xl, dxldy, yMidSub, pIdx);
           }
         }
-        const lStart = yTop > (yBot < yMidLine + 1 ? yBot : yMidLine + 1) ? yTop : (yBot < yMidLine + 1 ? yBot : yMidLine + 1);
-        if (yBot > lStart) {
-          emitLinearBand(lStart, yBot, xh, dxhdy, yhBase, xl, dxldy, yMidSub, pIdx);
-        }
       }
+      if (pIdx < probeLimit) key[k + 17] = vertCount;
     }
     if (yTop < activeColor.minYDrawn) activeColor.minYDrawn = yTop;
     if (activeColor.invalidatedByHost || activeColor.needsFullCoverage) {
@@ -4875,14 +4941,12 @@ export function createWebGl2RdpRenderer(
       curTmemRowIsCpu = false;
       curTmemRowPatched = false;
       curTmemRowFullFailed = false;
-      curTmemOk = false;
       curFastTexKey = -1;
     } else if (changedMask !== 0) {
       curChunkDirty |= changedMask;
       curTmemRowValidMask &= ~changedMask;
       curTmemRowPatched = true;
       if ((curTmemOkMask & changedMask) !== 0) {
-        curTmemOk = false;
         curFastTexKey = -1;
       }
     }
@@ -4943,7 +5007,6 @@ export function createWebGl2RdpRenderer(
         curChunkDirty |= hi & ~((1 << c0) - 1);
       }
       curTmemRowValidMask = 0;
-      curTmemOk = false;
       curFastTexKey = -1;
     } else if (diff !== 0) {
       // Invalidate only the 128-byte (64-u16) TMEM chunks touched by [start .. start + count).
@@ -4955,7 +5018,6 @@ export function createWebGl2RdpRenderer(
       curTmemRowValidMask &= ~patchMask;
       curTmemRowPatched = true;
       if ((curTmemOkMask & patchMask) !== 0) {
-        curTmemOk = false;
         curFastTexKey = -1;
       }
     }
@@ -5052,7 +5114,6 @@ export function createWebGl2RdpRenderer(
             tilesDirtyMask = 0xff;
             curTileSetValidMask = 0;
             singleTileRow.fill(-1);
-            curTmemOk = false;
             curFastTexKey = -1;
             tilesInitDone = true;
           } else {
@@ -5073,7 +5134,6 @@ export function createWebGl2RdpRenderer(
                 tilesDirtyMask |= bit;
                 curTileSetValidMask &= ~bit;
                 singleTileRow[t] = -1;
-                if ((curTmemOkKey & bit) !== 0) curTmemOk = false;
                 if ((curFastTexNeed & bit) !== 0) curFastTexKey = -1;
               }
             }
@@ -5101,7 +5161,6 @@ export function createWebGl2RdpRenderer(
             tilesDirtyMask |= bit;
             curTileSetValidMask &= ~bit;
             singleTileRow[tile] = -1;
-            if ((curTmemOkKey & bit) !== 0) curTmemOk = false;
             if ((curFastTexNeed & bit) !== 0) curFastTexKey = -1;
           }
           if (count > 0) {
@@ -5126,7 +5185,6 @@ export function createWebGl2RdpRenderer(
             tilesDirtyMask |= bit;
             curTileSetValidMask &= ~bit;
             singleTileRow[tile] = -1;
-            if ((curTmemOkKey & bit) !== 0) curTmemOk = false;
             if ((curFastTexNeed & bit) !== 0) curFastTexKey = -1;
           }
           const w2Lo = i32[i2 + 4];
@@ -5195,7 +5253,6 @@ export function createWebGl2RdpRenderer(
             if (curBatchTargetBound && activeColor) setViewport(activeColor.physW, activeColor.physH);
             curTmemRowValidMask = 0;
             curTmemRow = -1;
-            curTmemOk = false;
             curFastTexKey = -1;
           }
           i += FB_TO_TMEM_WORDS;
@@ -5236,7 +5293,6 @@ export function createWebGl2RdpRenderer(
             tilesDirtyMask |= bit;
             curTileSetValidMask &= ~bit;
             singleTileRow[tile] = -1;
-            if ((curTmemOkKey & bit) !== 0) curTmemOk = false;
             if ((curFastTexNeed & bit) !== 0) curFastTexKey = -1;
           }
           break;
@@ -5251,7 +5307,6 @@ export function createWebGl2RdpRenderer(
             tilesDirtyMask |= bit;
             curTileSetValidMask &= ~bit;
             singleTileRow[tile] = -1;
-            if ((curTmemOkKey & bit) !== 0) curTmemOk = false;
             if ((curFastTexNeed & bit) !== 0) curFastTexKey = -1;
           }
           break;
@@ -5303,6 +5358,11 @@ export function createWebGl2RdpRenderer(
               if (isZFill) {
                 if (primCount > primBase && pendingDrawsUsedDepth) {
                   flushDraws(false);
+                }
+                const boundZ = activeColor?.lastDt;
+                if (!hasZ && boundZ && boundZ.zBase === cBase && boundZ.width === fbW &&
+                    x0 === 0 && y0 === 0 && x1 >= fbW - 1 && y1 >= boundZ.height - 1) {
+                  discardBoundDepth();
                 }
                 knownZBases.add(cBase);
                 const seq = ++zClearSeq;
@@ -5394,7 +5454,7 @@ export function createWebGl2RdpRenderer(
                         setFbo(getOrCreateZFbo(hostCt, dt));
                         setScissor(false);
                         if (!glDepthWrite) { gl.depthMask(true); glDepthWrite = true; }
-                        gl.clearDepth(1.0);
+                        setClearDepth(1.0);
                         gl.clear(gl.DEPTH_BUFFER_BIT);
                         stats.clears = (stats.clears ?? 0) + 1;
                         dt.initialized = true;
@@ -5498,6 +5558,7 @@ export function createWebGl2RdpRenderer(
   }
 
   function invalidateAll(): void {
+    discardBoundDepth();
     resetStagingCursors();
     if (chunkNextId > (MAX_TMEM_CHUNKS >>> 1)) {
       chunkNextId = 1;
@@ -5661,7 +5722,7 @@ export function createWebGl2RdpRenderer(
     setBlend(0);
     setScissor(false);
     setProgram(presentProg);
-    bindTex3(matched.tex);
+    if (glTex3 !== matched.tex) bindTex3(matched.tex);
     if (lastUvOffX !== uOff || lastUvOffY !== vOff) {
       gl.uniform2f(uUvOffset, uOff, vOff);
       lastUvOffX = uOff;

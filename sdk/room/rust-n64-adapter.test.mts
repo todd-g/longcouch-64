@@ -1849,3 +1849,30 @@ test('silent AI DMA returns audio: null without PCM allocation and steady-state 
     machine.close();
   }
 });
+
+test('snapshot slots reject stale corrections after wrap and trace samples retain chronological order', async () => {
+  for (const paged of [true, false]) {
+    const m = await openRustN64Machine({
+      wasm: wasmBytes, rom: fourCart, format: 'cartridge', ramMiB: 4,
+      gameId: 'three-frames-late', contentId: 'sunset-four-cart',
+      activeSlots: [0, 1], localSlot: 0, delay: 0, rollbackMax: 2, paged,
+      stepTrace: { maxSamples: 3 },
+    });
+    try {
+      for (let f = 0; f < 8; f++) m.step({ pads: { 0: ZERO_INPUT, 1: ZERO_INPUT } });
+      const prior = m.diagnostics().stepTrace!;
+      assert.deepEqual(prior.samples.map(s => s.frame), [6, 7, 8]);
+      m.step({ pads: { 0: ZERO_INPUT }, arrivals: [{ slot: 1, frame: 6, pad: pad(1) }] });
+      assert.equal(m.diagnostics().replayFrames, 2);
+      assert.deepEqual(m.diagnostics().stepTrace!.samples.map(s => s.frame), [7, 8, 9]);
+      assert.deepEqual(prior.samples.map(s => s.frame), [6, 7, 8]);
+      // Frame 5 aliases frame 8. A tag mismatch must fail before restoring that pointer.
+      assert.throws(() => m.step({
+        pads: { 0: ZERO_INPUT }, arrivals: [{ slot: 1, frame: 5, pad: pad(1) }],
+      }), /outside retained window/);
+      assert.equal(m.diagnostics().failedRollbacks, 1);
+    } finally {
+      m.close();
+    }
+  }
+});

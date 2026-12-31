@@ -574,8 +574,10 @@ export async function openRustN64Machine(options: RustN64OpenOptions): Promise<R
   let curFrameHadReadback = false;
   let consecutive1ViFboFrames = 0;
 
-  // Bounded snapshot ring keyed by pre-step frame number.
-  const snapRing = new Map<number, number>();
+  // The pre-step head and rollbackMax predecessors occupy distinct slots.
+  // Full frame tags distinguish wrapped entries even after high-frame imports.
+  const snapPtrs = new Uint32Array(rollbackMax + 1);
+  const snapFrames = new Float64Array(snapPtrs.length).fill(-1);
   let lastSnapFrame = -1;
 
   // Hoisted Wasm export refs & cached memory views to minimize per-frame boundary & GC overhead.
@@ -594,7 +596,7 @@ export async function openRustN64Machine(options: RustN64OpenOptions): Promise<R
   const audioFramesFn = exports.oc_audio_frames ?? null;
   const audioRateFn = exports.oc_audio_rate ?? null;
   const audioPtrFn = exports.oc_audio_ptr ?? null;
-  const reuseViMeta = gpuRenderer !== null && isBuiltinWebGl2RdpRenderer(gpuRenderer);
+  const builtinRenderer = gpuRenderer !== null && isBuiltinWebGl2RdpRenderer(gpuRenderer);
   let lastSkipVi = -1;
   let cachedWasmBuf: ArrayBuffer | null = null;
   let cachedWasmU8: Uint8Array | null = null;
@@ -635,6 +637,21 @@ export async function openRustN64Machine(options: RustN64OpenOptions): Promise<R
     return cachedWasmU8!;
   }
 
+  // Reuse recurring INIT/clear packet views only for the synchronous built-in
+  // renderer. A memory growth replaces the buffer and detaches all old views.
+  const packetViews = new Array<Uint8Array | undefined>(32);
+  function packetView(ptr: number, len: number): Uint8Array {
+    const bytes = getWasmU8();
+    if (!builtinRenderer) return bytes.subarray(ptr, ptr + len);
+    const slot = (len >>> 3) & 31;
+    let view = packetViews[slot];
+    if (!view || view.buffer !== bytes.buffer || view.byteOffset !== ptr || view.byteLength !== len) {
+      view = bytes.subarray(ptr, ptr + len);
+      packetViews[slot] = view;
+    }
+    return view;
+  }
+
   function getCachedPicture(surface: PictureSurface | null, width: number, height: number): MachinePicture {
     if (
       cachedSwPicture !== null &&
@@ -656,44 +673,33 @@ export async function openRustN64Machine(options: RustN64OpenOptions): Promise<R
     if (closed) throw new Error('Rust N64 machine is closed');
   }
 
+  function snapshotAt(f: number): number {
+    const slot = f % snapPtrs.length;
+    return snapFrames[slot] === f ? snapPtrs[slot] : 0;
+  }
+
   function clearSnapRing(): void {
-    for (const ptr of snapRing.values()) freeSnap(ptr);
-    snapRing.clear();
+    for (let i = 0; i < snapPtrs.length; i++) {
+      if (snapPtrs[i]) freeSnap(snapPtrs[i]);
+    }
+    snapPtrs.fill(0);
+    snapFrames.fill(-1);
     lastSnapFrame = -1;
   }
 
   function saveSnapshotAt(f: number): void {
-    const existing = snapRing.get(f);
-    if (existing) {
-      freeSnap(existing);
-      snapRing.delete(f);
+    const slot = f % snapPtrs.length;
+    if (snapPtrs[slot]) {
+      freeSnap(snapPtrs[slot]);
+      snapPtrs[slot] = 0;
+      snapFrames[slot] = -1;
     }
-    const prevPtr = paged && lastSnapFrame >= 0 ? (snapRing.get(lastSnapFrame) ?? 0) : 0;
+    const prevPtr = paged && lastSnapFrame >= 0 ? snapshotAt(lastSnapFrame) : 0;
     const ptr = paged ? exports.oc_save_pages(handle, prevPtr) : exports.oc_snapshot(handle);
     if (!ptr) throw new Error('Rust N64 snapshot allocation failed');
-    snapRing.set(f, ptr);
+    snapPtrs[slot] = ptr;
+    snapFrames[slot] = f;
     lastSnapFrame = f;
-
-    // Evict snapshots older than rollbackMax frames behind current head.
-    const keepFrom = Math.max(0, Math.max(frame, f) - rollbackMax);
-    if (keepFrom > 0 && snapRing.size > rollbackMax + 1) {
-      const oldest = keepFrom - 1;
-      const oldPtr = snapRing.get(oldest);
-      if (oldPtr !== undefined) {
-        freeSnap(oldPtr);
-        snapRing.delete(oldest);
-        if (lastSnapFrame === oldest) lastSnapFrame = -1;
-      }
-      if (snapRing.size > rollbackMax + 1) {
-        for (const [savedFrame, savedPtr] of snapRing) {
-          if (savedFrame < keepFrom) {
-            freeSnap(savedPtr);
-            snapRing.delete(savedFrame);
-            if (lastSnapFrame === savedFrame) lastSnapFrame = -1;
-          }
-        }
-      }
-    }
   }
 
   function resolvePad(slot: Slot, targetFrame: number): PadInput {
@@ -1088,6 +1094,7 @@ export async function openRustN64Machine(options: RustN64OpenOptions): Promise<R
   const traceWorstCount = Math.max(1, Math.trunc(traceOpt?.worstCount ?? 24));
   const traceOnSample = traceOpt?.onSample ?? null;
   const traceSamples: RustN64StepTraceSample[] = [];
+  let traceHead = 0;
   const traceWorst: RustN64StepTraceSample[] = [];
   const traceTierTransitions: RustN64StepTraceSample[] = [];
   let traceTotalSteps = 0;
@@ -1337,7 +1344,7 @@ export async function openRustN64Machine(options: RustN64OpenOptions): Promise<R
                 const hasZ = parExports.oc_rdp_batch_meta(handle, 2) !== 0;
                 const batchRows = parExports.oc_rdp_batch_meta(handle, 4) >>> 0;
                 const ptr = parExports.oc_rdp_queue_ptr(handle) >>> 0;
-                const bytes = getWasmU8().subarray(ptr, ptr + len);
+                const bytes = packetView(ptr, len);
                 const tG0 = measureTiming ? perfNow() : 0;
                 gpuRenderer.executeBatch(bytes, cBase, zBase, hasZ, fbW, batchRows);
                 if (measureTiming) {
@@ -1378,7 +1385,7 @@ export async function openRustN64Machine(options: RustN64OpenOptions): Promise<R
                 curFrameMultiColorTarget = true;
               }
               const ptr = parExports.oc_rdp_queue_ptr(handle) >>> 0;
-              const bytes = getWasmU8().subarray(ptr, ptr + len);
+              const bytes = packetView(ptr, len);
               const tG0 = measureTiming ? perfNow() : 0;
               gpuRenderer.executeBatch(bytes, cBase, zBase, hasZ, fbW, batchRows);
               if (measureTiming) {
@@ -1520,7 +1527,7 @@ export async function openRustN64Machine(options: RustN64OpenOptions): Promise<R
   function presentPicture(): MachinePicture | null {
     if (gpuRenderer && viMetaFn) {
       let vi: ViMeta;
-      if (reuseViMeta) {
+      if (builtinRenderer) {
         reusableViMeta.origin = viMetaFn(handle, 0) >>> 0;
         reusableViMeta.width = viMetaFn(handle, 1) >>> 0;
         reusableViMeta.ctrl = viMetaFn(handle, 2) >>> 0;
@@ -1910,7 +1917,7 @@ export async function openRustN64Machine(options: RustN64OpenOptions): Promise<R
       const trRb0 = traceEnabled ? perfNow() : 0;
       const target = pendingRollback;
       pendingRollback = -1;
-      const snapPtr = snapRing.get(target);
+      const snapPtr = snapshotAt(target);
       if (!snapPtr) {
         failedRollbacks++;
         throw new Error(`Rollback target frame ${target} is outside retained window (head=${frame})`);
@@ -2023,10 +2030,12 @@ export async function openRustN64Machine(options: RustN64OpenOptions): Promise<R
       traceTotalSteps++;
       if (traceMaxSamples > 0) {
         if (traceSamples.length >= traceMaxSamples) {
-          traceSamples.shift();
+          traceSamples[traceHead] = sample;
+          traceHead = (traceHead + 1) % traceMaxSamples;
           traceDroppedSteps++;
+        } else {
+          traceSamples.push(sample);
         }
-        traceSamples.push(sample);
       } else {
         traceDroppedSteps++;
       }
@@ -2084,7 +2093,7 @@ export async function openRustN64Machine(options: RustN64OpenOptions): Promise<R
             stepTrace: {
               totalSteps: traceTotalSteps,
               droppedSteps: traceDroppedSteps,
-              samples: [...traceSamples],
+              samples: traceSamples.slice(traceHead).concat(traceSamples.slice(0, traceHead)),
               worst: [...traceWorst],
               tierTransitions: [...traceTierTransitions],
             },
