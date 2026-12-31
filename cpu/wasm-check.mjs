@@ -343,13 +343,18 @@ function runRspDmaSoftCapBoundary(core) {
   imem[62] = 0x1000ffc1; // BEQ r0, r0, 0 (self-loop of 64 instrs)
   imem[63] = 0x24840001; // ADDIU r4, r4, 1 (delay slot)
   for (let i = 0; i < imem.length; i++) if (imem[i]) write(4096 + i * 4, imem[i]);
-  // Unhalt RSP (`SP_STATUS = CLEAR_HALT = 1`) and poll `SP_STATUS` in the CPU loop's delay slot.
+  // Unhalt RSP (`SP_STATUS = CLEAR_HALT = 1`) and run a 61-instruction CPU loop (3 ops + 56 NOPs
+  // + BEQ + delay-slot SP_STATUS poll) so the Class B DMA landing hits the exact `run_ahead_dyn`
+  // soft-cap boundary where a 64-instruction JIT block exceeds the remaining speculative budget.
   code.push(0x3c08a404, 0x34090001, 0xad090010, 0x3c108002);
   code.push(
     0x26310001, // ADDIU s1, s1, 1
     0x022a8821, // ADDU s1, s1, t2 (mix prior SP_STATUS read)
     0xae110004, // SW s1, 4(s0)
-    0x1000fffc, // BEQ r0, r0, loop
+  );
+  for (let i = 0; i < 56; i++) code.push(0); // 56 NOPs to align CPU burst window with DMA landing
+  code.push(
+    0x1000ffc4, // BEQ r0, r0, -60 (loop back 60 words to ADDIU s1)
     0x8d0a0010, // LW t2, SP_STATUS(t0) (delay slot poll!)
   );
   code.forEach((w, i) => rom.writeUInt32BE(w >>> 0, 4096 + 4 * i));

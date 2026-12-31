@@ -561,6 +561,7 @@ impl Vr4300Jit {
         self.pause_cooldown = 0;
         self.reprofile_cooldown = INIT_REPROFILE_COOLDOWN;
         self.reprofile_attempts = 0;
+        self.tlb_reprofile_tried = false;
         self.detach_active(dirty);
         self.reset_profiler();
     }
@@ -1154,25 +1155,30 @@ impl Vr4300Jit {
         //    never evict a proven module), re-profile and merge surviving loops.
         if !self.collecting && self.pending_hash == 0 && self.fn_idx != 0 {
             self.frames_since_reprofile = self.frames_since_reprofile.saturating_add(1);
-            if self.reprofile_attempts < MAX_REPROFILE_ATTEMPTS {
-                // Late TLB activation: a module compiled without TLB guards cannot execute once
-                // TLB mappings appear (and `can_enter_cpu_jit` skips `lookup_vpc`, so miss-based
-                // detection would never fire). Trigger a TLB-aware re-profile immediately once,
-                // then gate retries on the existing reprofile cooldown.
-                if self.tlb_seen
-                    && !self.active_has_tlb
-                    && (!self.tlb_reprofile_tried
-                        || self.frames_since_reprofile >= self.reprofile_cooldown)
-                {
-                    self.tlb_reprofile_tried = true;
-                    self.win_misses = 0;
-                    self.win_hits_base = self.hits;
-                    self.win_steps_base = self.jit_steps;
-                    self.frames_since_reprofile = 0;
+            // Late TLB activation: a module compiled without TLB guards cannot execute once
+            // TLB mappings appear (and `can_enter_cpu_jit` skips `lookup_vpc`, so miss-based
+            // detection would never fire). Always allow the first mandatory TLB re-profile
+            // even if ordinary `reprofile_attempts` are exhausted; gate subsequent retries
+            // on both `reprofile_attempts < MAX_REPROFILE_ATTEMPTS` and `reprofile_cooldown`.
+            if self.tlb_seen
+                && !self.active_has_tlb
+                && (!self.tlb_reprofile_tried
+                    || (self.reprofile_attempts < MAX_REPROFILE_ATTEMPTS
+                        && self.frames_since_reprofile >= self.reprofile_cooldown))
+            {
+                let first_try = !self.tlb_reprofile_tried;
+                self.tlb_reprofile_tried = true;
+                self.win_misses = 0;
+                self.win_hits_base = self.hits;
+                self.win_steps_base = self.jit_steps;
+                self.frames_since_reprofile = 0;
+                if !first_try {
                     self.reprofile_attempts = self.reprofile_attempts.saturating_add(1);
-                    self.reset_profiler_with(REPROFILE_FRAMES);
-                    return self.collecting;
                 }
+                self.reset_profiler_with(REPROFILE_FRAMES);
+                return self.collecting;
+            }
+            if self.reprofile_attempts < MAX_REPROFILE_ATTEMPTS {
                 if self.hits == 0
                     && self.frames_since_reprofile >= 4
                     && self.win_misses >= 8_000
@@ -10887,7 +10893,8 @@ mod tests {
         assert!(plan_kseg_only.pages.iter().any(|p| p.is_kuseg));
 
         // Regression (P1-1): late TLB activation on an attached non-TLB module must trigger
-        // re-profiling immediately once, then respect cooldown on subsequent frames.
+        // re-profiling immediately once — even after ordinary `reprofile_attempts` are exhausted —
+        // and reset `tlb_reprofile_tried` on invalidation.
         {
             let mut tlb_jit = Vr4300Jit::new();
             let d = crate::pages::DirtyPages::new(ram.len());
@@ -10896,13 +10903,16 @@ mod tests {
             tlb_jit.pending_plan = Some(plan_a.clone());
             assert!(tlb_jit.attach(2, &ram, &d, &mut ic));
             assert!(!tlb_jit.active_has_tlb);
+            tlb_jit.reprofile_attempts = MAX_REPROFILE_ATTEMPTS;
             assert!(!tlb_jit.on_frame_begin(&ram, true, false));
             tlb_jit.tlb_seen = true;
             assert!(
                 tlb_jit.on_frame_begin(&ram, true, false),
-                "late TLB activation must immediately start re-profiling"
+                "first mandatory late-TLB re-profile must fire even when reprofile_attempts is exhausted"
             );
             assert!(tlb_jit.collecting);
+            tlb_jit.invalidate(&d);
+            assert!(!tlb_jit.tlb_reprofile_tried, "invalidate must clear tlb_reprofile_tried");
         }
 
         // Verify direct_entry gating in lookup_vpc + deterministic miss accumulation + boot grace.
