@@ -427,7 +427,10 @@ impl DirtyPages {
         let idx = (page >> 6) & (MAX_DIRTY_WORDS - 1);
         let mask = 1u64 << (page & 63);
         let cell = &self.words[idx];
-        cell.set(cell.get() | mask);
+        let w = cell.get();
+        if (w & mask) == 0 {
+            cell.set(w | mask);
+        }
         let hit_jit = if (self.jit_watched[idx].get() & mask) != 0
             && self.jit_word_hit(page, byte_offset, words)
         {
@@ -444,6 +447,42 @@ impl DirtyPages {
         self.mark_store_if_not_code(byte_offset, 1).0
     }
 
+    #[cold]
+    #[inline(never)]
+    fn mark_range_slow_page(&self, page: usize, lo_b: usize, hi_b: usize) {
+        let idx = (page >> 6) & (MAX_DIRTY_WORDS - 1);
+        let mask = 1u64 << (page & 63);
+        if (self.jit_watched[idx].get() & mask) != 0 && self.jit_range_hit(page, lo_b, hi_b) {
+            self.bump_jit_epoch();
+        }
+        let cc = &self.code_clean[idx];
+        let v = cc.get();
+        if (v & mask) != 0 {
+            cc.set(v & !mask);
+            self.bump_code_epoch();
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn mark_range_multi(&self, start: usize, end_incl: usize, first: usize, last: usize) {
+        for page in first..=last {
+            let idx = (page >> 6) & (MAX_DIRTY_WORDS - 1);
+            let mask = 1u64 << (page & 63);
+            let cell = &self.words[idx];
+            let w = cell.get();
+            if (w & mask) == 0 {
+                cell.set(w | mask);
+            }
+            if ((self.jit_watched[idx].get() | self.code_clean[idx].get()) & mask) != 0 {
+                let page_base = page << 12;
+                let lo_b = if page == first { start - page_base } else { 0 };
+                let hi_b = if page == last { end_incl - page_base } else { 4095 };
+                self.mark_range_slow_page(page, lo_b, hi_b);
+            }
+        }
+    }
+
     #[inline]
     pub(crate) fn mark_range(&self, start: usize, len: usize) {
         if len == 0 {
@@ -452,26 +491,21 @@ impl DirtyPages {
         let end_incl = start + len - 1;
         let first = start >> 12;
         let last = end_incl >> 12;
-        for page in first..=last {
-            let idx = (page >> 6) & (MAX_DIRTY_WORDS - 1);
-            let mask = 1u64 << (page & 63);
+        if first == last {
+            let idx = (first >> 6) & (MAX_DIRTY_WORDS - 1);
+            let mask = 1u64 << (first & 63);
             let cell = &self.words[idx];
-            cell.set(cell.get() | mask);
-            if (self.jit_watched[idx].get() & mask) != 0 {
-                let page_base = page << 12;
-                let lo_b = if page == first { start - page_base } else { 0 };
-                let hi_b = if page == last { end_incl - page_base } else { 4095 };
-                if self.jit_range_hit(page, lo_b, hi_b) {
-                    self.bump_jit_epoch();
-                }
+            let w = cell.get();
+            if (w & mask) == 0 {
+                cell.set(w | mask);
             }
-            let cc = &self.code_clean[idx];
-            let v = cc.get();
-            if (v & mask) != 0 {
-                cc.set(v & !mask);
-                self.bump_code_epoch();
+            if ((self.jit_watched[idx].get() | self.code_clean[idx].get()) & mask) != 0 {
+                let page_base = first << 12;
+                self.mark_range_slow_page(first, start - page_base, end_incl - page_base);
             }
+            return;
         }
+        self.mark_range_multi(start, end_incl, first, last);
     }
 
     #[inline(always)]

@@ -753,24 +753,30 @@ pub(crate) struct ImemCache {
     base_leaders: [u64; 16],
     /// Dynamic `JR`/`JALR` leaders already baked into `jit_lut` / `jit_blen` / `jit_fn`.
     baked_leaders: [u64; 16],
-    /// Newly observed safe non-leader PCs jumped to dynamically during warmup before JIT compile.
+    /// Newly observed safe non-leader PCs jumped to dynamically before/after JIT compile.
     extra_leaders: [std::sync::atomic::AtomicU64; 16],
+    /// Count of post-JIT unmapped dynamic `JR` exits (triggers bounded recompile at threshold).
+    extra_misses: std::sync::atomic::AtomicU16,
+    /// Number of post-JIT leader recompiles performed for this microcode (capped at 2).
+    recompiles: std::sync::atomic::AtomicU8,
+    /// `1` when enough post-JIT dynamic leaders have been collected to request one recompile.
+    recompile_ready: std::sync::atomic::AtomicU8,
     /// Per-PC adaptive cooldown skipping speculative RSP-lead when recent lead chunks gained
     /// fewer than 48 extra steps beyond `safe_steps` or rolled back early (purely transient
     /// deterministic heuristic, zero guest impact, cleared on IMEM reload / checkpoint restore).
     lead_skip: Box<[std::sync::atomic::AtomicU8; 1024]>,
     /// `1` while a speculative `run_quiet_lead` chunk is in flight; cleared on rollback.
     lead_pending: std::sync::atomic::AtomicU8,
-    /// Leaky-bucket rollback-pressure counter (`0..=32`: `+4` on rollback, `-1` on commit).
-    /// Backoff only engages when `>= 8` (sustained >20% rollback rate), leaving low-rollback
-    /// workloads (1-3% isolated interrupts) at full 768-step speculative horizons.
+    /// Leaky-bucket rollback-pressure counter (`0..=32`: `+2` on rollback, `-1` on commit).
+    /// Backoff only engages when `>= 20` (sustained rollback storm), leaving normal real-game
+    /// interrupts at full 768-step speculative horizons.
     lead_rb_credit: std::sync::atomic::AtomicU8,
     /// Global cooldown across arbitrary PCs under sustained early-exit rollbacks.
     lead_global_skip: std::sync::atomic::AtomicU8,
     /// `1` if any `lead_*` heuristic field has been mutated since creation/reset, allowing
     /// `reset_lead_heuristics` to return in O(1) on `restore_from` when untouched.
     lead_dirty: std::sync::atomic::AtomicU8,
-    /// Adaptive speculative lead horizon (`96..=768`), shrunk under high rollback pressure
+    /// Adaptive speculative lead horizon (`192..=768`), shrunk under sustained rollback storms
     /// and regrown on committed leads.
     lead_cap: std::sync::atomic::AtomicU16,
 }
@@ -799,6 +805,9 @@ impl Clone for ImemCache {
             extra_leaders: std::array::from_fn(|i| {
                 std::sync::atomic::AtomicU64::new(self.extra_leaders[i].load(Relaxed))
             }),
+            extra_misses: std::sync::atomic::AtomicU16::new(self.extra_misses.load(Relaxed)),
+            recompiles: std::sync::atomic::AtomicU8::new(self.recompiles.load(Relaxed)),
+            recompile_ready: std::sync::atomic::AtomicU8::new(self.recompile_ready.load(Relaxed)),
             lead_skip: Box::new(std::array::from_fn(|_| std::sync::atomic::AtomicU8::new(0))),
             lead_pending: std::sync::atomic::AtomicU8::new(0),
             lead_rb_credit: std::sync::atomic::AtomicU8::new(0),
@@ -1595,6 +1604,9 @@ impl ImemCache {
             base_leaders,
             baked_leaders: [0u64; 16],
             extra_leaders: std::array::from_fn(|_| std::sync::atomic::AtomicU64::new(0)),
+            extra_misses: std::sync::atomic::AtomicU16::new(0),
+            recompiles: std::sync::atomic::AtomicU8::new(0),
+            recompile_ready: std::sync::atomic::AtomicU8::new(0),
             lead_skip: Box::new(std::array::from_fn(|_| std::sync::atomic::AtomicU8::new(0))),
             lead_pending: std::sync::atomic::AtomicU8::new(0),
             lead_rb_credit: std::sync::atomic::AtomicU8::new(0),
@@ -1767,10 +1779,29 @@ impl ImemCache {
     }
 
     #[allow(dead_code)]
+    #[cold]
+    #[inline(never)]
+    fn record_post_jit_leader(&self, pc_i: usize) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let rc = self.recompiles.load(Relaxed);
+        if rc >= 2 {
+            return;
+        }
+        self.record_extra_leader(pc_i);
+        let m = self.extra_misses.load(Relaxed).saturating_add(1);
+        self.extra_misses.store(m, Relaxed);
+        let thresh = if rc == 0 { 8 } else { 32 };
+        if m >= thresh && self.has_unbaked_leaders() {
+            self.recompile_ready.store(1, Relaxed);
+        }
+    }
+
+    #[allow(dead_code)]
     #[inline]
     fn needs_jit_compile(&self) -> bool {
         use std::sync::atomic::Ordering::Relaxed;
-        self.jit_fn.load(Relaxed) == 0 && self.jit_hits.load(Relaxed) >= Rsp::JIT_HOT_THRESHOLD
+        (self.jit_fn.load(Relaxed) == 0 && self.jit_hits.load(Relaxed) >= Rsp::JIT_HOT_THRESHOLD)
+            || self.recompile_ready.load(Relaxed) != 0
     }
 
     #[allow(dead_code)]
@@ -1815,6 +1846,15 @@ impl ImemCache {
             base_leaders: self.base_leaders,
             baked_leaders: merged,
             extra_leaders: std::array::from_fn(|i| std::sync::atomic::AtomicU64::new(merged[i])),
+            extra_misses: std::sync::atomic::AtomicU16::new(0),
+            recompiles: std::sync::atomic::AtomicU8::new(
+                self.recompiles
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                    .saturating_add(u8::from(
+                        self.jit_fn.load(std::sync::atomic::Ordering::Relaxed) != 0,
+                    )),
+            ),
+            recompile_ready: std::sync::atomic::AtomicU8::new(0),
             lead_skip: Box::new(std::array::from_fn(|_| std::sync::atomic::AtomicU8::new(0))),
             lead_pending: std::sync::atomic::AtomicU8::new(0),
             lead_rb_credit: std::sync::atomic::AtomicU8::new(0),
@@ -3760,7 +3800,14 @@ impl Rsp {
         let lut_ptr = cache.jit_lut.as_ptr() as usize as u32;
         let jit_fn: extern "C" fn(u32, u32, u32, u32, u32) -> u32 =
             unsafe { core::mem::transmute(jit_fn_idx as usize) };
-        jit_fn(rsp_ptr, dmem_ptr, run_cap, lut_ptr, start_blk as u32)
+        let new_rem = jit_fn(rsp_ptr, dmem_ptr, run_cap, lut_ptr, start_blk as u32);
+        if new_rem >= 16 && self.next_pc == (self.pc.wrapping_add(4) & 0xFFC) {
+            let exit_i = (self.pc as usize >> 2) & 1023;
+            if cache.jit_blen[exit_i] == 0 && cache.safe_steps[exit_i] > 0 {
+                cache.record_post_jit_leader(exit_i);
+            }
+        }
+        new_rem
     }
 
     /// Execute `steps` ticks already proven safe & quiet by [`Rsp::safe_steps_with`].
@@ -3889,7 +3936,7 @@ impl Rsp {
                     self.save_quiet_snap(snap);
                     let new_rem = self.run_jit_inner(jit_fn_idx, eff_cap, cache);
                     let ran = eff_cap - new_rem;
-                    if ran < 36 || ran < safe.saturating_add(16) {
+                    if ran < 64 || ran < safe.saturating_add(48) {
                         cache.lead_skip[pc_i].store(32, Relaxed);
                         cache.lead_dirty.store(1, Relaxed);
                     }
@@ -3914,40 +3961,29 @@ impl Rsp {
     ) {
         use std::sync::atomic::Ordering::Relaxed;
         cache.lead_pending.store(0, Relaxed);
-        // Leaky-bucket credit: +4 on rollback, -1 on commit. Isolated interrupts (<20% rate)
-        // never trigger backoff; sustained early-exit bursts (>= 8) adapt horizon & cooldown.
-        let credit = cache.lead_rb_credit.load(Relaxed).saturating_add(4).min(32);
+        // High-threshold leaky-bucket backoff: +2 on rollback, -1 on commit (cap 32).
+        // Isolated interrupts never engage backoff, preserving full 768-step horizons on
+        // real games; sustained rollback storms (>= 20) adapt horizon & cooldown cleanly.
+        let credit = cache.lead_rb_credit.load(Relaxed).saturating_add(2).min(32);
         cache.lead_rb_credit.store(credit, Relaxed);
         cache.lead_dirty.store(1, Relaxed);
-        if credit >= 8 {
+        if credit >= 20 {
             let pc_i = (snap.pc as usize >> 2) & 1023;
-            let pc_skip = if credit >= 20 { 64 } else { 24 };
-            if pc_skip > cache.lead_skip[pc_i].load(Relaxed) {
-                cache.lead_skip[pc_i].store(pc_skip, Relaxed);
-            }
-            let cur_cap = u32::from(cache.lead_cap.load(Relaxed));
-            let next_cap = if actual_steps <= 64 {
-                let gskip = if credit >= 24 {
-                    32
-                } else if credit >= 16 {
-                    12
-                } else {
-                    4
-                };
-                if gskip > cache.lead_global_skip.load(Relaxed) {
-                    cache.lead_global_skip.store(gskip, Relaxed);
-                }
-                (cur_cap >> 1).max(128)
+            let cur_skip = cache.lead_skip[pc_i].load(Relaxed);
+            cache.lead_skip[pc_i].store(cur_skip.saturating_add(16).min(64), Relaxed);
+            let cur_gskip = cache.lead_global_skip.load(Relaxed);
+            let gskip_add = if credit >= 28 { 16 } else { 4 };
+            cache
+                .lead_global_skip
+                .store(cur_gskip.saturating_add(gskip_add).min(24), Relaxed);
+            let cur_cap = cache.lead_cap.load(Relaxed);
+            let target_cap = actual_steps.clamp(192, 768) as u16;
+            let next_cap = if target_cap < cur_cap {
+                ((u32::from(cur_cap) + u32::from(target_cap)) / 2) as u16
             } else {
-                if credit >= 16 {
-                    let gskip = if credit >= 24 { 16 } else { 4 };
-                    if gskip > cache.lead_global_skip.load(Relaxed) {
-                        cache.lead_global_skip.store(gskip, Relaxed);
-                    }
-                }
-                ((cur_cap + actual_steps) >> 1).clamp(128, 768)
+                cur_cap
             };
-            cache.lead_cap.store(next_cap as u16, Relaxed);
+            cache.lead_cap.store(next_cap.max(192), Relaxed);
         }
         self.restore_quiet_snap(snap);
         if actual_steps > 0 {
@@ -3958,24 +3994,28 @@ impl Rsp {
 
     /// Execute up to `max_steps` quiet ticks, preferring to stop cleanly at a JIT block leader
     /// rather than interpreting a trailing `rem < blen` tail in Rust when the caller intends
-    /// to continue stepping. Always executes at least 1 step (falls back to `run_quiet_core`
-    /// if the JIT cannot advance at least one block).
+    /// to continue stepping. Returns `0` when already positioned at a compiled JIT block leader
+    /// whose length exceeds `max_steps`, allowing the caller to accumulate debt until the full
+    /// block can run in `rsp_jit` without stepping mid-block into `run_quiet_core`.
     #[inline(never)]
     pub(crate) fn run_quiet_jit_prefer(&mut self, max_steps: u64, cache: &ImemCache) -> u64 {
         #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
         {
             let jit_fn_idx = cache.jit_fn.load(std::sync::atomic::Ordering::Relaxed);
-            if jit_fn_idx != 0 && max_steps >= 2 {
+            if jit_fn_idx != 0 && max_steps >= 1 {
                 let pc_i = (self.pc as usize >> 2) & 1023;
                 let next_i = (self.next_pc as usize >> 2) & 1023;
                 let run_cap = max_steps.min(u64::from(u32::MAX)) as u32;
-                if next_i == ((pc_i + 1) & 1023)
-                    && u32::from(cache.jit_blen[pc_i]).wrapping_sub(1) < run_cap
-                {
-                    let new_rem = self.run_jit_inner(jit_fn_idx, run_cap, cache);
-                    let ran = u64::from(run_cap - new_rem);
-                    if ran > 0 {
-                        return ran;
+                let bl = u32::from(cache.jit_blen[pc_i]);
+                if next_i == ((pc_i + 1) & 1023) && bl != 0 {
+                    if bl <= run_cap {
+                        let new_rem = self.run_jit_inner(jit_fn_idx, run_cap, cache);
+                        let ran = u64::from(run_cap - new_rem);
+                        if ran > 0 {
+                            return ran;
+                        }
+                    } else {
+                        return 0;
                     }
                 }
             }
@@ -4058,19 +4098,6 @@ impl Rsp {
         let mut done = 0u64;
         #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
         let jit_fn_idx = cache.jit_fn.load(std::sync::atomic::Ordering::Relaxed);
-        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-        if jit_fn_idx != 0 && max_steps >= 2 && next_i == ((pc_i + 1) & 1023) {
-            let run_cap = max_steps.min(u64::from(u32::MAX)) as u32;
-            if u32::from(cache.jit_blen[pc_i]).wrapping_sub(1) < run_cap {
-                let new_rem = self.run_jit_inner(jit_fn_idx, run_cap, cache);
-                done = u64::from(run_cap - new_rem);
-                if done >= max_steps {
-                    return done;
-                }
-                pc_i = (self.pc as usize >> 2) & 1023;
-                next_i = (self.next_pc as usize >> 2) & 1023;
-            }
-        }
         let mut target = if until_unsafe {
             let s = cache.safe_steps_from((pc_i << 2) as u16, (next_i << 2) as u16);
             if s == 0 {
@@ -4096,7 +4123,7 @@ impl Rsp {
             }
             while rem != 0 {
                 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-                if jit_fn_idx != 0 && next_i == ((pc_i + 1) & 1023) {
+                if jit_fn_idx != 0 && (until_unsafe || rem > 1) && next_i == ((pc_i + 1) & 1023) {
                     let bl = u32::from(cache.jit_blen[pc_i & 1023]);
                     if bl != 0 {
                         if until_unsafe {
@@ -4112,8 +4139,18 @@ impl Rsp {
                                 next_i = (self.next_pc as usize >> 2) & 1023;
                                 if ran > 0 {
                                     done = cur_done + u64::from(ran);
+                                    if prefer_jit_stop
+                                        && (new_rem < 32
+                                            || cache.safe_steps_from(self.pc, self.next_pc) == 0)
+                                    {
+                                        return done;
+                                    }
                                     break;
                                 }
+                            } else if prefer_jit_stop && cur_done > 0 {
+                                self.pc = (pc_i << 2) as u16;
+                                self.next_pc = (next_i << 2) as u16;
+                                return cur_done;
                             }
                         } else if bl <= rem {
                             self.pc = (pc_i << 2) as u16;
@@ -9303,25 +9340,28 @@ mod tests {
         let mut snap = RspQuietSnap::default();
         rsp.save_quiet_snap(&mut snap);
 
-        // 1) Isolated rollback: credit = 4 (< 8) must NOT shrink lead_cap or engage global/PC skip.
-        rsp.rollback_quiet_lead(12, &cache, &snap);
-        assert_eq!(cache.lead_rb_credit.load(Relaxed), 4);
-        assert_eq!(cache.lead_cap.load(Relaxed), 768);
-        assert_eq!(cache.lead_global_skip.load(Relaxed), 0);
-        assert_eq!(cache.lead_skip[0].load(Relaxed), 0);
-        assert_eq!(cache.lead_dirty.load(Relaxed), 1);
+        // 1) Isolated rollbacks (< 10 consecutive, credit < 20) must NOT shrink lead_cap or engage skip.
+        for step in 1..=9u8 {
+            rsp.rollback_quiet_lead(12, &cache, &snap);
+            assert_eq!(cache.lead_rb_credit.load(Relaxed), step * 2);
+            assert_eq!(cache.lead_cap.load(Relaxed), 768);
+            assert_eq!(cache.lead_global_skip.load(Relaxed), 0);
+            assert_eq!(cache.lead_skip[0].load(Relaxed), 0);
+            assert_eq!(cache.lead_dirty.load(Relaxed), 1);
+        }
 
-        // 2) Second consecutive rollback: credit = 8 (>= 8) engages per-PC skip, global skip, and shrinks lead_cap.
+        // 2) Sustained rollback storm (10th consecutive rollback, credit = 20 >= 20) engages
+        //    per-PC skip, global skip, and smoothly shrinks lead_cap toward 192..=768.
         rsp.rollback_quiet_lead(12, &cache, &snap);
-        assert_eq!(cache.lead_rb_credit.load(Relaxed), 8);
-        assert_eq!(cache.lead_cap.load(Relaxed), 384);
+        assert_eq!(cache.lead_rb_credit.load(Relaxed), 20);
+        assert_eq!(cache.lead_cap.load(Relaxed), 480);
         assert_eq!(cache.lead_global_skip.load(Relaxed), 4);
-        assert_eq!(cache.lead_skip[0].load(Relaxed), 24);
+        assert_eq!(cache.lead_skip[0].load(Relaxed), 16);
 
-        // 3) Third rollback with medium actual_steps converges lead_cap toward actual_steps.
-        rsp.rollback_quiet_lead(120, &cache, &snap);
-        assert_eq!(cache.lead_rb_credit.load(Relaxed), 12);
-        assert_eq!(cache.lead_cap.load(Relaxed), 252);
+        // 3) Next rollback with medium actual_steps converges lead_cap toward actual_steps (>= 192).
+        rsp.rollback_quiet_lead(240, &cache, &snap);
+        assert_eq!(cache.lead_rb_credit.load(Relaxed), 22);
+        assert_eq!(cache.lead_cap.load(Relaxed), 360);
 
         // 4) Restoring via Rsp::restore_from clears all transient lead heuristics in O(1) once dirty.
         rsp.put_imem_cache(cache);
@@ -9335,5 +9375,54 @@ mod tests {
         rsp.put_imem_cache(cache2);
         assert_eq!(rsp.gpr[A0 as usize], saved.gpr[A0 as usize]);
         assert_eq!(rsp.gpr[A1 as usize], saved.gpr[A1 as usize]);
+    }
+
+    #[test]
+    fn post_jit_dynamic_leader_recompile_is_bounded() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut rsp = Rsp::new();
+        // Straight-line safe instructions so word index 2 is mid-block (`jit_blen[2] == 0`).
+        let prog = [
+            i(9, A0, A0, 1),
+            i(9, A0, A0, 1),
+            i(9, A0, A0, 1),
+            i(9, A0, A0, 1),
+            BREAK,
+        ];
+        for (idx, w) in prog.iter().enumerate() {
+            rsp.imem[idx * 4..idx * 4 + 4].copy_from_slice(&w.to_be_bytes());
+        }
+        let cache = rsp.take_imem_cache();
+        assert_eq!(cache.jit_blen[2], 0);
+        cache.jit_fn.store(1, Relaxed);
+        for _ in 0..7 {
+            cache.record_post_jit_leader(2);
+            assert_eq!(cache.recompile_ready.load(Relaxed), 0);
+        }
+        cache.record_post_jit_leader(2);
+        assert_eq!(cache.recompile_ready.load(Relaxed), 1);
+
+        let r1 = cache.rebuild_with_extra_leaders();
+        assert_eq!(r1.recompiles.load(Relaxed), 1);
+        assert_ne!(r1.jit_blen[2], 0, "recompiled cache must bake dynamic leader 2");
+        r1.jit_fn.store(2, Relaxed);
+        for _ in 0..32 {
+            r1.record_post_jit_leader(3);
+        }
+        assert_eq!(r1.recompile_ready.load(Relaxed), 1);
+
+        let r2 = r1.rebuild_with_extra_leaders();
+        assert_eq!(r2.recompiles.load(Relaxed), 2);
+        assert_ne!(r2.jit_blen[3], 0);
+        r2.jit_fn.store(3, Relaxed);
+        for _ in 0..64 {
+            r2.record_post_jit_leader(1);
+        }
+        assert_eq!(
+            r2.recompile_ready.load(Relaxed),
+            0,
+            "recompiles must stay capped at 2"
+        );
+        rsp.put_imem_cache(cache);
     }
 }
