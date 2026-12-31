@@ -13,6 +13,9 @@ function makeMockCanvas() {
   const primUploads: Array<{ y: number; h: number; data: Int32Array }> = [];
   const tmemUploads: Array<{ y: number; h: number; data: Uint16Array }> = [];
   const vertUploads: Array<{ offset: number; data: Float32Array }> = [];
+  const shaderSrcById = new Map<number, string>();
+  const programFragSrc = new Map<number, string>();
+  let curProgramId = -1;
   const gl: Record<string, unknown> = {
     VERTEX_SHADER: 0x8b31,
     FRAGMENT_SHADER: 0x8b30,
@@ -70,23 +73,30 @@ function makeMockCanvas() {
     UNPACK_ALIGNMENT: 0x0cf5,
     isContextLost: () => false,
     createShader: () => ({ id: nextId++ }),
-    shaderSource: () => {},
+    shaderSource: (s: { id: number }, src: string) => {
+      shaderSrcById.set(s.id, src);
+    },
     compileShader: () => {},
     getShaderParameter: () => true,
     deleteShader: () => {},
     createProgram: () => ({ id: nextId++ }),
-    attachShader: () => {},
+    attachShader: (p: { id: number }, s: { id: number }) => {
+      const src = shaderSrcById.get(s.id);
+      if (src && src.includes('outColor')) programFragSrc.set(p.id, src);
+    },
     linkProgram: () => {},
     getProgramParameter: () => true,
     deleteProgram: () => {},
-    getUniformLocation: (_p: unknown, name: string) => ({ name }),
+    getUniformLocation: (p: { id: number }, name: string) => ({ progId: p?.id ?? -1, name }),
     getParameter: (p: number) => (p === 0x0d33 ? 4096 : 0),
     createTexture: () => ({ id: nextId++ }),
     deleteTexture: () => {},
     activeTexture: (u: number) => {
       gl._activeTex = u;
     },
-    bindTexture: () => {},
+    bindTexture: (_target: number, tex: { id: number } | null) => {
+      ops.push({ op: 'bindTexture', args: [gl._activeTex, tex ? tex.id : null] });
+    },
     texParameteri: () => {},
     texStorage2D: () => {},
     texStorage3D: () => {},
@@ -143,9 +153,12 @@ function makeMockCanvas() {
     },
     enableVertexAttribArray: () => {},
     vertexAttribPointer: () => {},
-    useProgram: () => {},
-    uniform1i: (_loc: { name: string } | null, v: number) => {
-      ops.push({ op: 'uniform1i', args: [_loc?.name ?? null, v] });
+    useProgram: (p: { id: number } | null) => {
+      curProgramId = p ? p.id : -1;
+      ops.push({ op: 'useProgram', args: [curProgramId] });
+    },
+    uniform1i: (loc: { progId?: number; name: string } | null, v: number) => {
+      ops.push({ op: 'uniform1i', args: [loc?.name ?? null, v, loc?.progId ?? curProgramId] });
     },
     uniform1f: () => {},
     uniform2f: () => {},
@@ -176,7 +189,7 @@ function makeMockCanvas() {
       ops.push({ op: 'drawArrays', args: [first, count] });
     },
     drawElements: (_mode: number, count: number, _type: number, offset: number) => {
-      ops.push({ op: 'drawElements', args: [offset, count] });
+      ops.push({ op: 'drawElements', args: [offset, count, curProgramId] });
     },
     flush: () => {},
     getExtension: () => null,
@@ -193,6 +206,7 @@ function makeMockCanvas() {
     primUploads,
     tmemUploads,
     vertUploads,
+    programFragSrc,
     clearOps: () => {
       ops.length = 0;
       primUploads.length = 0;
@@ -1621,5 +1635,276 @@ test('WebGL2 renderer active-range TMEM deduplication ignores stale trailing byt
   assert.equal(tmemRowOf(1), 0, 'stale trailing bytes and unused CI4 bank must reuse row 0');
   assert.equal(tmemRowOf(2), 1, 'active CI4 palette bank change must allocate new row 1');
   assert.equal(tmemRowOf(3), 0, 'restoring active CI4 palette with dirty trailing bytes must reuse row 0');
+  r.close();
+});
+
+test('WebGL2 renderer retains persistent TMEM and tile-set rows across flushes and rotates banks on invalidateAll', () => {
+  const mock = makeMockCanvas();
+  const r = createWebGl2RdpRenderer(mock.canvas, { qualityTier: 1 })!;
+  mock.clearOps();
+
+  const makePatch = (tile: number, start: number, vals: number[]): bigint[] => {
+    const dataWords = (vals.length + 3) >>> 2;
+    const hdr = (1n << 62n) | (BigInt(tile & 7) << 56n) | (BigInt(start) << 16n) | BigInt(vals.length);
+    const sz = (BigInt(tile) << 40n) | BigInt((vals.length << 2) & 0xfff);
+    const out: bigint[] = [hdr, sz];
+    for (let w = 0; w < dataWords; w++) {
+      let v = 0n;
+      for (let k = 0; k < 4; k++) {
+        const idx = w * 4 + k;
+        if (idx < vals.length) v |= BigInt(vals[idx] & 0xffff) << BigInt(k * 16);
+      }
+      out.push(v);
+    }
+    return out;
+  };
+  const setTile = (tile: number, line: number, tmem: number): bigint => {
+    const hi = (0x35 << 24) | (2 << 19) | ((line & 0x1ff) << 9) | (tmem & 0x1ff);
+    const lo = (tile & 7) << 24;
+    return (BigInt(hi >>> 0) << 32n) | BigInt(lo >>> 0);
+  };
+
+  // Real 1-cycle TEXEL0 combiner (c1_ac = 7 ZERO, no LOD).
+  const combTex = (1n << 37n) | (7n << 18n);
+  const texA = Array.from({ length: 64 }, (_, i) => (0x4100 + i) & 0xffff);
+  const texB = Array.from({ length: 64 }, (_, i) => (0x5200 + i) & 0xffff);
+  const texC = Array.from({ length: 64 }, (_, i) => (0x6300 + i) & 0xffff);
+
+  // Flush 1: uploads texA (row 0), texB (row 1), and tile-0 descriptor (row 0).
+  const flush1 = makePacket([
+    ...pktInitState({ cycleMode: 0, combine: combTex, includeTmem: true }),
+    setTile(0, 8, 0),
+    ...makePatch(7, 0, texA),
+    ...nonShadedTriangleWords(10, 40, 10, 40),
+    ...makePatch(7, 0, texB),
+    ...nonShadedTriangleWords(50, 80, 10, 40),
+  ]);
+  r.executeBatch(flush1, 0x300000, 0, false, 320, 240);
+  r.flush!();
+  assert.equal(mock.tmemUploads.length, 1);
+  assert.equal(mock.tmemUploads[0].y, 0);
+  assert.equal(mock.tmemUploads[0].h, 2);
+  const tileUp1 = mock.ops.filter((o) => o.op === 'texSubImage2D' && o.args[0] === 0x84c1);
+  assert.equal(tileUp1.length, 1);
+  assert.equal(tileUp1[0].args[1], 0);
+  assert.equal(tileUp1[0].args[3], 1);
+
+  // Flush 2: identical textures & tile across a new flush -> ZERO TMEM & tile uploads!
+  mock.clearOps();
+  r.executeBatch(flush1, 0x300000, 0, false, 320, 240);
+  r.flush!();
+  assert.equal(mock.tmemUploads.length, 0, 'second flush with identical TMEM must upload 0 TMEM rows');
+  assert.equal(
+    mock.ops.filter((o) => o.op === 'texSubImage2D' && o.args[0] === 0x84c1).length,
+    0,
+    'second flush with identical tile descriptors must upload 0 tile rows',
+  );
+  const p2 = mock.primUploads[0].data;
+  assert.equal((p2[9] >>> 16) & 0x3ff, 0, 'reused texA must stay on resident TMEM row 0');
+  assert.equal((p2[64 + 9] >>> 16) & 0x3ff, 1, 'reused texB must stay on resident TMEM row 1');
+  assert.equal(p2[10], 0, 'reused tile-0 must stay on resident tile row 0');
+
+  // Flush 3: append 1 brand-new texture texC -> uploads ONLY delta row y=2, h=1!
+  mock.clearOps();
+  r.executeBatch(
+    makePacket([
+      ...pktInitState({ cycleMode: 0, combine: combTex, includeTmem: true }),
+      setTile(0, 8, 0),
+      ...makePatch(7, 0, texC),
+      ...nonShadedTriangleWords(90, 120, 10, 40),
+    ]),
+    0x300000,
+    0,
+    false,
+    320,
+    240,
+  );
+  r.flush!();
+  assert.equal(mock.tmemUploads.length, 1);
+  assert.equal(mock.tmemUploads[0].y, 2, 'append-only TMEM delta must start at row 2');
+  assert.equal(mock.tmemUploads[0].h, 1, 'append-only TMEM delta must upload only the 1 new row');
+  assert.equal((mock.primUploads[0].data[9] >>> 16) & 0x3ff, 2);
+
+  // invalidateAll() rotates both persistent atlas banks so subsequent draws re-upload at row 0.
+  mock.clearOps();
+  r.invalidateAll();
+  const bankBinds = mock.ops.filter((o) => o.op === 'bindTexture' && (o.args[0] === 0x84c1 || o.args[0] === 0x84c2));
+  assert.ok(bankBinds.length >= 2, 'invalidateAll must rotate both persistent tile and TMEM atlas banks');
+  r.executeBatch(flush1, 0x300000, 0, false, 320, 240);
+  r.flush!();
+  assert.equal(mock.tmemUploads.length, 1);
+  assert.equal(mock.tmemUploads[0].y, 0, 'post-invalidateAll draw must upload fresh TMEM starting at row 0');
+  assert.equal(mock.tmemUploads[0].h, 2);
+  r.close();
+});
+
+test('WebGL2 renderer rotates persistent TMEM and tile-set atlas banks cleanly on capacity wrap', () => {
+  const mock = makeMockCanvas();
+  const r = createWebGl2RdpRenderer(mock.canvas, { qualityTier: 1 })!;
+  mock.clearOps();
+
+  const makePatch = (tile: number, seed: number): bigint[] => {
+    const hdr = (1n << 62n) | (BigInt(tile & 7) << 56n) | 4n;
+    const sz = BigInt(tile) << 40n;
+    const w = BigInt(seed & 0xffff) | (BigInt((seed * 31) & 0xffff) << 16n) | (BigInt((seed * 17) & 0xffff) << 32n);
+    return [hdr, sz, w];
+  };
+  const setTile = (tile: number, line: number, pal: number, shiftS: number): bigint => {
+    const hi = (0x35 << 24) | (2 << 19) | ((line & 0x1ff) << 9); // tmem=0 so patch at offset 0 is always active
+    const lo = ((tile & 7) << 24) | ((pal & 15) << 20) | (4 << 14) | (4 << 4) | (shiftS & 15);
+    return (BigInt(hi >>> 0) << 32n) | BigInt(lo >>> 0);
+  };
+  const combTex = (1n << 37n) | (7n << 18n);
+
+  // Push 1030 unique TMEM rows and 1030 unique tile descriptors across batches (> 1024 bank cap).
+  const totalUnique = 1030;
+  const chunkSize = 64;
+  for (let base = 0; base < totalUnique; base += chunkSize) {
+    const end = Math.min(totalUnique, base + chunkSize);
+    const words: bigint[] = [...pktInitState({ cycleMode: 0, combine: combTex, includeTmem: true })];
+    for (let k = base; k < end; k++) {
+      words.push(setTile(0, 8 + (k & 63), (k >>> 6) & 15, (k >>> 10) & 15));
+      words.push(...makePatch(7, k + 1));
+      words.push(...nonShadedTriangleWords(10, 30, 10, 30));
+    }
+    r.executeBatch(makePacket(words), 0x300000, 0, false, 320, 240);
+    r.flush!();
+  }
+
+  assert.equal(r.getStats().draws, totalUnique, 'capacity wrap must never drop staged draws');
+  // Every TMEM & tile row uploaded must stay strictly within [0..1024), and both banks must rotate at least once.
+  const tmemBankBinds = new Set(
+    mock.ops.filter((o) => o.op === 'bindTexture' && o.args[0] === 0x84c2).map((o) => o.args[1]),
+  );
+  const tileBankBinds = new Set(
+    mock.ops.filter((o) => o.op === 'bindTexture' && o.args[0] === 0x84c1).map((o) => o.args[1]),
+  );
+  assert.ok(tmemBankBinds.size >= 1, 'TMEM atlas must rotate banks on wrap');
+  assert.ok(tileBankBinds.size >= 1, 'tile atlas must rotate banks on wrap');
+  for (const u of mock.tmemUploads) {
+    assert.ok(u.y >= 0 && u.y + u.h <= 1024, `TMEM upload [${u.y}..${u.y + u.h}) must stay inside 1024-row cap`);
+  }
+  const lastPrim = mock.primUploads[mock.primUploads.length - 1].data;
+  const lastTmemRow = (lastPrim[(lastPrim.length / 64 - 1) * 64 + 9] >>> 16) & 0x3ff;
+  assert.equal(lastTmemRow, totalUnique - 1024 - 1, 'wrapped TMEM row index must restart cleanly from 0 on alternate bank');
+  r.close();
+});
+
+test('WebGL2 renderer dispatches specialized FS_RDP_FLAT and FS_RDP_1C shaders with uber fallback and tier uniform sync', () => {
+  const mock = makeMockCanvas();
+  const r = createWebGl2RdpRenderer(mock.canvas, { qualityTier: 0 })!;
+
+  const progKind = (progId: number): 'flat' | '1c' | 'uber' | 'other' => {
+    const src = mock.programFragSrc.get(progId);
+    if (!src) return 'other';
+    if (src.includes('#define RDP_FLAT 1')) return 'flat';
+    if (src.includes('#define RDP_1C 1')) return '1c';
+    return 'uber';
+  };
+  const rdpIds = [...mock.programFragSrc.keys()];
+  assert.equal(rdpIds.length, 3, 'init must precompile all 3 RDP shader variants (uber, 1C, FLAT)');
+  assert.deepEqual(
+    rdpIds.map(progKind).sort(),
+    ['1c', 'flat', 'uber'],
+    'precompiled variants must cover FLAT, 1C, and uber shaders',
+  );
+
+  // 1) FILL mode (small FillRect quad) -> FS_RDP_FLAT
+  mock.clearOps();
+  r.executeBatch(
+    makePacket([...pktInitState({ cycleMode: 3, fill: 0xf801f801 }), fillRectWord(10, 10, 14, 14)]),
+    0x300000, 0, false, 320, 240,
+  );
+  r.flush!();
+  let draws = mock.ops.filter((o) => o.op === 'drawElements');
+  assert.equal(draws.length, 1);
+  assert.equal(progKind(draws[0].args[2] as number), 'flat', 'FILL rect must dispatch FS_RDP_FLAT');
+
+  // 2) Untextured 1-cycle shaded triangle (c1_ac=7 ZERO, c1_d=4 SHADE) -> FS_RDP_FLAT
+  mock.clearOps();
+  const combFlat = (15n << 37n) | (31n << 32n) | (15n << 24n) | (7n << 21n) | (7n << 18n) | (4n << 6n) | (7n << 3n) | 7n;
+  r.executeBatch(
+    makePacket([...pktInitState({ cycleMode: 0, combine: combFlat }), ...nonShadedTriangleWords(10, 40, 10, 40)]),
+    0x300000, 0, false, 320, 240,
+  );
+  r.flush!();
+  draws = mock.ops.filter((o) => o.op === 'drawElements');
+  assert.equal(draws.length, 1);
+  assert.equal(progKind(draws[0].args[2] as number), 'flat', 'untextured 1-cycle draw must dispatch FS_RDP_FLAT');
+
+  // 3) Textured 1-cycle triangle (TEXEL0, no LOD/noise/T1/key) -> FS_RDP_1C
+  mock.clearOps();
+  const comb1c = (1n << 37n) | (31n << 32n) | (15n << 24n) | (7n << 21n) | (7n << 18n) | (7n << 6n) | (7n << 3n) | 7n;
+  r.executeBatch(
+    makePacket([...pktInitState({ cycleMode: 0, combine: comb1c }), ...nonShadedTriangleWords(10, 40, 10, 40)]),
+    0x300000, 0, false, 320, 240,
+  );
+  r.flush!();
+  draws = mock.ops.filter((o) => o.op === 'drawElements');
+  assert.equal(draws.length, 1);
+  assert.equal(progKind(draws[0].args[2] as number), '1c', '1-cycle textured draw must dispatch FS_RDP_1C');
+
+  // 4) 2-cycle draw -> uber FS_RDP fallback
+  mock.clearOps();
+  r.executeBatch(
+    makePacket([...pktInitState({ cycleMode: 1, combine: comb1c }), ...nonShadedTriangleWords(10, 40, 10, 40)]),
+    0x300000, 0, false, 320, 240,
+  );
+  r.flush!();
+  draws = mock.ops.filter((o) => o.op === 'drawElements');
+  assert.equal(draws.length, 1);
+  assert.equal(progKind(draws[0].args[2] as number), 'uber', '2-cycle draw must fall back to uber FS_RDP');
+
+  // 5) Mixed segment (FLAT + 1C with identical pipeline key) upgrades segment shader to 1C with ZERO extra draw split!
+  mock.clearOps();
+  const setComb1c = (BigInt(0x3c << 24) << 32n) | (comb1c & 0x00ff_ffff_ffff_ffffn);
+  r.executeBatch(
+    makePacket([
+      ...pktInitState({ cycleMode: 0, combine: combFlat }),
+      ...nonShadedTriangleWords(10, 40, 10, 40),
+      setComb1c,
+      ...nonShadedTriangleWords(50, 80, 10, 40),
+    ]),
+    0x300000, 0, false, 320, 240,
+  );
+  r.flush!();
+  draws = mock.ops.filter((o) => o.op === 'drawElements');
+  assert.equal(draws.length, 1, 'upgrading FLAT -> 1C inside same pipeline segment must not split glDrawCalls');
+  assert.equal(progKind(draws[0].args[2] as number), '1c');
+
+  // 6) setQualityTier(2) updates u_scaleShift on all 3 programs and u_fastTex on 1C + uber!
+  mock.clearOps();
+  r.setQualityTier!(2);
+  const scaleUpdates = mock.ops.filter((o) => o.op === 'uniform1i' && o.args[0] === 'u_scaleShift' && o.args[1] === 0);
+  const fastTexUpdates = mock.ops.filter((o) => o.op === 'uniform1i' && o.args[0] === 'u_fastTex' && o.args[1] === 1);
+  assert.equal(scaleUpdates.length, 3, 'setQualityTier must update u_scaleShift on all 3 RDP programs');
+  assert.equal(fastTexUpdates.length, 2, 'setQualityTier must update u_fastTex on FS_RDP_1C and uber FS_RDP');
+  r.close();
+});
+
+test('WebGL2 renderer clamps wide splitscreen triangle bands to scissor bounds without shifting in-scissor edges', () => {
+  const mock = makeMockCanvas();
+  const r = createWebGl2RdpRenderer(mock.canvas, { qualityTier: 1 })!;
+  mock.clearOps();
+
+  // Right-half 4P splitscreen scissor [160, 0, 320, 120]; wide triangle spans x=[20..360], y=[10..60].
+  const setScissor = (x0: number, y0: number, x1: number, y1: number): bigint =>
+    (BigInt(((0x2d << 24) | (((x0 * 4) & 0xfff) << 12) | ((y0 * 4) & 0xfff)) >>> 0) << 32n) |
+    BigInt(((((x1 * 4) & 0xfff) << 12) | ((y1 * 4) & 0xfff)) >>> 0);
+  r.executeBatch(
+    makePacket([
+      ...pktInitState({ cycleMode: 0 }),
+      setScissor(160, 0, 320, 120),
+      ...nonShadedTriangleWords(20, 360, 10, 60),
+    ]),
+    0x300000, 0, false, 320, 240,
+  );
+  r.flush!();
+  assert.equal(mock.vertUploads.length, 1);
+  const verts = mock.vertUploads[0].data;
+  for (let i = 0; i < verts.length; i += 4) {
+    const x = verts[i];
+    assert.ok(x >= 160 && x <= 320, `clamped splitscreen vertex x=${x} must stay within scissor [160..320]`);
+  }
   r.close();
 });
