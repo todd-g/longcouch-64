@@ -37,6 +37,7 @@ pub mod fp32;
 pub mod fpu;
 mod idle;
 mod memory_digest;
+mod pace;
 mod pages;
 pub use pages::{PageDigest, PageSnapshot};
 pub mod joypad;
@@ -239,6 +240,7 @@ pub struct Machine {
     cpu_jit_collecting: bool,
     cpu_jit: Box<vr4300_jit::Vr4300Jit>,
     rsp_snap: Box<rsp::RspQuietSnap>,
+    rsp_pace: Box<pace::RspPace>,
     burst_slow: BurstSlowCtx,
 }
 
@@ -495,39 +497,128 @@ fn ram_burst_can_step_nonquiet(ctx: &BurstSlowCtx, rdp_guard: bool) -> bool {
     true
 }
 
-#[inline(never)]
-fn ram_burst_rsp_lead(ctx: &mut BurstSlowCtx, cache: &rsp::ImemCache, cap: u32, safe: u32) -> u32 {
-    let cart = unsafe { &mut *ctx.cart_ptr };
-    let snap = unsafe { &mut *ctx.rsp_snap };
-    cart.rsp.run_quiet_lead(cap, safe, cache, snap)
+#[inline(always)]
+fn ram_burst_landing_ok(ctx: &BurstSlowCtx, da: usize, dl: usize) -> bool {
+    if (ctx.rdp_c_len != 0 && da < ctx.rdp_c_lo + ctx.rdp_c_len && ctx.rdp_c_lo < da + dl)
+        || (ctx.rdp_z_len != 0 && da < ctx.rdp_z_lo + ctx.rdp_z_len && ctx.rdp_z_lo < da + dl)
+    {
+        return false;
+    }
+    if ctx.ai_len != 0 && da < ctx.ai_lo + ctx.ai_len && ctx.ai_lo < da + dl {
+        return false;
+    }
+    true
 }
 
-#[inline(always)]
-fn ram_burst_next_quiet_end(
+#[inline(never)]
+fn ram_burst_rsp_lead(
     ctx: &mut BurstSlowCtx,
     cache: &rsp::ImemCache,
+    cap: u32,
+    safe: u32,
+) -> u32 {
+    // Skip speculative lead at `ram_burst` entry (`rsp_chunk_start == 0`): short bursts
+    // that bail immediately on MMIO, TLB miss, idle-loop back-branch, or JIT trap pay zero
+    // snapshot/rollback cost on the first CPU-first chunk, then open ahead windows mid-burst.
+    if ctx.rsp_chunk_start == 0 {
+        return 0;
+    }
+    let cart = unsafe { &mut *ctx.cart_ptr };
+    let rsp = &mut *cart.rsp;
+    if !rsp.can_start_ahead_tick(ctx.ram_len, cache, |da, dl| {
+        ram_burst_landing_ok(ctx, da, dl)
+    }) {
+        return 0;
+    }
+    let eff_cap = cap.min(u32::from(rsp.lead_cap(cache)));
+    let dma_rem = rsp.dma_remaining();
+    let static_avail = if dma_rem > 1 {
+        safe.min(dma_rem - 1)
+    } else if dma_rem == 1 {
+        0
+    } else {
+        safe
+    };
+    if eff_cap <= static_avail || (static_avail > 0 && eff_cap < 24) {
+        return 0;
+    }
+    if rsp.check_ahead_skip(cache) {
+        return 0;
+    }
+    let snap = unsafe { &mut *ctx.rsp_snap };
+    rsp.save_quiet_snap(snap);
+    rsp.save_burst_ahead_meta();
+    let ram = unsafe { core::slice::from_raw_parts(ctx.ram_ptr, ctx.ram_len) };
+    let prev_n = rsp.pace_guard_n as usize;
+    let run = rsp.run_ahead(eff_cap, ram, cache, |da, dl| {
+        ram_burst_landing_ok(ctx, da, dl)
+    });
+    let new_n = rsp.pace_guard_n as usize;
+    if new_n > prev_n {
+        for &(lo, len) in &rsp.pace_guards[prev_n..new_n] {
+            pace::zero_safe_store_map_range(ctx.safe_map, lo as usize, len as usize);
+        }
+    }
+    if run.ticks == 0 {
+        rsp.clear_pace_guards();
+        return 0;
+    }
+    rsp.burst_ahead.landings = run.landings;
+    if run.landings == 0 && run.ticks < 32 && run.ticks <= static_avail.saturating_add(12) {
+        rsp.note_short_ahead(cache, snap.pc());
+    }
+    unsafe { (*ctx.profile_ptr).rsp_pace_windows += 1 };
+    run.ticks
+}
+
+#[inline(never)]
+fn ram_burst_plan_next(
+    ctx: &mut BurstSlowCtx,
+    cache: &rsp::ImemCache,
+    rdp_guard: bool,
     done: u32,
     max_steps: u32,
     safe: u32,
     dma_rem: u32,
 ) -> u32 {
     let rem_b = max_steps - done;
-    let dma_cap = if dma_rem > 1 { rem_b.min(dma_rem - 1) } else { rem_b };
-    if safe + 24 <= dma_cap && safe < 96 {
-        let ran = ram_burst_rsp_lead(ctx, cache, dma_cap.min(768), safe);
+    let dma_cap = if dma_rem > 1 {
+        rem_b.min(dma_rem - 1)
+    } else if dma_rem == 1 {
+        0
+    } else {
+        rem_b
+    };
+    let static_avail = safe.min(dma_cap);
+    // Large static bound (>= 96) or covers the entire remaining burst: CPU-first, zero snapshot.
+    if static_avail >= 96 || (static_avail > 0 && static_avail == rem_b) {
+        ctx.rsp_chunk_end = done + static_avail;
+        return ctx.rsp_chunk_end;
+    }
+    // Try an RSP-ahead window across Q, A (idle DMA start), and B (guarded DMEM ToRsp landing).
+    if safe < 96 || dma_cap < 96 {
+        let ran = ram_burst_rsp_lead(ctx, cache, rem_b.min(768), safe);
         if ran > 0 {
             ctx.rsp_chunk_end = done + ran;
             ctx.rsp_mode = 2;
             return ctx.rsp_chunk_end;
         }
     }
-    ctx.rsp_chunk_end = done + dma_cap.min(safe);
-    ctx.rsp_chunk_end
+    if static_avail > 0 {
+        ctx.rsp_chunk_end = done + static_avail;
+        return ctx.rsp_chunk_end;
+    }
+    if ram_burst_can_step_nonquiet(ctx, rdp_guard) {
+        ctx.rsp_mode = 1;
+        ctx.rsp_chunk_end = done + 1;
+        return ctx.rsp_chunk_end;
+    }
+    0
 }
 
 /// Out-of-line RSP chunk-boundary orchestration for `ram_burst<_, _, true, _>`.
 /// Runs at each RSP chunk boundary (1 instruction in non-quiet mode, up to 768 in
-/// speculative lead chunks, or up to `SAFE_CAP` = 4096 in ordinary quiet chunks), keeping
+/// RSP-ahead windows, or up to `SAFE_CAP` = 4096 in ordinary quiet chunks), keeping
 /// all `RSP_CHUNKED` monomorphizations compact without adding a shadow-stack frame to `ram_burst`.
 /// Returns the next `rsp_chunk_end` (> 0) to continue, or 0 to break out of the burst.
 /// @ref LLP 0002#d2 [implements]
@@ -541,13 +632,20 @@ fn ram_burst_rsp_chunk_step(
     prev_pc: u64,
     stop_outer: bool,
 ) -> u32 {
+    let profile = unsafe { &mut *ctx.profile_ptr };
+    profile.rsp_chunk_steps += 1;
+    profile.rsp_chunk_instrs += u64::from(done - ctx.rsp_chunk_start);
     if ctx.rsp_mode == 2 {
         ctx.rsp_mode = 0;
         let chunk_done = done - ctx.rsp_chunk_start;
         if done == ctx.rsp_chunk_end {
             let (safe, dma_rem) = {
                 let rsp = unsafe { &mut *(*ctx.cart_ptr).rsp };
-                rsp.advance_dma_countdown(chunk_done);
+                let landings = rsp.burst_ahead.landings;
+                rsp.burst_ahead.landings = 0;
+                rsp.clear_pace_guards();
+                rsp.note_ahead_commit(cache);
+                profile.sp_dmas += u64::from(landings);
                 ctx.rsp_instrs += chunk_done;
                 ctx.rsp_chunk_start = done;
                 if stop_outer || done >= max_steps {
@@ -555,18 +653,13 @@ fn ram_burst_rsp_chunk_step(
                 }
                 (u32::from(rsp.safe_steps_with(cache)), rsp.dma_remaining())
             };
-            if safe > 0 && dma_rem != 1 {
-                return ram_burst_next_quiet_end(ctx, cache, done, max_steps, safe, dma_rem);
-            }
-            if ram_burst_can_step_nonquiet(ctx, rdp_guard) {
-                ctx.rsp_mode = 1;
-                ctx.rsp_chunk_end = done + 1;
-                return ctx.rsp_chunk_end;
-            }
-            return 0;
+            return ram_burst_plan_next(ctx, cache, rdp_guard, done, max_steps, safe, dma_rem);
         } else {
-            ram_burst_rsp_rollback(ctx, cache, chunk_done);
+            let replayed_landings = ram_burst_rsp_rollback(ctx, cache, chunk_done);
             ctx.rsp_instrs += chunk_done;
+            profile.sp_dmas += u64::from(replayed_landings);
+            profile.rsp_pace_aborts += 1;
+            profile.rsp_pace_replayed += u64::from(chunk_done);
             return 0;
         }
     }
@@ -588,8 +681,8 @@ fn ram_burst_rsp_chunk_step(
                 let rsp = unsafe { &*(*ctx.cart_ptr).rsp };
                 (u32::from(rsp.safe_steps_with(cache)), rsp.dma_remaining())
             };
-            if debt == 0 && safe > 0 && dma_rem != 1 {
-                return ram_burst_next_quiet_end(ctx, cache, done, max_steps, safe, dma_rem);
+            if debt == 0 {
+                return ram_burst_plan_next(ctx, cache, rdp_guard, done, max_steps, safe, dma_rem);
             }
             let cap = if dma_rem > 1 {
                 safe.min(dma_rem - 1)
@@ -598,15 +691,18 @@ fn ram_burst_rsp_chunk_step(
             } else {
                 safe
             };
-            if cap > debt {
+            if cap >= 96 && cap > debt {
                 ctx.rsp_chunk_end = max_steps.min(ctx.rsp_chunk_start.saturating_add(cap));
                 return ctx.rsp_chunk_end;
             }
-            if debt == 0 && ram_burst_can_step_nonquiet(ctx, rdp_guard) {
-                ctx.rsp_mode = 1;
-                ctx.rsp_chunk_end = done + 1;
-                return ctx.rsp_chunk_end;
-            }
+            let (safe2, dma_rem2) = {
+                let rsp = unsafe { &mut *(*ctx.cart_ptr).rsp };
+                rsp.run_quiet_unchecked_with_cache(u64::from(debt), cache);
+                ctx.rsp_instrs += debt;
+                ctx.rsp_chunk_start = done;
+                (u32::from(rsp.safe_steps_with(cache)), rsp.dma_remaining())
+            };
+            return ram_burst_plan_next(ctx, cache, rdp_guard, done, max_steps, safe2, dma_rem2);
         }
         if debt > 0 {
             let rsp = unsafe { &mut *(*ctx.cart_ptr).rsp };
@@ -627,8 +723,8 @@ fn ram_burst_rsp_chunk_step(
             let debt = done - ctx.rsp_chunk_start;
             (debt, u32::from(rsp.safe_steps_with(cache)), rsp.dma_remaining())
         };
-        if debt == 0 && safe > 0 && dma_rem != 1 {
-            return ram_burst_next_quiet_end(ctx, cache, done, max_steps, safe, dma_rem);
+        if debt == 0 {
+            return ram_burst_plan_next(ctx, cache, rdp_guard, done, max_steps, safe, dma_rem);
         }
         let cap = if dma_rem > 1 {
             safe.min(dma_rem - 1)
@@ -637,29 +733,19 @@ fn ram_burst_rsp_chunk_step(
         } else {
             safe
         };
-        if cap > debt {
+        if cap >= 96 && cap > debt {
             ctx.rsp_chunk_end = max_steps.min(ctx.rsp_chunk_start.saturating_add(cap));
             return ctx.rsp_chunk_end;
         }
-        if debt > 0 {
-            let (safe2, dma_rem2) = {
-                let rsp = unsafe { &mut *(*ctx.cart_ptr).rsp };
-                rsp.run_quiet_unchecked_with_cache(u64::from(debt), cache);
-                rsp.advance_dma_countdown(debt);
-                ctx.rsp_instrs += debt;
-                ctx.rsp_chunk_start = done;
-                (u32::from(rsp.safe_steps_with(cache)), rsp.dma_remaining())
-            };
-            if safe2 > 0 && dma_rem2 != 1 {
-                return ram_burst_next_quiet_end(ctx, cache, done, max_steps, safe2, dma_rem2);
-            }
-        }
-        if ram_burst_can_step_nonquiet(ctx, rdp_guard) {
-            ctx.rsp_mode = 1;
-            ctx.rsp_chunk_end = done + 1;
-            return ctx.rsp_chunk_end;
-        }
-        return 0;
+        let (safe2, dma_rem2) = {
+            let rsp = unsafe { &mut *(*ctx.cart_ptr).rsp };
+            rsp.run_quiet_unchecked_with_cache(u64::from(debt), cache);
+            rsp.advance_dma_countdown(debt);
+            ctx.rsp_instrs += debt;
+            ctx.rsp_chunk_start = done;
+            (u32::from(rsp.safe_steps_with(cache)), rsp.dma_remaining())
+        };
+        return ram_burst_plan_next(ctx, cache, rdp_guard, done, max_steps, safe2, dma_rem2);
     }
     if chunk_done > 0 {
         let rsp = unsafe { &mut *(*ctx.cart_ptr).rsp };
@@ -675,23 +761,16 @@ fn ram_burst_rsp_chunk_step(
         let rsp = unsafe { &*(*ctx.cart_ptr).rsp };
         (u32::from(rsp.safe_steps_with(cache)), rsp.dma_remaining())
     };
-    if safe > 0 && dma_rem != 1 {
-        return ram_burst_next_quiet_end(ctx, cache, done, max_steps, safe, dma_rem);
-    }
-    if ram_burst_can_step_nonquiet(ctx, rdp_guard) {
-        ctx.rsp_mode = 1;
-        ctx.rsp_chunk_end = done + 1;
-        return ctx.rsp_chunk_end;
-    }
-    0
+    ram_burst_plan_next(ctx, cache, rdp_guard, done, max_steps, safe, dma_rem)
 }
 
 #[cold]
 #[inline(never)]
-fn ram_burst_rsp_rollback(ctx: &mut BurstSlowCtx, cache: &rsp::ImemCache, actual_steps: u32) {
+fn ram_burst_rsp_rollback(ctx: &mut BurstSlowCtx, cache: &rsp::ImemCache, actual_steps: u32) -> u32 {
     let cart = unsafe { &mut *ctx.cart_ptr };
     let snap = unsafe { &*ctx.rsp_snap };
-    cart.rsp.rollback_quiet_lead(actual_steps, cache, snap);
+    let ram = unsafe { core::slice::from_raw_parts(ctx.ram_ptr, ctx.ram_len) };
+    cart.rsp.rollback_burst_ahead(actual_steps, ram, cache, snap)
 }
 
 /// Returns:
@@ -710,6 +789,13 @@ fn ram_burst_step_rsp_nonquiet(
     let dirty = unsafe { &*ctx.dirty };
     let profile = unsafe { &mut *ctx.profile_ptr };
     let ram = unsafe { core::slice::from_raw_parts_mut(ctx.ram_ptr, ctx.ram_len) };
+    match cart.rsp.classify_nonquiet(ctx.ram_len, cache) {
+        0 => profile.rsp_class_a += 1,
+        1 => profile.rsp_class_b += 1,
+        2 => profile.rsp_todram += 1,
+        3 => profile.rsp_dpc_end += 1,
+        _ => profile.rsp_other_c += 1,
+    }
     let pre_epoch = dirty.code_epoch();
     if !ctx.profiling {
         let fast = cart.rsp.tick_nonquiet_fast(ram, dirty, cache);
@@ -834,6 +920,9 @@ fn ram_burst_store_slow(ctx_ptr: *mut BurstSlowCtx, p: usize, val: u64, size_tag
     {
         return false;
     }
+    if !ctx.cart_ptr.is_null() && unsafe { (*ctx.cart_ptr).rsp.pace_guard_hits(p) } {
+        return false;
+    }
     let words = match size_tag {
         0 => {
             unsafe { *ctx.ram_ptr.add(p) = val as u8 };
@@ -862,6 +951,8 @@ fn ram_burst_store_slow(ctx_ptr: *mut BurstSlowCtx, p: usize, val: u64, size_tag
             && pg.wrapping_sub(ctx.ai_pg_lo) >= ctx.ai_pg_cnt
             && (ctx.rdp_c_len == 0 || pp >= ctx.rdp_c_lo + ctx.rdp_c_len || ctx.rdp_c_lo >= pp + 4096)
             && (ctx.rdp_z_len == 0 || pp >= ctx.rdp_z_lo + ctx.rdp_z_len || ctx.rdp_z_lo >= pp + 4096)
+            && (ctx.cart_ptr.is_null()
+                || !unsafe { (*ctx.cart_ptr).rsp.pace_guard_overlaps_page(pg) })
         {
             unsafe {
                 core::ptr::write_bytes(
@@ -1387,6 +1478,7 @@ impl Machine {
             cpu_jit_collecting: true,
             cpu_jit: Box::new(vr4300_jit::Vr4300Jit::new()),
             rsp_snap: Box::new(rsp::RspQuietSnap::default()),
+            rsp_pace: Box::new(pace::RspPace::default()),
             burst_slow: BurstSlowCtx::default(),
         }
     }
@@ -2628,6 +2720,9 @@ impl Machine {
         let p = phys as usize;
         let pg = p >> 12;
         if let Some(cart) = self.cartridge.as_deref() {
+            if cart.rsp.pace_guard_hits(p) {
+                return 1;
+            }
             if let Some((a, l)) = cart.audio.state.dma_dram_range() {
                 let lo = a & !7;
                 let hi = (a + l + 7) & !7;
@@ -2675,13 +2770,18 @@ impl Machine {
         }
         let mut hazard_free = true;
         if let Some(cart) = self.cartridge.as_deref() {
-            if let Some((a, l)) = cart.audio.state.dma_dram_range() {
-                let lo = a & !7;
-                let hi = (a + l + 7) & !7;
-                let ai_pg_lo = lo >> 12;
-                let ai_pg_hi = (hi - 1) >> 12;
-                if pg >= ai_pg_lo && pg <= ai_pg_hi {
-                    hazard_free = false;
+            if cart.rsp.pace_guard_overlaps_page(pg) {
+                hazard_free = false;
+            }
+            if hazard_free {
+                if let Some((a, l)) = cart.audio.state.dma_dram_range() {
+                    let lo = a & !7;
+                    let hi = (a + l + 7) & !7;
+                    let ai_pg_lo = lo >> 12;
+                    let ai_pg_hi = (hi - 1) >> 12;
+                    if pg >= ai_pg_lo && pg <= ai_pg_hi {
+                        hazard_free = false;
+                    }
                 }
             }
             if hazard_free && self.rdp_guard_active {
@@ -6649,6 +6749,7 @@ impl Machine {
             }
             cart.state = pi.clone();
             cart.rsp.restore_from(rsp_state);
+            self.rsp_pace.reset();
             cart.fpu = (**fpu_state).clone();
             cart.audio.state = audio_state.clone();
             cart.audio.clear_output();

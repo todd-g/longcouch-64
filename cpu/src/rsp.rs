@@ -1882,6 +1882,12 @@ impl ImemCache {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn lead_diag(&self) -> (u8, u8) {
+        use std::sync::atomic::Ordering::Relaxed;
+        (self.lead_rb_credit.load(Relaxed), self.lead_dirty.load(Relaxed))
+    }
+
     /// Exact equality of all executable instructions & base layout (independent of dynamic
     /// `baked_leaders` so newly populated caches can inherit an existing compiled JIT + layout).
     fn base_code_eq(&self, other: &Self) -> bool {
@@ -2020,6 +2026,7 @@ impl ImemCache {
         }
     }
 
+    #[allow(dead_code)]
     #[cfg(any(test, all(target_arch = "wasm32", target_feature = "simd128")))]
     #[inline(always)]
     pub(crate) fn is_exact_safe(&self, pc: u16, next_pc: u16) -> bool {
@@ -2241,6 +2248,70 @@ impl Default for RspQuietSnap {
             div_out: 0,
             div_dp: false,
         }
+    }
+}
+
+impl RspQuietSnap {
+    #[inline(always)]
+    pub(crate) fn pc(&self) -> u16 {
+        self.pc
+    }
+}
+
+/// Full RSP state snapshot for an RSP-ahead window (quiet state + active DMA registers).
+/// `pending_*` always remain `Idle` while a window is open (`LLP 0003#d4`).
+#[allow(dead_code)]
+#[derive(Clone, Default)]
+pub(crate) struct RspAheadSnap {
+    pub(crate) quiet: RspQuietSnap,
+    pub(crate) mem_addr: u32,
+    pub(crate) dram_addr: u32,
+    pub(crate) dma_len: u32,
+    pub(crate) dma_dir: DmaDir,
+    pub(crate) dma_remaining: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AheadStop {
+    Cap,
+    Barrier,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct AheadRun {
+    pub ticks: u32,
+    pub landings: u32,
+    pub stop: AheadStop,
+}
+
+/// Transient DMA-snapshot + landing metadata for the interpreter's in-burst ahead window.
+/// Never serialized, hashed, or compared by `PartialEq`.
+#[derive(Default)]
+pub(crate) struct BurstAheadMeta {
+    pub(crate) mem_addr: u32,
+    pub(crate) dram_addr: u32,
+    pub(crate) dma_len: u32,
+    pub(crate) dma_dir: DmaDir,
+    pub(crate) dma_remaining: u32,
+    pub(crate) landings: u32,
+}
+
+impl Clone for BurstAheadMeta {
+    #[inline(always)]
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+impl PartialEq for BurstAheadMeta {
+    #[inline(always)]
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+impl Eq for BurstAheadMeta {}
+impl std::fmt::Debug for BurstAheadMeta {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("BurstAheadMeta")
     }
 }
 
@@ -2510,7 +2581,7 @@ impl std::fmt::Debug for RspImem {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct Rsp {
     pub dmem: RspDmem,
     pub imem: RspImem,
@@ -2549,7 +2620,45 @@ pub struct Rsp {
     pub div_in: i32,
     pub div_out: i32,
     pub div_dp: bool,
+    /// Transient RDRAM store-guard ranges `(dram_lo, byte_len)` for active RSP-ahead windows.
+    /// Never serialized, hashed, or compared by `PartialEq`; cleared on commit, abort, and `restore_from`.
+    pub(crate) pace_guards: [(u32, u32); 4],
+    pub(crate) pace_guard_n: u8,
+    pub(crate) burst_ahead: BurstAheadMeta,
 }
+
+impl PartialEq for Rsp {
+    fn eq(&self, other: &Self) -> bool {
+        self.pc == other.pc
+            && self.next_pc == other.next_pc
+            && self.status == other.status
+            && self.semaphore == other.semaphore
+            && self.vco == other.vco
+            && self.vcc == other.vcc
+            && self.vce == other.vce
+            && self.mem_addr == other.mem_addr
+            && self.dram_addr == other.dram_addr
+            && self.dma_len == other.dma_len
+            && self.dma_dir == other.dma_dir
+            && self.dma_remaining == other.dma_remaining
+            && self.latch_mem_addr == other.latch_mem_addr
+            && self.latch_dram_addr == other.latch_dram_addr
+            && self.pending_mem_addr == other.pending_mem_addr
+            && self.pending_dram_addr == other.pending_dram_addr
+            && self.pending_len == other.pending_len
+            && self.pending_dir == other.pending_dir
+            && self.div_in == other.div_in
+            && self.div_out == other.div_out
+            && self.div_dp == other.div_dp
+            && self.gpr == other.gpr
+            && self.acc_hi_md == other.acc_hi_md
+            && self.acc_lo == other.acc_lo
+            && self.vpr == other.vpr
+            && self.dmem == other.dmem
+            && self.imem == other.imem
+    }
+}
+impl Eq for Rsp {}
 
 impl Default for Rsp {
     fn default() -> Self {
@@ -3161,6 +3270,9 @@ impl Rsp {
             div_in: 0,
             div_out: 0,
             div_dp: false,
+            pace_guards: [(0, 0); 4],
+            pace_guard_n: 0,
+            burst_ahead: BurstAheadMeta::default(),
         }
     }
 
@@ -3579,6 +3691,99 @@ impl Rsp {
     ///   leader instead of stepping 1 tick off-leader!) and returns `2` (`ToRsp`) or `3` (`ToDram`,
     ///   after marking `dirty`).
     /// Returns `0` (leaving all state untouched) to fall back to `Cartridge::tick_rsp_only`.
+    /// Shared Class B check: if `dma_remaining == 1` is a single-row non-wrapping DMEM `ToRsp`
+    /// landing on a quiet instruction with in-bounds RDRAM source, returns `Some((off, dram, len))`.
+    #[inline(never)]
+    fn class_b_params(&self, ram_len: usize, cache: &ImemCache) -> Option<(usize, usize, usize)> {
+        if self.dma_dir != DmaDir::ToRsp
+            || (self.dma_len & 0x000F_F000) != 0
+            || (self.mem_addr & 0x1000) != 0
+            || cache.safe_steps_from(self.pc, self.next_pc) == 0
+        {
+            return None;
+        }
+        let off = (self.mem_addr & 0xFF8) as usize;
+        let len = ((self.dma_len & 0xFFF) | 7) as usize + 1;
+        let dram = (self.dram_addr & DRAM_ADDR_BITS) as usize;
+        if off + len <= 4096 && dram + len <= ram_len {
+            Some((off, dram, len))
+        } else {
+            None
+        }
+    }
+
+    /// Shared Class A check: if `dma_remaining == 0` and the current instruction is a single-row
+    /// `MTC0 c2/c3` with in-bounds RDRAM address, returns `Some((dir, reg, len))`.
+    #[inline(never)]
+    fn class_a_params(&self, ram_len: usize, cache: &ImemCache) -> Option<(DmaDir, u32, usize)> {
+        if self.dma_remaining != 0 {
+            return None;
+        }
+        let pc_i = (self.pc as usize >> 2) & 1023;
+        if pc_i >= cache.jit_end {
+            return None;
+        }
+        let instr = cache.words[pc_i];
+        if (instr >> 21) != 0x204 {
+            return None;
+        }
+        let rd = (instr >> 11) & 31;
+        if rd != 2 && rd != 3 {
+            return None;
+        }
+        let rt = ((instr >> 16) & 31) as usize;
+        let reg = self.gpr[rt] & LEN_BITS;
+        if (reg & 0x000F_F000) != 0 {
+            return None;
+        }
+        let len = ((reg & 0xFFF) | 7) as usize + 1;
+        let dram = (self.latch_dram_addr & DRAM_ADDR_BITS) as usize;
+        if dram + len <= ram_len {
+            let dir = if rd == 2 { DmaDir::ToRsp } else { DmaDir::ToDram };
+            Some((dir, reg, len))
+        } else {
+            None
+        }
+    }
+
+    /// Classify the upcoming non-quiet RSP tick for profiling/diagnostics:
+    /// 0 = Class A (idle single-row DMA start MTC0 c2/c3),
+    /// 1 = Class B (single-row non-wrapping DMEM ToRsp landing with quiet instr),
+    /// 2 = ToDram landing,
+    /// 3 = DPC_END (MTC0 c9),
+    /// 4 = Other Class C (DPC_START, SP_STATUS, BREAK, busy-DMA queue, multi-row/IMEM DMA, etc.).
+    #[inline(never)]
+    pub(crate) fn classify_nonquiet(&self, ram_len: usize, cache: &ImemCache) -> u8 {
+        if self.dma_remaining == 1 {
+            if self.dma_dir == DmaDir::ToDram {
+                return 2;
+            }
+            if !self.halted()
+                && !self.single_step()
+                && self.pending_dir == DmaDir::Idle
+                && self.class_b_params(ram_len, cache).is_some()
+            {
+                return 1;
+            }
+            return 4;
+        }
+        if !self.halted() && !self.single_step() {
+            if self.pending_dir == DmaDir::Idle && self.class_a_params(ram_len, cache).is_some() {
+                return 0;
+            }
+            let pc_i = (self.pc as usize >> 2) & 1023;
+            let instr = if pc_i < cache.jit_end {
+                cache.words[pc_i]
+            } else {
+                self.fetch()
+            };
+            if (instr >> 21) == 0x204 && ((instr >> 11) & 31) == 9 {
+                return 3;
+            }
+        }
+        4
+    }
+
     #[inline]
     pub(crate) fn tick_nonquiet_fast(
         &mut self,
@@ -3839,7 +4044,7 @@ impl Rsp {
     /// Snapshot all RSP state that quiet instructions (`rsp_jit`) can modify.
     /// @ref LLP 0003#d4
     #[allow(dead_code)]
-    #[inline]
+    #[inline(never)]
     pub(crate) fn save_quiet_snap(&self, snap: &mut RspQuietSnap) {
         snap.dmem.copy_from_slice(&*self.dmem);
         snap.gpr = self.gpr;
@@ -3860,7 +4065,7 @@ impl Rsp {
     }
 
     /// Restore RSP state saved by [`Rsp::save_quiet_snap`].
-    #[inline]
+    #[inline(never)]
     pub(crate) fn restore_quiet_snap(&mut self, snap: &RspQuietSnap) {
         self.dmem.copy_from_slice(&snap.dmem);
         self.gpr = snap.gpr;
@@ -3880,78 +4085,8 @@ impl Rsp {
         self.div_dp = snap.div_dp;
     }
 
-    /// Run `rsp_jit` ahead for up to `max_steps` quiet ticks after snapshotting quiet RSP state.
-    /// Returns the exact number of quiet RSP ticks executed (`0` if JIT cannot advance or skipped).
-    /// Caller guarantees `!halted`, `!single_step`, `!dma_full`, `max_steps < dma_remaining` (when active),
-    /// and fresh `dpc_regs`.
-    #[inline(never)]
-    pub(crate) fn run_quiet_lead(
-        &mut self,
-        max_steps: u32,
-        safe: u32,
-        cache: &ImemCache,
-        snap: &mut RspQuietSnap,
-    ) -> u32 {
-        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-        {
-            use std::sync::atomic::Ordering::Relaxed;
-            // Observe whether the previous speculative lead committed without calling
-            // `rollback_quiet_lead`: decay rollback credit and regrow adaptive horizon.
-            if cache.lead_pending.swap(0, Relaxed) != 0 {
-                let credit = cache.lead_rb_credit.load(Relaxed);
-                if credit > 0 {
-                    cache.lead_rb_credit.store(credit - 1, Relaxed);
-                }
-                let cur_cap = cache.lead_cap.load(Relaxed);
-                if cur_cap < 768 {
-                    cache
-                        .lead_cap
-                        .store(cur_cap.saturating_add(96).min(768), Relaxed);
-                }
-            }
-            if cache.is_exact_safe(self.pc, self.next_pc) {
-                return 0;
-            }
-            let jit_fn_idx = cache.jit_fn.load(Relaxed);
-            if jit_fn_idx != 0 && max_steps >= 2 {
-                let gskip = cache.lead_global_skip.load(Relaxed);
-                if gskip > 0 {
-                    cache.lead_global_skip.store(gskip - 1, Relaxed);
-                    return 0;
-                }
-                let pc_i = (self.pc as usize >> 2) & 1023;
-                let skip = cache.lead_skip[pc_i].load(Relaxed);
-                if skip > 0 {
-                    cache.lead_skip[pc_i].store(skip - 1, Relaxed);
-                    return 0;
-                }
-                let eff_cap = max_steps.min(u32::from(cache.lead_cap.load(Relaxed)));
-                if eff_cap < safe.saturating_add(24) {
-                    return 0;
-                }
-                let next_i = (self.next_pc as usize >> 2) & 1023;
-                if next_i == ((pc_i + 1) & 1023)
-                    && u32::from(cache.jit_blen[pc_i]).wrapping_sub(1) < eff_cap
-                {
-                    self.save_quiet_snap(snap);
-                    let new_rem = self.run_jit_inner(jit_fn_idx, eff_cap, cache);
-                    let ran = eff_cap - new_rem;
-                    if ran < 64 || ran < safe.saturating_add(48) {
-                        cache.lead_skip[pc_i].store(32, Relaxed);
-                        cache.lead_dirty.store(1, Relaxed);
-                    }
-                    if ran > 0 {
-                        cache.lead_pending.store(1, Relaxed);
-                    }
-                    return ran;
-                }
-            }
-        }
-        let _ = (max_steps, safe, cache, snap);
-        0
-    }
-
     /// Roll back a speculative quiet RSP lead chunk and replay the exact `actual_steps` retired by CPU.
+    #[cfg(test)]
     #[inline(never)]
     pub(crate) fn rollback_quiet_lead(
         &mut self,
@@ -3959,16 +4094,431 @@ impl Rsp {
         cache: &ImemCache,
         snap: &RspQuietSnap,
     ) {
+        self.note_ahead_abort(cache, snap.pc, actual_steps);
+        self.restore_quiet_snap(snap);
+        if actual_steps > 0 {
+            self.run_quiet_unchecked_with_cache(u64::from(actual_steps), cache);
+            self.advance_dma_countdown(actual_steps);
+        }
+    }
+
+    // ---- RSP-ahead window engine (LLP 0003#d4) ----
+
+    #[inline(always)]
+    pub(crate) fn clear_pace_guards(&mut self) {
+        if self.pace_guard_n != 0 {
+            self.pace_guard_n = 0;
+            self.pace_guards = [(0, 0); 4];
+        }
+    }
+
+    /// True if physical address `p` falls inside any active RSP-ahead RDRAM store guard.
+    /// Guards are 8-byte aligned and CPU stores are size-aligned, so checking `p` is exact.
+    #[inline(always)]
+    pub(crate) fn pace_guard_hits(&self, p: usize) -> bool {
+        let n = self.pace_guard_n as usize;
+        if n == 0 {
+            return false;
+        }
+        self.pace_guard_hits_cold(p, n)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn pace_guard_hits_cold(&self, p: usize, n: usize) -> bool {
+        for &(lo, len) in &self.pace_guards[..n] {
+            if p.wrapping_sub(lo as usize) < len as usize {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// True if 4 KiB physical page `pg` overlaps any active RSP-ahead RDRAM store guard.
+    #[inline(always)]
+    pub(crate) fn pace_guard_overlaps_page(&self, pg: usize) -> bool {
+        let n = self.pace_guard_n as usize;
+        if n == 0 {
+            return false;
+        }
+        self.pace_guard_overlaps_page_cold(pg, n)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn pace_guard_overlaps_page_cold(&self, pg: usize, n: usize) -> bool {
+        let pp = pg << 12;
+        for &(lo, len) in &self.pace_guards[..n] {
+            let lo = lo as usize;
+            let len = len as usize;
+            if pp < lo + len && lo < pp + 4096 {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Snapshot all RSP state modified by an RSP-ahead window (`Q`/`A`/`B` ticks).
+    /// @ref LLP 0003#d4 [implements]
+    #[allow(dead_code)]
+    #[inline]
+    pub(crate) fn save_ahead_snap(&self, s: &mut RspAheadSnap) {
+        debug_assert_eq!(self.pending_dir, DmaDir::Idle);
+        self.save_quiet_snap(&mut s.quiet);
+        s.mem_addr = self.mem_addr;
+        s.dram_addr = self.dram_addr;
+        s.dma_len = self.dma_len;
+        s.dma_dir = self.dma_dir;
+        s.dma_remaining = self.dma_remaining;
+    }
+
+    #[allow(dead_code)]
+    #[inline]
+    pub(crate) fn restore_ahead_snap(&mut self, s: &RspAheadSnap) {
+        self.restore_quiet_snap(&s.quiet);
+        self.mem_addr = s.mem_addr;
+        self.dram_addr = s.dram_addr;
+        self.dma_len = s.dma_len;
+        self.dma_dir = s.dma_dir;
+        self.dma_remaining = s.dma_remaining;
+    }
+
+    #[inline]
+    pub(crate) fn save_burst_ahead_meta(&mut self) {
+        debug_assert_eq!(self.pending_dir, DmaDir::Idle);
+        self.burst_ahead.mem_addr = self.mem_addr;
+        self.burst_ahead.dram_addr = self.dram_addr;
+        self.burst_ahead.dma_len = self.dma_len;
+        self.burst_ahead.dma_dir = self.dma_dir;
+        self.burst_ahead.dma_remaining = self.dma_remaining;
+        self.burst_ahead.landings = 0;
+    }
+
+    #[inline]
+    pub(crate) fn restore_burst_ahead_meta(&mut self) {
+        self.mem_addr = self.burst_ahead.mem_addr;
+        self.dram_addr = self.burst_ahead.dram_addr;
+        self.dma_len = self.burst_ahead.dma_len;
+        self.dma_dir = self.burst_ahead.dma_dir;
+        self.dma_remaining = self.burst_ahead.dma_remaining;
+        self.burst_ahead.landings = 0;
+    }
+
+    /// Cheap pre-check before taking a snapshot: true iff the very next RSP tick is class Q, A, or B
+    /// (so `run_ahead` will retire at least 1 tick without immediately stopping at a Class C barrier).
+    #[inline]
+    pub(crate) fn can_start_ahead_tick(
+        &self,
+        ram_len: usize,
+        cache: &ImemCache,
+        landing_ok: impl Fn(usize, usize) -> bool,
+    ) -> bool {
+        if self.halted() || self.single_step() || self.pending_dir != DmaDir::Idle {
+            return false;
+        }
+        if self.dma_remaining == 1 {
+            if self.pace_guard_n as usize >= self.pace_guards.len() {
+                return false;
+            }
+            return self
+                .class_b_params(ram_len, cache)
+                .is_some_and(|(_, dram, len)| landing_ok(dram, len));
+        }
+        cache.safe_steps_from(self.pc, self.next_pc) > 0
+            || self.class_a_params(ram_len, cache).is_some()
+    }
+
+    /// Cache-free barrier check used by `Machine::pace_at_barrier` when in step.
+    #[allow(dead_code)]
+    #[inline]
+    pub(crate) fn next_tick_is_barrier(
+        &self,
+        ram_len: usize,
+        landing_ok: impl Fn(usize, usize) -> bool,
+    ) -> bool {
+        if self.halted() || self.single_step() || self.pending_dir != DmaDir::Idle {
+            return true;
+        }
+        let instr = self.fetch();
+        let instr_quiet = ImemCache::is_safe_quiet_instr(instr)
+            && (self.next_pc == (self.pc.wrapping_add(4) & 0xFFC)
+                || !ImemCache::is_branch_or_jump(instr));
+        if self.dma_remaining == 1 {
+            if !instr_quiet
+                || self.dma_dir != DmaDir::ToRsp
+                || (self.dma_len & 0x000F_F000) != 0
+                || (self.mem_addr & 0x1000) != 0
+                || self.pace_guard_n as usize >= self.pace_guards.len()
+            {
+                return true;
+            }
+            let off = (self.mem_addr & 0xFF8) as usize;
+            let len = ((self.dma_len & 0xFFF) | 7) as usize + 1;
+            let dram = (self.dram_addr & DRAM_ADDR_BITS) as usize;
+            return !(off + len <= 4096 && dram + len <= ram_len && landing_ok(dram, len));
+        }
+        if instr_quiet {
+            return false;
+        }
+        if self.dma_remaining == 0 && (instr >> 21) == 0x204 {
+            let rd = (instr >> 11) & 31;
+            if rd == 2 || rd == 3 {
+                let rt = ((instr >> 16) & 31) as usize;
+                let reg = self.gpr[rt] & LEN_BITS;
+                if (reg & 0x000F_F000) == 0 {
+                    let len = ((reg & 0xFFF) | 7) as usize + 1;
+                    let dram = (self.latch_dram_addr & DRAM_ADDR_BITS) as usize;
+                    if dram + len <= ram_len {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    /// Run up to `max` ticks of class Q/A/B from the current state with exact per-tick
+    /// DMA countdown. Stops cleanly before any Class C tick or when `max` ticks are reached.
+    /// Callers must zero `safe_store_map` for any new entries pushed to `self.pace_guards`.
+    /// @ref LLP 0003#d4 [implements]
+    #[inline]
+    pub(crate) fn run_ahead(
+        &mut self,
+        max: u32,
+        ram: &[u8],
+        cache: &ImemCache,
+        landing_ok: impl Fn(usize, usize) -> bool,
+    ) -> AheadRun {
+        self.run_ahead_dyn(max, ram, cache, &landing_ok)
+    }
+
+    #[inline(never)]
+    fn run_ahead_dyn(
+        &mut self,
+        max: u32,
+        ram: &[u8],
+        cache: &ImemCache,
+        landing_ok: &dyn Fn(usize, usize) -> bool,
+    ) -> AheadRun {
+        if max == 0 {
+            return AheadRun {
+                ticks: 0,
+                landings: 0,
+                stop: AheadStop::Cap,
+            };
+        }
+        if self.halted() || self.single_step() || self.pending_dir != DmaDir::Idle {
+            return AheadRun {
+                ticks: 0,
+                landings: 0,
+                stop: AheadStop::Barrier,
+            };
+        }
+        let mut ticks = 0u32;
+        let mut landings = 0u32;
+        while ticks < max {
+            // Step 1: Class B guarded landing when `dma_remaining == 1`.
+            if self.dma_remaining == 1 {
+                let Some((off, dram, len)) = self.class_b_params(ram.len(), cache) else {
+                    return AheadRun {
+                        ticks,
+                        landings,
+                        stop: AheadStop::Barrier,
+                    };
+                };
+                if !landing_ok(dram, len) {
+                    return AheadRun {
+                        ticks,
+                        landings,
+                        stop: AheadStop::Barrier,
+                    };
+                }
+                let lo_u32 = dram as u32;
+                let len_u32 = len as u32;
+                let cur_n = self.pace_guard_n as usize;
+                let mut dup = false;
+                for &(glo, glen) in &self.pace_guards[..cur_n] {
+                    if glo == lo_u32 && glen == len_u32 {
+                        dup = true;
+                        break;
+                    }
+                }
+                if !dup && cur_n >= self.pace_guards.len() {
+                    return AheadRun {
+                        ticks,
+                        landings,
+                        stop: AheadStop::Barrier,
+                    };
+                }
+                self.dmem[off..off + len].copy_from_slice(&ram[dram..dram + len]);
+                let skip = ((self.dma_len >> 20) & 0xFF8) as usize;
+                self.mem_addr = ((off + len) & 0xFFF) as u32;
+                self.dram_addr = (dram + len + skip) as u32 & DRAM_ADDR_BITS;
+                self.dma_len = (self.dma_len & 0xFF80_0000) | 0xFF8;
+                self.dma_dir = DmaDir::Idle;
+                self.dma_remaining = 0;
+                if !dup {
+                    self.pace_guards[cur_n] = (lo_u32, len_u32);
+                    self.pace_guard_n = (cur_n + 1) as u8;
+                }
+                landings += 1;
+                // The landing tick's own quiet instruction executes immediately in Step 2.
+            }
+
+            // Step 2: Quiet stretch up to remaining budget or `dma_remaining - 1`.
+            let rem = max - ticks;
+            let q = if self.dma_remaining > 1 {
+                rem.min(self.dma_remaining - 1)
+            } else {
+                rem
+            };
+            let n = self.run_quiet_core(u64::from(q), cache, true, false) as u32;
+            if n > 0 {
+                self.advance_dma_countdown(n);
+                ticks += n;
+                if ticks >= max {
+                    return AheadRun {
+                        ticks,
+                        landings,
+                        stop: AheadStop::Cap,
+                    };
+                }
+                if n == q {
+                    // Reached `dma_remaining == 1`; loop to Step 1.
+                    continue;
+                }
+            }
+
+            // Step 3: Quiet stretch stopped early at a statically unsafe instruction.
+            // Execute Class A (idle single-row DMA start `MTC0 c2/c3`), else stop at Barrier.
+            if let Some((dir, reg, len)) = self.class_a_params(ram.len(), cache) {
+                self.mem_addr = self.latch_mem_addr;
+                self.dram_addr = self.latch_dram_addr;
+                self.dma_len = reg;
+                self.dma_dir = dir;
+                self.dma_remaining = 1 + (len >> 3) as u32;
+                let delay = self.next_pc;
+                self.pc = delay;
+                self.next_pc = (delay + 4) & 0xFFC;
+                ticks += 1;
+                continue;
+            }
+            return AheadRun {
+                ticks,
+                landings,
+                stop: AheadStop::Barrier,
+            };
+        }
+        AheadRun {
+            ticks,
+            landings,
+            stop: AheadStop::Cap,
+        }
+    }
+
+    /// Restore `s`, clear guards, and replay exactly `consumed` ticks via `run_ahead`.
+    /// Returns the number of Class B landings replayed so the caller can update `profile.sp_dmas`.
+    /// Leaves `pace_guards` empty on return (`W4`/`W5`).
+    /// @ref LLP 0003#d4 [implements]
+    #[allow(dead_code)]
+    #[inline(never)]
+    pub(crate) fn rollback_ahead(
+        &mut self,
+        consumed: u32,
+        ram: &[u8],
+        cache: &ImemCache,
+        s: &RspAheadSnap,
+    ) -> u32 {
+        self.restore_ahead_snap(s);
+        self.clear_pace_guards();
+        if consumed == 0 {
+            return 0;
+        }
+        let r = self.run_ahead(consumed, ram, cache, |_, _| true);
+        debug_assert_eq!(r.ticks, consumed);
+        self.clear_pace_guards();
+        r.landings
+    }
+
+    /// Rollback for the interpreter's in-burst ahead window (quiet snap + `burst_ahead` DMA meta).
+    #[inline(never)]
+    pub(crate) fn rollback_burst_ahead(
+        &mut self,
+        consumed: u32,
+        ram: &[u8],
+        cache: &ImemCache,
+        snap: &RspQuietSnap,
+    ) -> u32 {
+        self.note_ahead_abort(cache, snap.pc, consumed);
+        self.restore_quiet_snap(snap);
+        self.restore_burst_ahead_meta();
+        self.clear_pace_guards();
+        if consumed == 0 {
+            return 0;
+        }
+        let r = self.run_ahead(consumed, ram, cache, |_, _| true);
+        debug_assert_eq!(r.ticks, consumed);
+        self.clear_pace_guards();
+        r.landings
+    }
+
+    // ---- Deterministic leaky-bucket ahead heuristics (W6) ----
+
+    #[inline(always)]
+    pub(crate) fn lead_cap(&self, cache: &ImemCache) -> u16 {
+        cache.lead_cap.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Check and decrement per-PC and global backoff skip counters. Returns `true` if skipped.
+    #[inline]
+    pub(crate) fn check_ahead_skip(&self, cache: &ImemCache) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        let gskip = cache.lead_global_skip.load(Relaxed);
+        if gskip > 0 {
+            cache.lead_global_skip.store(gskip - 1, Relaxed);
+            return true;
+        }
+        let pc_i = (self.pc as usize >> 2) & 1023;
+        let skip = cache.lead_skip[pc_i].load(Relaxed);
+        if skip > 0 {
+            cache.lead_skip[pc_i].store(skip - 1, Relaxed);
+            return true;
+        }
+        false
+    }
+
+    #[inline]
+    pub(crate) fn note_short_ahead(&self, cache: &ImemCache, start_pc: u16) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let pc_i = (start_pc as usize >> 2) & 1023;
+        cache.lead_skip[pc_i].store(32, Relaxed);
+        cache.lead_dirty.store(1, Relaxed);
+    }
+
+    #[inline]
+    pub(crate) fn note_ahead_commit(&self, cache: &ImemCache) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let credit = cache.lead_rb_credit.load(Relaxed);
+        if credit > 0 {
+            cache.lead_rb_credit.store(credit - 1, Relaxed);
+        }
+        let cur_cap = cache.lead_cap.load(Relaxed);
+        if cur_cap < 768 {
+            cache
+                .lead_cap
+                .store(cur_cap.saturating_add(96).min(768), Relaxed);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn note_ahead_abort(&self, cache: &ImemCache, start_pc: u16, actual_steps: u32) {
         use std::sync::atomic::Ordering::Relaxed;
         cache.lead_pending.store(0, Relaxed);
-        // High-threshold leaky-bucket backoff: +2 on rollback, -1 on commit (cap 32).
-        // Isolated interrupts never engage backoff, preserving full 768-step horizons on
-        // real games; sustained rollback storms (>= 20) adapt horizon & cooldown cleanly.
         let credit = cache.lead_rb_credit.load(Relaxed).saturating_add(2).min(32);
         cache.lead_rb_credit.store(credit, Relaxed);
         cache.lead_dirty.store(1, Relaxed);
         if credit >= 20 {
-            let pc_i = (snap.pc as usize >> 2) & 1023;
+            let pc_i = (start_pc as usize >> 2) & 1023;
             let cur_skip = cache.lead_skip[pc_i].load(Relaxed);
             cache.lead_skip[pc_i].store(cur_skip.saturating_add(16).min(64), Relaxed);
             let cur_gskip = cache.lead_global_skip.load(Relaxed);
@@ -3984,11 +4534,6 @@ impl Rsp {
                 cur_cap
             };
             cache.lead_cap.store(next_cap.max(192), Relaxed);
-        }
-        self.restore_quiet_snap(snap);
-        if actual_steps > 0 {
-            self.run_quiet_unchecked_with_cache(u64::from(actual_steps), cache);
-            self.advance_dma_countdown(actual_steps);
         }
     }
 
@@ -6195,6 +6740,8 @@ impl Rsp {
         self.div_in = src.div_in;
         self.div_out = src.div_out;
         self.div_dp = src.div_dp;
+        self.clear_pace_guards();
+        self.burst_ahead = BurstAheadMeta::default();
     }
 
     /// Write [`STATE_BYTES`] directly into `out` without temporary heap allocations.
@@ -6375,6 +6922,9 @@ impl Rsp {
             div_in,
             div_out,
             div_dp: div_dp_raw == 1,
+            pace_guards: [(0, 0); 4],
+            pace_guard_n: 0,
+            burst_ahead: BurstAheadMeta::default(),
         })
     }
 
