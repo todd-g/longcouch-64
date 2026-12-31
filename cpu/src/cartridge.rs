@@ -268,13 +268,14 @@ pub fn eeprom_kind(rom: &[u8]) -> EepromKind {
 }
 
 /// The fewest steps a frame of drawing takes, by header game code: 0 (at once) but for the games
-/// here. They divide by the screen refreshes their last frame took and trap on zero, which no
-/// console could draw fast enough to reach, so give them one whole refresh. @ref LLP 0005#d6
+/// here. They rely on a frame of drawing taking at least one vertical refresh (dividing by elapsed
+/// refreshes or tagging per-frame sub-DLs by `vi_count`), which instantaneous `SYNC_FULL` breaks,
+/// so give them one whole refresh. @ref LLP 0005#d6
 fn min_draw_steps(rom: &[u8]) -> u32 {
     match rom.get(0x3C..0x3E) {
-        // Donkey Kong 64. A refresh is 263 lines of 3094 steps, or 313 of 3178 (PAL).
-        Some(b"DO") if tv_type(rom) == 0 => 1_000_000,
-        Some(b"DO") => 820_000,
+        // Donkey Kong 64, Rayman 2. A refresh is 263 lines of 3094 steps, or 313 of 3178 (PAL).
+        Some(b"DO" | b"Y2") if tv_type(rom) == 0 => 1_000_000,
+        Some(b"DO" | b"Y2") => 820_000,
         _ => 0,
     }
 }

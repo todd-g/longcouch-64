@@ -39,3 +39,5 @@ The WebGL2 RDP backend coalesces adjacent batches on the same color target into 
 ### D10
 
 The [standalone player](../../demo/index.html) scales the active video window to a 4:3 display, including when a game uses a smaller window. A 640 × 237 field and a 320 × 240 frame can fill the same TV screen. Preserve the raw canvas resolution for emulation and scale only its presentation. The [browser checks](../../scripts/browser.mjs) exercise both sizes.
+
+In flexible (cartridge) interlaced mode (`VI_V_SYNC` non-zero and even, with `VI_CTRL.SERRATE` bit 6 set), [VI reads](../src/vi.rs) of `VI_V_CURRENT` expose alternating field parity in bit 0 (`(v_current & !1) | (fields & 1)`) so guest `osViGetCurrentField()` alternates even/odd fields cleanly without changing `ViState` or the V14 checkpoint wire layout (stored `v_current` remains even).

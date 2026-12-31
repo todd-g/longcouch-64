@@ -733,6 +733,9 @@ fn ram_burst_step_rsp_nonquiet(
                     0
                 }
                 Ok(mi_changed) => {
+                    // Always refresh cached RSP DPC registers before any early exit so
+                    // subsequent quiet RSP bursts (`MFC0 c8..c11`) never read stale values.
+                    cart.sync_rsp_dpc_regs();
                     if mi_changed {
                         let v = unsafe { &mut *ctx.video_ptr };
                         let sys = unsafe { &mut *ctx.sys_ptr };
@@ -753,7 +756,6 @@ fn ram_burst_step_rsp_nonquiet(
                     {
                         return 0;
                     }
-                    cart.sync_rsp_dpc_regs();
                     1
                 }
             };
@@ -783,6 +785,9 @@ fn ram_burst_step_rsp_nonquiet(
             0
         }
         Ok(mi_changed) => {
+            // Always refresh cached RSP DPC registers before any early exit so
+            // subsequent quiet RSP bursts (`MFC0 c8..c11`) never read stale values.
+            cart.sync_rsp_dpc_regs();
             if mi_changed {
                 drive_ip2(v, sys);
                 if sys.interrupt_pending() {
@@ -804,7 +809,6 @@ fn ram_burst_step_rsp_nonquiet(
             {
                 return 0;
             }
-            cart.sync_rsp_dpc_regs();
             1
         }
     }
@@ -1859,7 +1863,6 @@ impl Machine {
         // Phase C: Main frame execution loop.
         let fold_idle = self.par_frame.fold_idle;
         let budget = self.par_frame.budget;
-        let mut dpc_regs_dirty = true;
         while !self.frame_done {
             if let Some(cart) = self.cartridge.as_deref() {
                 if cart.rdp_queue.need_sync {
@@ -1917,7 +1920,6 @@ impl Machine {
                             self.profile.idle_steps += folded;
                             self.par_frame.calls += folded;
                             self.par_frame.skip_idle_pc = u64::MAX;
-                            dpc_regs_dirty = true;
                             continue;
                         }
                         Ok(_) => {}
@@ -1988,7 +1990,6 @@ impl Machine {
                             }
                             self.par_frame.skip_idle_pc = u64::MAX;
                             self.par_frame.calls += 1;
-                            dpc_regs_dirty = true;
                             continue;
                         }
                         let _ = is_dma;
@@ -2059,7 +2060,6 @@ impl Machine {
                             rsp_dma_rem,
                             fold_idle,
                             budget,
-                            &mut dpc_regs_dirty,
                         ) {
                             1 => continue,
                             2 => return RDP_CHUNK_FAULT,
@@ -2125,10 +2125,7 @@ impl Machine {
                     let use_tlb = kuseg || rdp_active;
                     let (cache, mut tlb_regs) = {
                         let cart = self.cartridge.as_deref_mut().unwrap();
-                        if dpc_regs_dirty {
-                            cart.sync_rsp_dpc_regs();
-                            dpc_regs_dirty = false;
-                        }
+                        cart.sync_rsp_dpc_regs();
                         let cache = cart.rsp.take_imem_cache();
                         let tlb_regs = if use_tlb {
                             cart.tlb.burst_regs()
@@ -2175,13 +2172,13 @@ impl Machine {
                 if done > 0 {
                     if rsp_mode == 2 {
                         let cart = self.cartridge.as_deref().unwrap();
-                        if cart.rdp_queue.need_sync
+                        if self.rdp_guard_active != rdp_active
+                            || cart.rdp_queue.need_sync
                             || cart.rdp_queue.want_push
                             || !cart.rsp.is_active()
                             || cart.rsp.dma_remaining() == 1
                             || self.system.as_ref().is_some_and(|s| s.interrupt_pending())
                         {
-                            dpc_regs_dirty = true;
                             continue;
                         }
                     }
@@ -2197,7 +2194,6 @@ impl Machine {
                                         self.profile.idle_steps += folded;
                                         self.par_frame.calls += folded;
                                         self.par_frame.skip_idle_pc = u64::MAX;
-                                        dpc_regs_dirty = true;
                                     } else {
                                         self.par_frame.skip_idle_pc = pc;
                                     }
@@ -2247,9 +2243,11 @@ impl Machine {
                     }
                 }
             }
-            // When `max_burst > 0`, `safe_burst_steps()` + `!rsp_blocks_burst` already proved no
-            // PI/SP/SI/AI DMA lands and no VI scanout occurs on this tick.
-            let (has_hazard, is_dma) = if max_burst == 0 && self.rdp_guard_active {
+            // When `max_burst > 0` and no non-quiet RSP burst ran, `safe_burst_steps()` +
+            // `!rsp_blocks_burst` already proved no PI/SP/SI/AI DMA lands and no VI scanout
+            // occurs on this tick. Re-check if `rsp_mode == 2` ran and may have switched batches.
+            let (has_hazard, is_dma) = if (max_burst == 0 || rsp_mode == 2) && self.rdp_guard_active
+            {
                 self.step_device_rdp_hazard()
             } else {
                 (false, false)
@@ -2288,7 +2286,6 @@ impl Machine {
             }
             let prev_pc = self.cpu.pc;
             let step_res = self.step_for_parallel();
-            dpc_regs_dirty = true;
             if suppress {
                 if let Some(cart) = self.cartridge.as_deref_mut() {
                     cart.rdp_queue.no_new_batch = false;
@@ -2775,7 +2772,6 @@ impl Machine {
         rsp_dma_rem: u32,
         fold_idle: bool,
         budget: u64,
-        dpc_regs_dirty: &mut bool,
     ) -> u8 {
         if self.cartridge.is_none() {
             return 0;
@@ -2792,10 +2788,7 @@ impl Machine {
         let (jit_done, jit_prev_pc) = if rsp_mode == 2 {
             let cache = {
                 let cart = self.cartridge.as_deref_mut().unwrap();
-                if *dpc_regs_dirty {
-                    cart.sync_rsp_dpc_regs();
-                    *dpc_regs_dirty = false;
-                }
+                cart.sync_rsp_dpc_regs();
                 cart.rsp.take_imem_cache()
             };
             let res = self.try_run_cpu_jit(
@@ -2852,7 +2845,6 @@ impl Machine {
                             self.profile.idle_steps += folded;
                             self.par_frame.calls += folded;
                             self.par_frame.skip_idle_pc = u64::MAX;
-                            *dpc_regs_dirty = true;
                         } else {
                             self.par_frame.skip_idle_pc = pc;
                         }
@@ -6553,5 +6545,143 @@ mod cpu_jit_misc_tests {
             ref2.step().unwrap();
         }
         assert_eq!(m2.digest(), ref2.digest());
+    }
+
+    /// Regression test for the NMFE yielding (`rdp_begin_frame` + `rdp_step_chunk`) vs
+    /// synchronous (`step_frame`) divergence: when an RSP `MTC0 DPC_END` inside
+    /// `ram_burst_step_rsp_nonquiet` dirties a code-clean page (`dirty.code_epoch() != pre_epoch`)
+    /// and returns `0` early, the cached RSP `dpc_regs` must still be refreshed before any
+    /// subsequent quiet RSP `MFC0 c9` (`DPC_CURRENT`) executes.
+    #[test]
+    fn rdp_step_chunk_refreshes_rsp_dpc_regs_after_code_epoch_early_exit() {
+        use crate::asm::*;
+        const DL1: u32 = 0x2000;
+        const DL2: u32 = 0x2100;
+        // Page 0 (0x0000..0x0FFF) holds CPU code (`0x400..`), so an RDP FillRect into 0x0E00
+        // touches a code-clean page and bumps `dirty.code_epoch()` inside `tick_rsp_dpc_fast`!
+        let mtc0_rsp = |rt: u32, rd: u32| 0x4080_0000 | (rt << 16) | (rd << 11);
+        let mfc0_rsp = |rt: u32, rd: u32| 0x4000_0000 | (rt << 16) | (rd << 11);
+
+        // RSP program:
+        //   1. Submit DL1 (sets color image to 0x0E00 on code page 0, FillRect 1x1, SyncFull)
+        //      -> updates DPC_CURRENT = DL1 + 24 AND bumps dirty.code_epoch() -> returns 0!
+        //   2. Immediately read DPC_CURRENT via `MFC0 $t3, c9` (allowed in quiet burst!)
+        //   3. Submit DL2 (just SyncFull) -> updates DPC_CURRENT = DL2 + 8
+        //   4. Read DPC_CURRENT via `MFC0 $t4, c9` and store both into DMEM[0..8], then BREAK.
+        let rsp_prog: [u32; 16] = [
+            ori(T0, ZERO, DL1 as u16),
+            ori(T1, ZERO, (DL1 + 24) as u16),
+            mtc0_rsp(T0, 8),  // DPC_START = DL1
+            mtc0_rsp(T1, 9),  // DPC_END = DL1 + 24 (bumps code_epoch!)
+            NOP,
+            mfc0_rsp(T3, 10), // MFC0 t3, DPC_CURRENT (must see DL1 + 24, not 0!)
+            ori(T0, ZERO, DL2 as u16),
+            ori(T1, ZERO, (DL2 + 8) as u16),
+            mtc0_rsp(T0, 8),  // DPC_START = DL2
+            mtc0_rsp(T1, 9),  // DPC_END = DL2 + 8
+            NOP,
+            mfc0_rsp(T4, 10), // MFC0 t4, DPC_CURRENT (must see DL2 + 8!)
+            sw(T3, 0, ZERO),
+            sw(T4, 4, ZERO),
+            0x0D, // BREAK
+            NOP,
+        ];
+        // DL1: SetColorImage(RGBA16, w=16, base=0x0E00), FillRect(0,0,1,1), SyncFull
+        let dl1: [u64; 3] = [
+            (0x3Fu64 << 56) | (2u64 << 51) | 15u64 << 32 | 0x0E00,
+            (0x36u64 << 56) | (1u64 << 44) | (1u64 << 32),
+            0x29u64 << 56,
+        ];
+        // DL2: SyncFull
+        let dl2: [u64; 1] = [0x29u64 << 56];
+
+        let mut cpu = vec![
+            lui(T0, 0xA440),
+            ori(T1, ZERO, 2),
+            sw(T1, 0x00, T0),
+            lui(T1, 0x0010),
+            sw(T1, 0x04, T0),
+            ori(T1, ZERO, 320),
+            sw(T1, 0x08, T0),
+            ori(T1, ZERO, 31),
+            sw(T1, 0x18, T0), // V_SYNC = 31 (16 lines)
+            ori(T1, ZERO, 31),
+            sw(T1, 0x1C, T0), // H_SYNC = 31 (32 steps/line -> 512 steps/frame)
+            lui(A0, 0xA400),
+        ];
+        for (i, &w) in rsp_prog.iter().enumerate() {
+            cpu.extend([
+                lui(T1, (w >> 16) as u16),
+                ori(T1, T1, w as u16),
+                sw(T1, 0x1000 + (i * 4) as i16, A0),
+            ]);
+        }
+        cpu.extend([
+            lui(A1, 0xA404),
+            lui(A2, 0xA408),
+            sw(ZERO, 0, A2),   // SP_PC = 0
+            ori(T1, ZERO, 1),  // CLR_HALT
+            sw(T1, 0x10, A1),
+            // Non-trivial CPU loop (runs in ram_burst alongside RSP!)
+            ori(S0, ZERO, 200),
+            addiu(S0, S0, -1),
+            bne(S0, ZERO, -2),
+            addiu(S1, S1, 1),
+            beq(ZERO, ZERO, -1),
+            NOP,
+        ]);
+
+        let mut rom = vec![0u8; 0x10_1000];
+        rom[..4].copy_from_slice(&[0x80, 0x37, 0x12, 0x40]);
+        rom[8..12].copy_from_slice(&0x8000_0400u32.to_be_bytes());
+        for (i, w) in cpu.iter().enumerate() {
+            rom[0x1000 + i * 4..0x1004 + i * 4].copy_from_slice(&w.to_be_bytes());
+        }
+        for (i, w) in dl1.iter().enumerate() {
+            let at = 0x1000 + (DL1 as usize - 0x400) + i * 8;
+            rom[at..at + 8].copy_from_slice(&w.to_be_bytes());
+        }
+        for (i, w) in dl2.iter().enumerate() {
+            let at = 0x1000 + (DL2 as usize - 0x400) + i * 8;
+            rom[at..at + 8].copy_from_slice(&w.to_be_bytes());
+        }
+
+        for fold in [false, true] {
+            let mut m_sync = cartridge::load(&rom, 4).unwrap();
+            let mut m_yield = cartridge::load(&rom, 4).unwrap();
+            let mut m_single = cartridge::load(&rom, 4).unwrap();
+            for frame in 0..3 {
+                let s1 = if fold {
+                    m_sync.step_frame_fast(Pad::default(), 50_000).unwrap()
+                } else {
+                    m_sync.step_frame(Pad::default(), 50_000).unwrap()
+                };
+                assert!(m_yield.rdp_begin_frame(Pad::default(), 50_000, fold));
+                assert_eq!(m_yield.rdp_step_chunk(), RDP_CHUNK_DONE);
+                let s2 = m_yield.rdp_frame_steps();
+                let f0 = m_single.vi().unwrap().fields;
+                m_single.latch(Pad::default());
+                while m_single.vi().unwrap().fields == f0 {
+                    m_single.step().unwrap();
+                }
+                assert_eq!(s1, s2, "steps mismatch fold={fold} frame={frame}");
+                assert_eq!(
+                    m_sync.digest(),
+                    m_single.digest(),
+                    "sync vs single fold={fold} frame={frame}"
+                );
+                assert_eq!(
+                    m_yield.digest(),
+                    m_single.digest(),
+                    "yield vs single fold={fold} frame={frame}"
+                );
+            }
+            // Confirm RSP actually observed both updated DPC_CURRENT addresses in DMEM.
+            let dmem = &m_yield.cartridge.as_deref().unwrap().rsp.dmem;
+            let got1 = u32::from_be_bytes(dmem[0..4].try_into().unwrap());
+            let got2 = u32::from_be_bytes(dmem[4..8].try_into().unwrap());
+            assert_eq!(got1, DL1 + 24);
+            assert_eq!(got2, DL2 + 8);
+        }
     }
 }

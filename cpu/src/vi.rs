@@ -66,11 +66,13 @@ pub const MI_MASK_SET_VI: u32 = 1 << 7;
 /// Cause.IP2, the line the RCP's MI interrupt drives.
 pub const IP2: u32 = 1 << 10;
 
-/// VI_CTRL fields: TYPE (bits 1..0) and AA_MODE (bits 9..8).
+/// VI_CTRL fields: TYPE (bits 1..0), SERRATE (bit 6), and AA_MODE (bits 9..8).
 pub const CTRL_TYPE: u32 = 3;
 pub const TYPE_BLANK: u32 = 0;
 pub const TYPE_RGBA5551: u32 = 2;
 pub const TYPE_RGBA8888: u32 = 3;
+/// Interlaced serrate mode (`VI_CTRL` bit 6).
+pub const CTRL_SERRATE: u32 = 1 << 6;
 pub const CTRL_AA_MODE: u32 = 3 << 8;
 /// AA_MODE 3: no anti-aliasing and no resampling, pixels replicated.
 pub const AA_REPLICATE: u32 = 3 << 8;
@@ -369,7 +371,21 @@ impl Video {
         let v = match (addr, size) {
             (MI_INTERRUPT, 4) => s.mi_interrupt,
             (MI_MASK, 4) => s.mi_mask,
-            (VI_V_CURRENT, 4) => s.v_current,
+            // In interlaced flexible mode (even non-zero V_SYNC and VI_CTRL.SERRATE),
+            // bit 0 reports the alternating field parity (`osViGetCurrentField()`),
+            // derived from `s.fields & 1` without changing V14 checkpoint layout.
+            // @ref LLP 0004#d10
+            (VI_V_CURRENT, 4) => {
+                if self.flexible
+                    && s.v_sync != 0
+                    && (s.v_sync & 1) == 0
+                    && (s.ctrl & CTRL_SERRATE) != 0
+                {
+                    (s.v_current & !1) | (s.fields & 1)
+                } else {
+                    s.v_current
+                }
+            }
             (a, 4) if host => match a {
                 VI_CTRL => s.ctrl,
                 VI_ORIGIN => s.origin,
@@ -1750,6 +1766,64 @@ mod tests {
                     assert_eq!(&p.rgba[o..o + 4], &expected, "mismatch at ({ox},{oy}) ctrl={ctrl:#x}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn interlaced_v_current_reports_alternating_field_bit_in_flexible_mode() {
+        let ram = vec![0u8; 4096];
+        let mut prof = crate::profile::FrameProfile::default();
+        // Interlaced hi-res (even V_SYNC = 0x20C, VI_CTRL.SERRATE = 0x40).
+        let mut v = flexible(ViState {
+            ctrl: 0x3246,
+            v_sync: 0x20C,
+            h_sync: 0,
+            v_intr: 2,
+            h_video: 0x006C_02EC,
+            v_video: 0x0023_01FD,
+            x_scale: 0x400,
+            y_scale: 0x0200_0800,
+            ..ViState::default()
+        });
+        assert_eq!(v.read(VI_V_CURRENT, 4, false), Ok(0));
+        // Step through 4 full fields; at V_INTR (line 2) each field alternates bit 0.
+        let mut seen_fields = Vec::new();
+        for _ in 0..4 {
+            loop {
+                let t = v.tick(&ram, &mut prof, false).unwrap();
+                if v.state.v_current == 2 {
+                    seen_fields.push(v.read(VI_V_CURRENT, 4, false).unwrap());
+                }
+                if matches!(t, Tick::Frame) {
+                    break;
+                }
+            }
+            // Stored state keeps even v_current for V14 checkpoint compatibility.
+            assert_eq!(v.state.v_current & 1, 0);
+            assert!(v.state.valid(true, true));
+        }
+        assert_eq!(seen_fields, vec![2, 3, 2, 3]);
+        assert_eq!(v.state.fields, 4);
+
+        // Progressive V_SYNC (odd), missing SERRATE bit, or stopped V_SYNC == 0 keep bit 0 = 0
+        // even when `fields` is odd.
+        for (ctrl, v_sync) in [
+            (0x3246, 0x20D), // odd V_SYNC (progressive)
+            (0x3206, 0x20C), // SERRATE clear
+            (0x3246, 0),     // VI stopped
+        ] {
+            let v_prog = flexible(ViState {
+                ctrl,
+                v_sync,
+                v_current: 4,
+                fields: 1,
+                ..ViState::default()
+            });
+            assert_eq!(
+                v_prog.read(VI_V_CURRENT, 4, false),
+                Ok(4),
+                "ctrl={ctrl:#x} v_sync={v_sync:#x}"
+            );
         }
     }
 }

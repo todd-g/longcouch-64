@@ -749,3 +749,84 @@ fn c_abi_for_video_machines() {
         ffi::oc_free(m);
     }
 }
+
+/// Cartridge-mode interlaced hi-res VI (`VI_CTRL.SERRATE`, even `VI_V_SYNC`) reports
+/// alternating field parity in `VI_V_CURRENT & 1` (`osViGetCurrentField()`), matches across
+/// plain/fast/yielding steppers, and preserves V14 checkpoint compatibility.
+/// @ref LLP 0004#d10
+#[test]
+fn cartridge_interlaced_v_current_alternates_fields_and_checkpoints_cleanly() {
+    const LOG_BASE: u16 = 0x2000;
+    let handler: Vec<u32> = vec![
+        lui(K0, hi(VI_BASE)),
+        lw(K1, lo(VI_V_CURRENT), K0), // read interlaced V_CURRENT (bit 0 = field)
+        sw(ZERO, lo(VI_V_CURRENT), K0), // acknowledge VI interrupt
+        lui(T8, 0x8000),
+        lw(T9, LOG_BASE as i16, T8), // count
+        sll(T2, T9, 2),
+        addu(T2, T8, T2),
+        sw(K1, (LOG_BASE + 4) as i16, T2),
+        addiu(T9, T9, 1),
+        sw(T9, LOG_BASE as i16, T8),
+        ERET,
+    ];
+    let mut main = bases();
+    // Copy exception handler to 0x8000_0180 (general exception vector, BEV=0).
+    main.push(lui(T8, 0x8000));
+    for (i, &w) in handler.iter().enumerate() {
+        main.extend([
+            lui(T0, (w >> 16) as u16),
+            ori(T0, T0, w as u16),
+            sw(T0, (0x0180 + i * 4) as i16, T8),
+        ]);
+    }
+    main.extend(store(MI_MASK, MI_MASK_SET_VI as u16));
+    main.extend([ori(T0, ZERO, (IP2 | 1) as u16), mtc0(T0, STATUS)]);
+    main.extend(store(VI_CTRL, 0x3246)); // SERRATE | RGBA5551 (like NRSE hi-res flight)
+    main.extend(store(VI_ORIGIN, 0x4000));
+    main.extend(store(VI_WIDTH, 512));
+    main.extend([lui(T0, 0x006C), ori(T0, T0, 0x02EC), sw(T0, lo(VI_H_VIDEO), S5)]);
+    main.extend([lui(T0, 0x0023), ori(T0, T0, 0x01FD), sw(T0, lo(VI_V_VIDEO), S5)]);
+    main.extend(store(VI_X_SCALE, 0x400));
+    main.extend([lui(T0, 0x0200), ori(T0, T0, 0x0800), sw(T0, lo(VI_Y_SCALE), S5)]);
+    main.extend(store(VI_V_INTR, 2));
+    main.extend(store(VI_H_SYNC, 7)); // 8 steps per line
+    main.extend(store(VI_V_SYNC, 0x020C)); // even: interlaced
+    let spin_pc = ENTRY + 4 * main.len() as u32;
+    main.extend([j(spin_pc), NOP]);
+
+    let mut rom = vec![0u8; 0x10_1000];
+    rom[..4].copy_from_slice(&[0x80, 0x37, 0x12, 0x40]);
+    rom[8..12].copy_from_slice(&ENTRY.to_be_bytes());
+    for (i, w) in main.iter().enumerate() {
+        rom[0x1000 + i * 4..0x1004 + i * 4].copy_from_slice(&w.to_be_bytes());
+    }
+
+    let mut slow = longcouch_64::cartridge::load(&rom, 4).unwrap();
+    let mut fast = longcouch_64::cartridge::load(&rom, 4).unwrap();
+    let mut yield_m = longcouch_64::cartridge::load(&rom, 4).unwrap();
+    for frame in 0..6 {
+        slow.step_frame(Pad::default(), 50_000).unwrap();
+        fast.step_frame_fast(Pad::default(), 50_000).unwrap();
+        assert!(yield_m.rdp_begin_frame(Pad::default(), 50_000, true));
+        assert_eq!(yield_m.rdp_step_chunk(), longcouch_64::RDP_CHUNK_DONE);
+        assert_eq!(slow.digest(), fast.digest(), "frame {frame}");
+        assert_eq!(slow.digest(), yield_m.digest(), "yield frame {frame}");
+        if frame == 2 {
+            // Checkpoint on an odd field boundary and resume cleanly.
+            assert_eq!(slow.vi().unwrap().fields, 3);
+            let mut cp = vec![0u8; slow.checkpoint_size()];
+            slow.write_checkpoint(&mut cp).unwrap();
+            let mut restored = longcouch_64::cartridge::load(&rom, 4).unwrap();
+            restored.restore_checkpoint(&cp).unwrap();
+            assert_eq!(restored.digest(), slow.digest());
+            slow = restored;
+        }
+    }
+    let count = slow.peek(0x8000_2000).unwrap();
+    assert!(count >= 5, "expected >= 5 VI interrupts, got {count}");
+    let observed: Vec<u32> = (0..5)
+        .map(|i| slow.peek(0x8000_2004 + i * 4).unwrap() & 1)
+        .collect();
+    assert_eq!(observed, vec![0, 1, 0, 1, 0]);
+}
