@@ -795,13 +795,28 @@ impl Machine {
         let (folded, rsp_fault) = if rsp_active {
             let mut total = 0u64;
             let mut fault: Option<crate::rsp::RspFault> = None;
-            let mut cached_imem: Option<std::sync::Arc<crate::rsp::ImemCache>> = None;
+            let has_video = self.video.is_some();
+            let ram_len = self.ram.len();
+            let ai_range = {
+                let cart = self.cartridge.as_deref().unwrap();
+                if cart.audio.state.is_clocking() {
+                    cart.audio.state.dma_dram_range()
+                } else {
+                    None
+                }
+            };
             if !self.profiling {
-                self.cartridge.as_deref_mut().unwrap().sync_rsp_dpc_regs();
-            }
-            while total < safe_steps {
-                let rem = safe_steps - total;
-                if !self.profiling {
+                let mut cached_imem: Option<std::sync::Arc<crate::rsp::ImemCache>> = {
+                    let cart = self.cartridge.as_deref_mut().unwrap();
+                    cart.sync_rsp_dpc_regs();
+                    if !cart.rsp.halted() && !cart.rsp.single_step() && !cart.rsp.is_dma_full() {
+                        Some(cart.rsp.take_imem_cache())
+                    } else {
+                        None
+                    }
+                };
+                while total < safe_steps {
+                    let rem = safe_steps - total;
                     let mut ran_cached_check = false;
                     let fast_ticks = {
                         let cart = self.cartridge.as_deref_mut().unwrap();
@@ -832,7 +847,6 @@ impl Machine {
                             break;
                         }
                     }
-                    // Only fall back to `run_quiet_rsp` if we didn't run the cached path (e.g. `dma_full`).
                     if !ran_cached_check {
                         let rsp_quiet = {
                             let rsp = &self.cartridge.as_deref().unwrap().rsp;
@@ -854,68 +868,37 @@ impl Machine {
                             }
                         }
                     }
-                } else {
-                    let rsp_quiet = {
-                        let rsp = &self.cartridge.as_deref().unwrap().rsp;
-                        rsp.dma_remaining() != 1
-                            && (rsp.halted()
-                                || (!rsp.single_step() && {
-                                    let w = rsp.fetch_pc();
-                                    crate::rsp::Rsp::instr_quiet(w, false)
-                                        || (!rsp.is_dma_full()
-                                            && crate::rsp::Rsp::instr_quiet_no_dpc(w))
-                                }))
+                    if !has_video {
+                        break;
+                    }
+                    let (dma_landing, dma_imem) = {
+                        let cart = self.cartridge.as_deref().unwrap();
+                        if cart.rsp_starts_timed_draw() {
+                            break;
+                        }
+                        let landing = cart.rsp.dma_remaining() == 1;
+                        if landing {
+                            if let Some((da, dl)) = cart.rsp.dma_dram_range(ram_len) {
+                                if self.rdp_guard_active && cart.rdp_queue.overlaps(da, dl) {
+                                    break;
+                                }
+                                if total > 0
+                                    && ai_range
+                                        .is_some_and(|(aa, al)| da < aa + al && aa < da + dl)
+                                {
+                                    break;
+                                }
+                            }
+                            (true, cart.rsp.dma_writes_imem())
+                        } else {
+                            (false, false)
+                        }
                     };
-                    if rsp_quiet {
-                        let batch = self.run_quiet_rsp(rem, false);
-                        total += batch.ticks;
-                        if batch.fault.is_some() {
-                            fault = batch.fault;
-                            break;
+                    if dma_imem {
+                        if let Some(c) = cached_imem.take() {
+                            self.cartridge.as_deref_mut().unwrap().rsp.put_imem_cache(c);
                         }
-                        if total >= safe_steps {
-                            break;
-                        }
-                    }
-                }
-                // Handle one non-quiet / DMA-landing RSP tick directly inside the idle spin
-                // window so we don't bounce back through `rdp_step_chunk` + `safe_steps` +
-                // `clock_devices` on every SP DMA or DPC_END.
-                if self.video.is_none()
-                    || self.cartridge.as_deref().unwrap().rsp_starts_timed_draw()
-                {
-                    break;
-                }
-                let ram_len = self.ram.len();
-                let dma_landing = {
-                    let cart = self.cartridge.as_deref().unwrap();
-                    let landing = cart.rsp.dma_remaining() == 1;
-                    if landing {
-                        if let Some((da, dl)) = cart.rsp.dma_dram_range(ram_len) {
-                            if self.rdp_guard_active && cart.rdp_queue.overlaps(da, dl) {
-                                break;
-                            }
-                            if total > 0
-                                && cart.audio.state.is_clocking()
-                                && cart
-                                    .audio
-                                    .state
-                                    .dma_dram_range()
-                                    .is_some_and(|(aa, al)| da < aa + al && aa < da + dl)
-                            {
-                                break;
-                            }
-                        }
-                    }
-                    landing
-                };
-                if dma_landing && self.cartridge.as_deref().unwrap().rsp.dma_writes_imem() {
-                    if let Some(c) = cached_imem.take() {
-                        self.cartridge.as_deref_mut().unwrap().rsp.put_imem_cache(c);
-                    }
-                }
-                if !self.profiling {
-                    if let Some(ref c) = cached_imem {
+                    } else if let Some(ref c) = cached_imem {
                         let cart = self.cartridge.as_deref_mut().unwrap();
                         let fast = cart.rsp.tick_nonquiet_fast(&mut self.ram, &self.dirty, c);
                         if fast == 1 {
@@ -952,7 +935,8 @@ impl Machine {
                                 Ok(mi_changed) => {
                                     total += 1;
                                     if mi_changed {
-                                        if let (Some(v), Some(sys)) = (&self.video, &mut self.system) {
+                                        if let (Some(v), Some(sys)) = (&self.video, &mut self.system)
+                                        {
                                             crate::drive_ip2(v, sys);
                                             if sys.interrupt_pending() {
                                                 break;
@@ -967,98 +951,91 @@ impl Machine {
                                     {
                                         break;
                                     }
-                                    if self.rdp_guard_active {
-                                        if cart.rdp_queue.overlaps(self.trivial_spin_phys, 8) {
-                                            break;
-                                        }
-                                        if cart.audio.state.is_clocking()
-                                            && cart
-                                                .audio
-                                                .state
-                                                .dma_dram_range()
-                                                .is_some_and(|(a, l)| cart.rdp_queue.overlaps(a, l))
-                                        {
-                                            break;
-                                        }
+                                    if self.rdp_guard_active
+                                        && (cart.rdp_queue.overlaps(self.trivial_spin_phys, 8)
+                                            || ai_range.is_some_and(|(a, l)| {
+                                                cart.rdp_queue.overlaps(a, l)
+                                            }))
+                                    {
+                                        break;
                                     }
                                     continue;
                                 }
                             }
                         }
                     }
-                }
-                let cur_pc = if ((start_at + total) & 1) == 0 {
-                    pc_0
-                } else {
-                    pc_0.wrapping_add(4)
-                };
-                let tick_res = {
-                    let cart = self.cartridge.as_deref_mut().unwrap();
-                    let v = self.video.as_mut().unwrap();
-                    let suppress =
-                        dma_landing && (!self.rdp_guard_active || !cart.rdp_queue.gpu_mode);
-                    if suppress {
-                        cart.rdp_queue.no_new_batch = true;
-                    }
-                    let r = cart.tick_rsp_only(
-                        &mut self.ram,
-                        &self.dirty,
-                        &mut v.state,
-                        &mut self.profile,
-                        self.profiling,
-                        cur_pc,
-                    );
-                    if suppress {
-                        cart.rdp_queue.no_new_batch = false;
-                    }
-                    if !self.profiling {
-                        cart.sync_rsp_dpc_regs();
-                    }
-                    r
-                };
-                self.sync_rdp_guard_bounds();
-                let cart = self.cartridge.as_deref().unwrap();
-                match tick_res {
-                    Err(rf) => {
-                        fault = Some(rf);
-                        break;
-                    }
-                    Ok(mi_changed) => {
-                        total += 1;
-                        if mi_changed {
-                            if let (Some(v), Some(sys)) = (&self.video, &mut self.system) {
-                                crate::drive_ip2(v, sys);
-                                if sys.interrupt_pending() {
-                                    break;
-                                }
-                            }
+                    let cur_pc = if ((start_at + total) & 1) == 0 {
+                        pc_0
+                    } else {
+                        pc_0.wrapping_add(4)
+                    };
+                    let tick_res = {
+                        let cart = self.cartridge.as_deref_mut().unwrap();
+                        let v = self.video.as_mut().unwrap();
+                        let suppress =
+                            dma_landing && (!self.rdp_guard_active || !cart.rdp_queue.gpu_mode);
+                        if suppress {
+                            cart.rdp_queue.no_new_batch = true;
                         }
-                        if cart.rdp_queue.need_sync
-                            || cart.rdp_queue.want_push
-                            || !cart.rsp.is_active()
-                            || self.dirty.code_epoch() != self.trivial_spin_epoch
-                        {
+                        let r = cart.tick_rsp_only(
+                            &mut self.ram,
+                            &self.dirty,
+                            &mut v.state,
+                            &mut self.profile,
+                            false,
+                            cur_pc,
+                        );
+                        if suppress {
+                            cart.rdp_queue.no_new_batch = false;
+                        }
+                        cart.sync_rsp_dpc_regs();
+                        r
+                    };
+                    self.sync_rdp_guard_bounds();
+                    let cart = self.cartridge.as_deref().unwrap();
+                    match tick_res {
+                        Err(rf) => {
+                            fault = Some(rf);
                             break;
                         }
-                        if self.rdp_guard_active {
-                            if cart.rdp_queue.overlaps(self.trivial_spin_phys, 8) {
+                        Ok(mi_changed) => {
+                            total += 1;
+                            if mi_changed {
+                                if let (Some(v), Some(sys)) = (&self.video, &mut self.system) {
+                                    crate::drive_ip2(v, sys);
+                                    if sys.interrupt_pending() {
+                                        break;
+                                    }
+                                }
+                            }
+                            if cart.rdp_queue.need_sync
+                                || cart.rdp_queue.want_push
+                                || !cart.rsp.is_active()
+                                || self.dirty.code_epoch() != self.trivial_spin_epoch
+                            {
                                 break;
                             }
-                            if cart.audio.state.is_clocking()
-                                && cart
-                                    .audio
-                                    .state
-                                    .dma_dram_range()
-                                    .is_some_and(|(a, l)| cart.rdp_queue.overlaps(a, l))
+                            if self.rdp_guard_active
+                                && (cart.rdp_queue.overlaps(self.trivial_spin_phys, 8)
+                                    || ai_range.is_some_and(|(a, l)| cart.rdp_queue.overlaps(a, l)))
                             {
                                 break;
                             }
                         }
                     }
                 }
-            }
-            if let Some(c) = cached_imem {
-                self.cartridge.as_deref_mut().unwrap().rsp.put_imem_cache(c);
+                if let Some(c) = cached_imem {
+                    self.cartridge.as_deref_mut().unwrap().rsp.put_imem_cache(c);
+                }
+            } else {
+                (total, fault) = self.fold_trivial_spin_profiled(
+                    pc_0,
+                    start_at,
+                    safe_steps,
+                    has_video,
+                    ram_len,
+                    ai_range,
+                );
             }
             if total == 0 && fault.is_none() {
                 return Ok(0);
@@ -1110,6 +1087,126 @@ impl Machine {
             return Err(self.finish_rsp_fault_step(fault_pc, rf));
         }
         Ok(folded)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn fold_trivial_spin_profiled(
+        &mut self,
+        pc_0: u64,
+        start_at: u64,
+        safe_steps: u64,
+        has_video: bool,
+        ram_len: usize,
+        ai_range: Option<(usize, usize)>,
+    ) -> (u64, Option<crate::rsp::RspFault>) {
+        let mut total = 0u64;
+        let mut fault: Option<crate::rsp::RspFault> = None;
+        while total < safe_steps {
+            let rem = safe_steps - total;
+            let rsp_quiet = {
+                let rsp = &self.cartridge.as_deref().unwrap().rsp;
+                rsp.dma_remaining() != 1
+                    && (rsp.halted()
+                        || (!rsp.single_step() && {
+                            let w = rsp.fetch_pc();
+                            crate::rsp::Rsp::instr_quiet(w, false)
+                                || (!rsp.is_dma_full() && crate::rsp::Rsp::instr_quiet_no_dpc(w))
+                        }))
+            };
+            if rsp_quiet {
+                let batch = self.run_quiet_rsp(rem, false);
+                total += batch.ticks;
+                if batch.fault.is_some() {
+                    fault = batch.fault;
+                    break;
+                }
+                if total >= safe_steps {
+                    break;
+                }
+            }
+            if !has_video {
+                break;
+            }
+            let dma_landing = {
+                let cart = self.cartridge.as_deref().unwrap();
+                if cart.rsp_starts_timed_draw() {
+                    break;
+                }
+                let landing = cart.rsp.dma_remaining() == 1;
+                if landing {
+                    if let Some((da, dl)) = cart.rsp.dma_dram_range(ram_len) {
+                        if self.rdp_guard_active && cart.rdp_queue.overlaps(da, dl) {
+                            break;
+                        }
+                        if total > 0
+                            && ai_range.is_some_and(|(aa, al)| da < aa + al && aa < da + dl)
+                        {
+                            break;
+                        }
+                    }
+                }
+                landing
+            };
+            let cur_pc = if ((start_at + total) & 1) == 0 {
+                pc_0
+            } else {
+                pc_0.wrapping_add(4)
+            };
+            let tick_res = {
+                let cart = self.cartridge.as_deref_mut().unwrap();
+                let v = self.video.as_mut().unwrap();
+                let suppress = dma_landing && (!self.rdp_guard_active || !cart.rdp_queue.gpu_mode);
+                if suppress {
+                    cart.rdp_queue.no_new_batch = true;
+                }
+                let r = cart.tick_rsp_only(
+                    &mut self.ram,
+                    &self.dirty,
+                    &mut v.state,
+                    &mut self.profile,
+                    true,
+                    cur_pc,
+                );
+                if suppress {
+                    cart.rdp_queue.no_new_batch = false;
+                }
+                r
+            };
+            self.sync_rdp_guard_bounds();
+            let cart = self.cartridge.as_deref().unwrap();
+            match tick_res {
+                Err(rf) => {
+                    fault = Some(rf);
+                    break;
+                }
+                Ok(mi_changed) => {
+                    total += 1;
+                    if mi_changed {
+                        if let (Some(v), Some(sys)) = (&self.video, &mut self.system) {
+                            crate::drive_ip2(v, sys);
+                            if sys.interrupt_pending() {
+                                break;
+                            }
+                        }
+                    }
+                    if cart.rdp_queue.need_sync
+                        || cart.rdp_queue.want_push
+                        || !cart.rsp.is_active()
+                        || self.dirty.code_epoch() != self.trivial_spin_epoch
+                    {
+                        break;
+                    }
+                    if self.rdp_guard_active
+                        && (cart.rdp_queue.overlaps(self.trivial_spin_phys, 8)
+                            || ai_range.is_some_and(|(a, l)| cart.rdp_queue.overlaps(a, l)))
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+        (total, fault)
     }
 
     /// Try to fold a VR4300 busy-wait/polling loop at `self.cpu.pc` without losing bit-exactness.

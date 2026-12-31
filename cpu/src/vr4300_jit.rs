@@ -32,6 +32,8 @@ pub const MAX_JIT_PAGES: usize = 64;
 
 /// Maximum hot basic blocks compiled into one L1i-resident Wasm module (`<= 256` blocks;
 /// `<= 128` emits a single dispatch function, `129..=256` uses 2 chunks + trampoline).
+/// Maximum hot basic blocks compiled into one L1i-resident Wasm module (`<= 256` blocks;
+/// `<= 128` emits a single dispatch function, `129..=256` uses 2 chunks + trampoline).
 const MAX_JIT_BLOCKS: usize = 256;
 
 /// Number of basic blocks per Wasm chunk function (`2^CHUNK_SHIFT` = 128 blocks -> single function).
@@ -236,6 +238,7 @@ struct ProfPcSlot {
 struct PendingPlan {
     fpu_fr: bool,
     has_rdp_guard: bool,
+    has_tlb: bool,
     oob_mask: u64,
     pages: Vec<JitPageMeta>,
     /// Exact 1024-bit compiled-instruction word bitmap per page in `pages`.
@@ -325,12 +328,23 @@ pub struct Vr4300Jit {
     /// speculative phase-change re-profile that fails profitability rolls back instantly
     /// from the host's Wasm cache instead of detaching JIT for a long cooldown.
     prev_profitable: Option<(PendingPlan, u64)>,
+    /// Deterministic history of unprofitable/rejected module hashes and sorted code-page
+    /// sets so cooldown re-profiles never recompile the same unprofitable gameplay code
+    /// mid-game (cleared on SMC invalidation; never serialized).
+    rejected_hashes: Vec<u64>,
+    rejected_pages: Vec<Vec<(u64, usize)>>,
+    /// True during initial boot or post-SMC profiling when dense 64-step burst sampling is
+    /// desired; cleared once a module attaches or enters cooldown so mid-game re-profiles
+    /// never choke `max_burst` to 64 steps.
+    dense_profile: bool,
     /// Active attached Wasm `__indirect_function_table` index (`0` = none).
     pub fn_idx: u32,
     pub active_hash: u64,
     pub active_fpu_fr: bool,
     pub active_has_rdp_guard: bool,
+    pub active_has_tlb: bool,
     pub rdp_guard_seen: bool,
+    pub tlb_seen: bool,
     pub active_pages: Vec<JitPageMeta>,
     /// Merged 1024-bit compiled-instruction word masks per watched physical 4 KiB page.
     /// Every 4 `u64` words cover one 1 KiB sub-block (`SAFE_MAP_SHIFT = 10`), so non-compiled
@@ -366,6 +380,7 @@ pub struct Vr4300Jit {
     pub rsp_debt: u32,
     pub rsp_ran: u32,
     pub rsp_chunk_rem: u32,
+    pub rsp_lead_active: bool,
     /// Direct-mapped virtual-PC lookup table + inline KUSEG data-TLB cache block.
     pub lut: Box<JitLutBlock>,
     pub buf: Vec<u8>,
@@ -411,11 +426,16 @@ impl Vr4300Jit {
             pending_plan: None,
             last_plan: None,
             prev_profitable: None,
+            rejected_hashes: Vec::new(),
+            rejected_pages: Vec::new(),
+            dense_profile: true,
             fn_idx: 0,
             active_hash: 0,
             active_fpu_fr: true,
             active_has_rdp_guard: false,
+            active_has_tlb: false,
             rdp_guard_seen: false,
+            tlb_seen: false,
             active_pages: Vec::new(),
             watched_phys_masks: Vec::new(),
             jit_traps: Vec::new(),
@@ -436,6 +456,7 @@ impl Vr4300Jit {
             rsp_debt: 0,
             rsp_ran: 0,
             rsp_chunk_rem: 0,
+            rsp_lead_active: false,
             lut: JitLutBlock::new_boxed(),
             buf: Vec::new(),
             hits: 0,
@@ -500,6 +521,9 @@ impl Vr4300Jit {
     pub(crate) fn invalidate(&mut self, dirty: &crate::pages::DirtyPages) {
         self.last_plan = None;
         self.prev_profitable = None;
+        self.rejected_hashes.clear();
+        self.rejected_pages.clear();
+        self.dense_profile = true;
         self.no_plan_wait = 0;
         self.no_plan_cooldown = 0;
         self.pause_cooldown = 0;
@@ -507,6 +531,14 @@ impl Vr4300Jit {
         self.reprofile_attempts = 0;
         self.detach_active(dirty);
         self.reset_profiler();
+    }
+
+    /// True only during initial boot or post-SMC profiling before any module attaches or
+    /// enters cooldown backoff. Mid-game re-profiles avoid capping `max_burst` to 64 steps
+    /// so steady gameplay frames never suffer profiler-induced slowdowns.
+    #[inline(always)]
+    pub(crate) fn is_initial_profile(&self) -> bool {
+        self.dense_profile
     }
 
     /// Restore-driven invalidation: detaches active Wasm code and clears watched pages,
@@ -522,9 +554,102 @@ impl Vr4300Jit {
         }
     }
 
+    fn record_rejected_page_sig(&mut self, mut sig: Vec<(u64, usize)>) {
+        if sig.is_empty() {
+            return;
+        }
+        shell_sort_by(&mut sig, |a, b| a < b);
+        sig.dedup();
+        if !self.rejected_pages.iter().any(|p| p == &sig) {
+            if self.rejected_pages.len() >= 8 {
+                self.rejected_pages.remove(0);
+            }
+            self.rejected_pages.push(sig);
+        }
+    }
+
+    fn record_rejected_plan(&mut self, hash: u64, pages: &[JitPageMeta]) {
+        if hash != 0 && !self.rejected_hashes.contains(&hash) {
+            if self.rejected_hashes.len() >= 16 {
+                self.rejected_hashes.remove(0);
+            }
+            self.rejected_hashes.push(hash);
+        }
+        if !pages.is_empty() {
+            let sig: Vec<(u64, usize)> = pages.iter().map(|p| (p.vpage, p.ppage)).collect();
+            self.record_rejected_page_sig(sig);
+        }
+    }
+
+    fn matches_rejected_sig(&self, sig: &[(u64, usize)]) -> bool {
+        if sig.is_empty() || self.rejected_pages.is_empty() {
+            return false;
+        }
+        let denom = sig.len().max(1);
+        for rej in &self.rejected_pages {
+            let mut shared = 0usize;
+            let mut i = 0usize;
+            let mut j = 0usize;
+            while i < sig.len() && j < rej.len() {
+                if sig[i] == rej[j] {
+                    shared += 1;
+                    i += 1;
+                    j += 1;
+                } else if sig[i] < rej[j] {
+                    i += 1;
+                } else {
+                    j += 1;
+                }
+            }
+            if shared * 2 >= denom {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn matches_rejected_plan(&self, hash: u64, pages: &[JitPageMeta]) -> bool {
+        if hash != 0 && self.rejected_hashes.contains(&hash) {
+            return true;
+        }
+        if pages.is_empty() || self.rejected_pages.is_empty() {
+            return false;
+        }
+        let mut sig: Vec<(u64, usize)> = pages.iter().map(|p| (p.vpage, p.ppage)).collect();
+        shell_sort_by(&mut sig, |a, b| a < b);
+        sig.dedup();
+        self.matches_rejected_sig(&sig)
+    }
+
+    /// Extract the top sampled `(vpage, ppage)` pages (up to 16) in deterministic sorted order
+    /// for cheap O(samples) phase-fingerprint comparison before running `select_hot_blocks`.
+    fn top_sampled_page_sig(&self, ram_len: usize, cap: usize) -> Vec<(u64, usize)> {
+        let mut counts: Vec<(u32, u64, usize)> = Vec::new();
+        for s in self.prof_slots.iter() {
+            if s.hits == 0 || s.ppage + 4096 > ram_len {
+                continue;
+            }
+            let vp = s.vpc & !0xFFF;
+            if let Some(e) = counts.iter_mut().find(|e| e.1 == vp && e.2 == s.ppage) {
+                e.0 = e.0.saturating_add(s.hits);
+            } else {
+                counts.push((s.hits, vp, s.ppage));
+            }
+        }
+        shell_sort_by(&mut counts, |a, b| {
+            a.0 > b.0 || (a.0 == b.0 && (a.1 < b.1 || (a.1 == b.1 && a.2 < b.2)))
+        });
+        counts.truncate(cap);
+        let mut sig: Vec<(u64, usize)> = counts.into_iter().map(|(_, vp, pp)| (vp, pp)).collect();
+        shell_sort_by(&mut sig, |a, b| a < b);
+        sig.dedup();
+        sig
+    }
+
     /// Check the per-module profitability guard at 512 entries: returns `true` when this
     /// module averaged `< 64` steps per weighted Wasm/host crossing (`hits + rsp_refills / 4`),
-    /// e.g. RSP-chopped early boot/menu loops. Resets `pause_cooldown` once profitable.
+    /// or has high lookup-miss churn with low steps/hit, e.g. RSP-chopped or flat gameplay.
+    /// Resets `pause_cooldown` once profitable.
     #[cfg(any(test, target_arch = "wasm32"))]
     #[inline]
     pub(crate) fn check_profitability(&mut self) -> bool {
@@ -533,7 +658,10 @@ impl Vr4300Jit {
         }
         let cur_steps = self.jit_steps.saturating_sub(self.attach_steps_base);
         let crossings = 512u64 + u64::from(self.rsp_refills >> 2);
-        if cur_steps < crossings * 64 {
+        let total_misses = self.misses.saturating_add(self.lookup_misses.get());
+        if cur_steps < crossings * 64
+            || (total_misses >= 1_536 && cur_steps < 512 * 192)
+        {
             true
         } else {
             self.pause_cooldown = 0;
@@ -551,6 +679,9 @@ impl Vr4300Jit {
     /// instead of blacking out JIT for a cooldown window.
     #[cfg(any(test, target_arch = "wasm32"))]
     pub(crate) fn pause_for_cooldown(&mut self, dirty: &crate::pages::DirtyPages) {
+        let rej_hash = self.active_hash;
+        let rej_pages = self.active_pages.clone();
+        self.record_rejected_plan(rej_hash, &rej_pages);
         if let Some(prev) = self.prev_profitable.take() {
             self.detach_active(dirty);
             self.last_plan = Some(prev);
@@ -873,6 +1004,7 @@ impl Vr4300Jit {
             if let Some((plan, saved_hash)) = self.last_plan.clone() {
                 if plan.fpu_fr == fpu_fr
                     && (!self.rdp_guard_seen || plan.has_rdp_guard)
+                    && (!self.tlb_seen || plan.has_tlb)
                     && hash_plan(ram, &plan) == saved_hash
                 {
                     self.pending_plan = Some(plan);
@@ -970,11 +1102,36 @@ impl Vr4300Jit {
             return true;
         }
         self.collecting = false;
+        self.dense_profile = false;
+        // Cheap pre-check before decoding up to 64 code pages in `select_hot_blocks`:
+        // if no module is active and the top sampled pages already match a previously
+        // rejected unprofitable gameplay phase, skip block discovery completely (zero spike!).
+        let sampled_sig = if self.fn_idx == 0 {
+            self.top_sampled_page_sig(ram.len(), 16)
+        } else {
+            Vec::new()
+        };
+        if self.fn_idx == 0 && self.matches_rejected_sig(&sampled_sig) {
+            let next = if self.pause_cooldown != 0 {
+                self.pause_cooldown
+                    .saturating_mul(2)
+                    .min(MAX_REPROFILE_COOLDOWN)
+            } else {
+                self.no_plan_cooldown
+                    .saturating_mul(2)
+                    .clamp(120, MAX_REPROFILE_COOLDOWN)
+            };
+            self.pause_cooldown = next;
+            self.no_plan_cooldown = next;
+            self.no_plan_wait = next;
+            return false;
+        }
         let Some(mut plan) = select_hot_blocks(
             ram,
             &self.prof_slots[..],
             fpu_fr,
             self.rdp_guard_seen,
+            self.tlb_seen,
         ) else {
             if self.fn_idx != 0 {
                 self.reprofile_cooldown =
@@ -984,19 +1141,79 @@ impl Vr4300Jit {
                 self.win_steps_base = self.jit_steps;
                 self.frames_since_reprofile = 0;
             } else {
+                self.record_rejected_page_sig(self.top_sampled_page_sig(ram.len(), 48));
                 self.no_plan_cooldown =
-                    self.no_plan_cooldown.saturating_mul(2).clamp(12, 60);
+                    self.no_plan_cooldown.saturating_mul(2).clamp(120, MAX_REPROFILE_COOLDOWN);
                 self.no_plan_wait = self.no_plan_cooldown;
             }
             return false;
         };
+        // Compute sampled-PC coverage of the selected plan before merging.
+        // Flat gameplay profiles spread across 100+ pages get <25% loop coverage; emitting a
+        // 50-200 KB Wasm module for them causes compile spikes and slows down the remaining
+        // 75%+ of execution via JIT-trap burst splits and watched-page checks.
+        let covered_hits = {
+            let mut covered = 0u64;
+            for slot in self.prof_slots.iter() {
+                if slot.hits == 0 {
+                    continue;
+                }
+                let vpage = slot.vpc & !0xFFF;
+                if let Some(pi) = plan
+                    .pages
+                    .iter()
+                    .position(|p| p.vpage == vpage && p.ppage == slot.ppage)
+                {
+                    let wi = ((slot.vpc as usize) >> 2) & 1023;
+                    if (plan.page_word_masks[pi][wi >> 6] & (1u64 << (wi & 63))) != 0 {
+                        covered += u64::from(slot.hits);
+                    }
+                }
+            }
+            covered
+        };
+        let pre_hash = hash_plan(ram, &plan);
+        let low_base_coverage = covered_hits * 4 < u64::from(self.prof_total);
+        let already_rejected = self.matches_rejected_plan(pre_hash, &plan.pages);
+        if low_base_coverage || already_rejected {
+            if low_base_coverage {
+                self.record_rejected_plan(pre_hash, &plan.pages);
+                self.record_rejected_page_sig(self.top_sampled_page_sig(ram.len(), 48));
+            }
+            if self.fn_idx != 0 {
+                let base_cd = if self.jit_steps >= 50_000 {
+                    self.reprofile_cooldown.max(120)
+                } else {
+                    self.reprofile_cooldown
+                };
+                self.reprofile_cooldown =
+                    base_cd.saturating_mul(2).min(MAX_REPROFILE_COOLDOWN);
+                self.win_misses = 0;
+                self.win_hits_base = self.hits;
+                self.win_steps_base = self.jit_steps;
+                self.frames_since_reprofile = 0;
+            } else {
+                let next = if self.pause_cooldown != 0 {
+                    self.pause_cooldown
+                        .saturating_mul(2)
+                        .min(MAX_REPROFILE_COOLDOWN)
+                } else {
+                    self.no_plan_cooldown
+                        .saturating_mul(2)
+                        .clamp(120, MAX_REPROFILE_COOLDOWN)
+                };
+                self.pause_cooldown = next;
+                self.no_plan_cooldown = next;
+                self.no_plan_wait = next;
+            }
+            return false;
+        }
         // Check BEFORE merging whether the newly profiled phase's blocks are already mostly
         // covered by the currently active plan (avoiding false similarity after merging `cur`
         // into `plan` when `cur` has many blocks from an earlier boot/intro phase!).
         // Also, when replacing an already-proven (`jit_steps >= 50_000`) module, require a
-        // compact (`<= 64` blocks before merge) high-concentration phase (`>= 50%` of sampled
-        // PCs inside compiled instruction words) so flat RSP-bound 3D profiles never churn
-        // Wasm compilation or watch transient overlay pages.
+        // high-concentration phase (`>= 50%` of sampled PCs inside compiled instruction words)
+        // so flat RSP-bound 3D profiles never churn Wasm compilation or watch transient overlays.
         if self.fn_idx != 0 {
             let already_covered = self.last_plan.as_ref().is_some_and(|(cur, _)| {
                 let mut shared = 0usize;
@@ -1018,28 +1235,8 @@ impl Vr4300Jit {
                 let denom = b.len().max(1);
                 shared * 10 >= denom * 7
             });
-            let low_phase_coverage = if !already_covered && self.jit_steps >= 50_000 {
-                let mut covered_hits = 0u64;
-                for slot in self.prof_slots.iter() {
-                    if slot.hits == 0 {
-                        continue;
-                    }
-                    let vpage = slot.vpc & !0xFFF;
-                    if let Some(pi) = plan
-                        .pages
-                        .iter()
-                        .position(|p| p.vpage == vpage && p.ppage == slot.ppage)
-                    {
-                        let wi = ((slot.vpc as usize) >> 2) & 1023;
-                        if (plan.page_word_masks[pi][wi >> 6] & (1u64 << (wi & 63))) != 0 {
-                            covered_hits += u64::from(slot.hits);
-                        }
-                    }
-                }
-                covered_hits * 2 < u64::from(self.prof_total)
-            } else {
-                false
-            };
+            let low_phase_coverage =
+                !already_covered && self.jit_steps >= 50_000 && covered_hits * 2 < u64::from(self.prof_total);
             if already_covered || low_phase_coverage {
                 let base_cd = if self.jit_steps >= 50_000 {
                     self.reprofile_cooldown.max(120)
@@ -1176,9 +1373,11 @@ impl Vr4300Jit {
         self.active_blocks = blocks.len() as u32;
         self.active_fpu_fr = plan.fpu_fr;
         self.active_has_rdp_guard = plan.has_rdp_guard;
+        self.active_has_tlb = plan.has_tlb;
         self.active_hash = saved_hash;
         self.pending_hash = 0;
         self.collecting = false;
+        self.dense_profile = false;
         self.fn_idx = table_idx;
         self.jit_check_epoch = dirty.jit_epoch();
         if self.safe_map_nonempty {
@@ -1314,7 +1513,8 @@ fn fnv64_u64(mut h: u64, v: u64) -> u64 {
 fn hash_plan(ram: &[u8], plan: &PendingPlan) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325
         ^ u64::from(plan.fpu_fr)
-        ^ (u64::from(plan.has_rdp_guard) << 1);
+        ^ (u64::from(plan.has_rdp_guard) << 1)
+        ^ (u64::from(plan.has_tlb) << 2);
     h = fnv64_u64(h, plan.oob_mask);
     for (p, word_mask) in plan.pages.iter().zip(plan.page_word_masks.iter()) {
         if p.ppage + 4096 > ram.len() {
@@ -1652,6 +1852,7 @@ fn select_hot_blocks(
     samples: &[ProfPcSlot],
     fpu_fr: bool,
     has_rdp_guard: bool,
+    has_tlb: bool,
 ) -> Option<PendingPlan> {
     let mut page_hits: HashMap<(u64, usize), u32> = HashMap::new();
     for s in samples {
@@ -2003,9 +2204,11 @@ fn select_hot_blocks(
     let block_vpcs: Vec<u64> = blocks.iter().map(|b| b.start_vpc).collect();
     let page_word_masks = compute_page_word_masks(pages.len(), &blocks);
 
+    let any_kuseg = pages.iter().any(|p| p.is_kuseg);
     Some(PendingPlan {
         fpu_fr,
         has_rdp_guard,
+        has_tlb: has_tlb || any_kuseg,
         oob_mask: !(ram.len() as u64 - 1),
         pages,
         page_word_masks,
@@ -2294,6 +2497,7 @@ struct WasmBuf {
     b: Vec<u8>,
     fpu_fr: bool,
     has_rdp_guard: bool,
+    has_tlb: bool,
     any_kuseg_page: bool,
     oob_mask: u64,
     pin_regs: Vec<u8>,
@@ -2320,10 +2524,12 @@ enum SelfModExitInfo {
 }
 
 impl WasmBuf {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         cap: usize,
         fpu_fr: bool,
         has_rdp_guard: bool,
+        has_tlb: bool,
         any_kuseg_page: bool,
         oob_mask: u64,
         pin: PinPlan,
@@ -2335,6 +2541,7 @@ impl WasmBuf {
             b: Vec::with_capacity(cap),
             fpu_fr,
             has_rdp_guard,
+            has_tlb,
             any_kuseg_page,
             oob_mask,
             pin_regs: pin.regs,
@@ -2352,6 +2559,7 @@ impl WasmBuf {
             b: Vec::with_capacity(cap),
             fpu_fr: true,
             has_rdp_guard: false,
+            has_tlb: false,
             any_kuseg_page: false,
             oob_mask: 0,
             pin_regs: Vec::new(),
@@ -2387,6 +2595,12 @@ impl WasmBuf {
     fn if_(&mut self) {
         self.b.push(0x04);
         self.b.push(0x40);
+        self.depth += 1;
+    }
+
+    fn if_i64(&mut self) {
+        self.b.push(0x04);
+        self.b.push(0x7E);
         self.depth += 1;
     }
 
@@ -2666,8 +2880,6 @@ impl WasmBuf {
     fn emit_exit_body(&mut self, pc: u64, prev_pc: Option<u64>, sub_rem: u32, reason: i32) {
         self.i64_const(pc as i64);
         self.local_set(L_EXIT_PC);
-        self.i64_const(pc.wrapping_add(4) as i64);
-        self.local_set(L_EXIT_NEXT);
         if let Some(p) = prev_pc {
             self.i32_const(p as i32);
             self.local_set(L_PREV_PC32);
@@ -2690,10 +2902,6 @@ impl WasmBuf {
     fn emit_exit_dyn_pc(&mut self, prev_pc: u64, sub_rem: u32, reason: i32) {
         self.local_get(L_BR_TGT);
         self.local_set(L_EXIT_PC);
-        self.local_get(L_BR_TGT);
-        self.i64_const(4);
-        self.op(0x7C);
-        self.local_set(L_EXIT_NEXT);
         self.i32_const(prev_pc as i32);
         self.local_set(L_PREV_PC32);
         self.i32_const(0);
@@ -2747,39 +2955,62 @@ impl WasmBuf {
         is_load: bool,
         side_exit: &SideExitInfo,
     ) {
-        self.get_gpr(base_reg);
-        let simm = imm as i32 as i64;
-        if simm != 0 {
-            self.i64_const(simm);
-            self.op(0x7C);
+        if !self.has_tlb && !self.any_kuseg_page {
+            // Compact KSEG0/KSEG1-only fast path (zero TLB fallback code when no TLB is active):
+            // `rel = gpr[b] + u64::from(imm.wrapping_add(0x8000_0000))` folds `-0xFFFFFFFF80000000`.
+            let adj = imm.wrapping_add(0x8000_0000);
+            let kseg_mask = (self.oob_mask & !0x2000_0000) | align_mask;
+            self.get_gpr(base_reg);
+            self.i64_const(u64::from(adj) as i64);
+            self.op(0x7C); // i64.add
+            self.local_tee(L_X0);
+            self.i64_const(kseg_mask as i64);
+            self.op(0x83); // i64.and
+            self.i64_const(0);
+            self.op(0x52); // i64.ne
+            self.if_();
+            side_exit.emit(self, 4);
+            self.end();
+            self.local_get(L_X0);
+            self.op(0xA7); // i32.wrap_i64
+            self.i32_const(!0x2000_0000i32);
+            self.op(0x71); // i32.and
+            self.local_set(L_T0);
+        } else {
+            self.get_gpr(base_reg);
+            let simm = imm as i32 as i64;
+            if simm != 0 {
+                self.i64_const(simm);
+                self.op(0x7C);
+            }
+            self.local_tee(L_X1); // save original virtual address for KUSEG TLB fallback
+            self.i64_const(0xFFFF_FFFF_8000_0000u64 as i64);
+            self.op(0x7D);
+            self.i64_const(!0x2000_0000u64 as i64);
+            self.op(0x83);
+            self.local_tee(L_X0);
+            self.i64_const((self.oob_mask | align_mask) as i64);
+            self.op(0x83);
+            self.i64_const(0);
+            self.op(0x52); // != 0 (not in-bounds aligned KSEG0/KSEG1)
+            self.if_();
+            self.local_get(L_LUT);
+            self.local_get(L_X1);
+            self.i32_const(align_mask as i32);
+            self.i32_const(if is_load { 0 } else { 1 });
+            self.call(FN_TLB_RESOLVE);
+            self.local_tee(L_T0);
+            self.i32_const(0);
+            self.op(0x48); // <s 0 (-1 = miss/fault/OOB)
+            self.if_();
+            side_exit.emit(self, 4);
+            self.end();
+            self.else_();
+            self.local_get(L_X0);
+            self.op(0xA7);
+            self.local_set(L_T0);
+            self.end();
         }
-        self.local_tee(L_X1); // save original virtual address for KUSEG TLB fallback
-        self.i64_const(0xFFFF_FFFF_8000_0000u64 as i64);
-        self.op(0x7D);
-        self.i64_const(!0x2000_0000u64 as i64);
-        self.op(0x83);
-        self.local_tee(L_X0);
-        self.i64_const((self.oob_mask | align_mask) as i64);
-        self.op(0x83);
-        self.i64_const(0);
-        self.op(0x52); // != 0 (not in-bounds aligned KSEG0/KSEG1)
-        self.if_();
-        self.local_get(L_LUT);
-        self.local_get(L_X1);
-        self.i32_const(align_mask as i32);
-        self.i32_const(if is_load { 0 } else { 1 });
-        self.call(FN_TLB_RESOLVE);
-        self.local_tee(L_T0);
-        self.i32_const(0);
-        self.op(0x48); // <s 0 (-1 = miss/fault/OOB)
-        self.if_();
-        side_exit.emit(self, 4);
-        self.end();
-        self.else_();
-        self.local_get(L_X0);
-        self.op(0xA7);
-        self.local_set(L_T0);
-        self.end();
         if is_load && self.has_rdp_guard {
             self.local_get(L_T0);
             self.local_get(L_RDP_C_LO);
@@ -8538,6 +8769,7 @@ fn emit_chunk_function(
         n * 110 + 384,
         plan.fpu_fr,
         plan.has_rdp_guard,
+        plan.has_tlb,
         any_kuseg_page,
         plan.oob_mask,
         pin,
@@ -8966,7 +9198,14 @@ fn emit_chunk_function(
     w.local_get(L_EXIT_PC);
     w.i64_store(3, CpuJitCtx::OFF_PC);
     w.local_get(L_CTX);
+    w.local_get(L_EXIT_IN_DELAY);
+    w.if_i64();
     w.local_get(L_EXIT_NEXT);
+    w.else_();
+    w.local_get(L_EXIT_PC);
+    w.i64_const(4);
+    w.op(0x7C);
+    w.end();
     w.i64_store(3, CpuJitCtx::OFF_NEXT_PC);
     w.local_get(L_CTX);
     w.local_get(L_PREV_PC32);
@@ -9188,7 +9427,12 @@ fn emit_module_for_plan(
         }
     }
     const STUB: &[u8] = &[0x00u8, 0x41, 0x00, 0x0B];
-    let tlb_slow = emit_fn_tlb_slow(plan.oob_mask as u32);
+    let emit_tlb = plan.has_tlb || plan.pages.iter().any(|p| p.is_kuseg);
+    let tlb_slow = if emit_tlb {
+        emit_fn_tlb_slow(plan.oob_mask as u32)
+    } else {
+        Vec::new()
+    };
     let helpers: [&[u8]; 18] = [
         WASM_FN_BSWAP32,
         if used_fpu[0] { WASM_FN_FPU_MUL_S } else { STUB },
@@ -9206,8 +9450,8 @@ fn emit_module_for_plan(
         if used_fpu[12] { WASM_FN_FPU_CVT_D_W } else { STUB },
         if used_fpu[13] { WASM_FN_FPU_TRUNC_W_D } else { STUB },
         if used_fpu[14] { WASM_FN_FPU_SQRT_S } else { STUB },
-        WASM_FN_TLB_RESOLVE,
-        &tlb_slow,
+        if emit_tlb { WASM_FN_TLB_RESOLVE } else { STUB },
+        if emit_tlb { &tlb_slow } else { STUB },
     ];
     let helpers_bytes: usize = helpers.iter().map(|b| b.len() + 5).sum();
     if !multi_chunk {
@@ -9282,9 +9526,11 @@ mod tests {
             .filter_map(|vpc| by_vpc.remove(vpc))
             .collect();
         let page_word_masks = compute_page_word_masks(pages.len(), &blocks);
+        let any_kuseg = pages.iter().any(|p| p.is_kuseg);
         PendingPlan {
             fpu_fr,
             has_rdp_guard,
+            has_tlb: any_kuseg,
             oob_mask,
             pages,
             page_word_masks,
@@ -9558,7 +9804,7 @@ mod tests {
             ProfPcSlot { vpc: 0xFFFF_FFFF_8000_0010, ppage: 0, hits: 100 },
             ProfPcSlot { vpc: 0xFFFF_FFFF_8000_0018, ppage: 0, hits: 100 },
         ];
-        let plan = select_hot_blocks(&ram, &samples, true, false)
+        let plan = select_hot_blocks(&ram, &samples, true, false, false)
             .expect("loop with DADD/DSUB and clean JAL callee should be selected");
         assert!(plan.block_vpcs.contains(&0xFFFF_FFFF_8000_0000));
         assert!(plan.block_vpcs.contains(&0xFFFF_FFFF_8000_0010));
@@ -9601,7 +9847,7 @@ mod tests {
             ProfPcSlot { vpc: 0xFFFF_FFFF_8000_0024, ppage: 0, hits: 100 },
             ProfPcSlot { vpc: 0xFFFF_FFFF_8000_0034, ppage: 0, hits: 100 },
         ];
-        let plan = select_hot_blocks(&ram, &samples, true, false)
+        let plan = select_hot_blocks(&ram, &samples, true, false, false)
             .expect("JALR + JR loop and NOP-padded indirect callees must be selected");
         assert!(plan.block_vpcs.contains(&0xFFFF_FFFF_8000_0000));
         assert!(plan.block_vpcs.contains(&0xFFFF_FFFF_8000_0014));
@@ -9631,7 +9877,7 @@ mod tests {
             ProfPcSlot { vpc: 0xFFFF_FFFF_8000_0000, ppage: 0, hits: 100 },
             ProfPcSlot { vpc: 0xFFFF_FFFF_8000_0080, ppage: 0, hits: 100 },
         ];
-        let plan = select_hot_blocks(&ram, &samples, true, false)
+        let plan = select_hot_blocks(&ram, &samples, true, false, false)
             .expect("long >32-insn loop body must split into continuation block and be selected");
         assert!(plan.block_vpcs.contains(&0xFFFF_FFFF_8000_0000));
         assert!(plan.block_vpcs.contains(&0xFFFF_FFFF_8000_0080));
@@ -9720,7 +9966,7 @@ mod tests {
         for (i, w) in prog.iter().enumerate() {
             ram[i * 4..i * 4 + 4].copy_from_slice(&w.to_be_bytes());
         }
-        let plan = select_hot_blocks(&ram, &samples, true, false)
+        let plan = select_hot_blocks(&ram, &samples, true, false, false)
             .expect("multi-chunk >128-block plan must be selected");
         assert!(plan.block_vpcs.len() > CHUNK_BLOCKS, "got {} blocks", plan.block_vpcs.len());
         let mut lut = [0xFFFF_FFFFu64; LUT_SIZE];
@@ -10147,7 +10393,7 @@ mod tests {
         let mut slots = [ProfPcSlot::default(); 8];
         slots[0] = ProfPcSlot { vpc: 0xFFFF_FFFF_8000_0000, ppage: 0, hits: 500 };
         slots[1] = ProfPcSlot { vpc: 0xFFFF_FFFF_8000_0014, ppage: 0, hits: 500 };
-        let plan = select_hot_blocks(&ram, &slots, true, false)
+        let plan = select_hot_blocks(&ram, &slots, true, false, false)
             .expect("hot loop with inline TEQ and cold BREAK must be selected");
         assert!(plan.block_vpcs.contains(&0xFFFF_FFFF_8000_0000));
         assert!(!plan.block_vpcs.contains(&0xFFFF_FFFF_8000_0020));
@@ -10155,5 +10401,51 @@ mod tests {
         let mut out = Vec::new();
         assert!(emit_module_for_plan(&ram, &plan, &mut lut, &mut out));
         assert_eq!(&out[0..8], &[0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00]);
+    }
+
+    #[test]
+    fn rejects_low_coverage_plans_and_skips_repeat_unprofitable_phases() {
+        // 32 pages of flat code where a tiny 3-insn loop gets only 10% of samples while
+        // 90% are spread across 24 other pages (< 25% coverage gate).
+        let mut ram = vec![0u8; 4096 * 32];
+        let loop_words: [u32; 4] = [
+            (9 << 26) | (8 << 21) | (8 << 16) | 0xFFFF, // ADDIU t0, t0, -1
+            (5 << 26) | (8 << 21) | 0xFFFE,             // BNE t0, zero, -4
+            0,                                           // NOP
+            0,
+        ];
+        for (i, w) in loop_words.iter().enumerate() {
+            ram[i * 4..i * 4 + 4].copy_from_slice(&w.to_be_bytes());
+        }
+        let mut jit = Vr4300Jit::new();
+        assert!(jit.is_initial_profile(), "initial boot profile must allow dense sampling");
+        // Drive past warmup frames (4 frames) into collecting, then sample 10% on page 0
+        // and 90% across pages 1..=24 (no loops on pages 1..=24).
+        for _ in 0..5 {
+            let _ = jit.on_frame_begin(&ram, false, false);
+        }
+        for _ in 0..24 {
+            jit.sample_pc(0xFFFF_FFFF_8000_0000, 0);
+        }
+        for pg in 1..=24usize {
+            for _ in 0..9 {
+                jit.sample_pc(0xFFFF_FFFF_8000_0000 + (pg as u64) * 4096, pg * 4096);
+            }
+        }
+        // Complete profile window (PROFILE_FRAMES = 4) -> must reject due to < 25% coverage
+        // and record the page signature without queuing a pending module.
+        for _ in 0..4 {
+            let _ = jit.on_frame_begin(&ram, false, false);
+        }
+        assert!(jit.pending_plan.is_none(), "flat < 25% coverage workload must not compile a JIT module");
+        assert!(!jit.is_initial_profile(), "post-initial re-profiles must not throttle max_burst");
+        assert!(!jit.rejected_pages.is_empty(), "rejected page signature must be recorded");
+
+        // After SMC invalidation, rejected history clears and dense_profile re-enables.
+        let dirty = crate::pages::DirtyPages::new(ram.len());
+        jit.invalidate(&dirty);
+        assert!(jit.is_initial_profile());
+        assert!(jit.rejected_pages.is_empty());
+        assert!(jit.rejected_hashes.is_empty());
     }
 }

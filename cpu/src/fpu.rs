@@ -197,6 +197,24 @@ impl Fpu {
 
     /// Zero-`sret` boolean commit for `exec_op_burst` (`true` = ok, `false` = trapped, `fcsr` unchanged).
     #[inline(always)]
+    fn commit_fast_s_burst_fcsr<const FR: bool>(
+        &mut self,
+        fd: usize,
+        fcsr: u32,
+        packed: u64,
+    ) -> bool {
+        let bits = packed as u32;
+        let inx_bit = ((packed >> 32) as u32) & 1;
+        if (fcsr & (EXC_INEXACT << ENABLES_SHIFT)) != 0 && inx_bit != 0 {
+            return false;
+        }
+        let inx_flags = inx_bit * ((EXC_INEXACT << CAUSE_SHIFT) | (EXC_INEXACT << FLAGS_SHIFT));
+        self.fcsr = (fcsr & !CAUSE_MASK) | inx_flags;
+        self.write_f32(fd, bits, FR);
+        true
+    }
+
+    #[inline(always)]
     fn commit_fast_s_burst(&mut self, fd: usize, fr: bool, packed: u64) -> bool {
         let bits = packed as u32;
         let inx_bit = ((packed >> 32) as u32) & 1;
@@ -332,32 +350,129 @@ impl Fpu {
 
     /// Zero-`sret` COP1 fast path for `Machine::ram_burst`.
     /// Returns `true` if retired cleanly, or `false` (with `self.fcsr` restored unchanged) on trap.
+    /// Commercial N64 games (LibUltra O32) run overwhelmingly with `FR = 0`, so `FR = false` is
+    /// specialized inline and `FR = true` is outlined.
     #[inline(never)]
     pub(crate) fn exec_op_burst(&mut self, word: u32, fr: bool) -> bool {
-        let fmt_bits = (word >> 21) & 31;
+        if !fr {
+            self.exec_op_burst_inner::<false>(word)
+        } else {
+            self.exec_op_burst_fr1(word)
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn exec_op_burst_fr1(&mut self, word: u32) -> bool {
+        self.exec_op_burst_inner::<true>(word)
+    }
+
+    #[inline(always)]
+    fn exec_op_burst_inner<const FR: bool>(&mut self, word: u32) -> bool {
         let funct = word & 63;
-        if fmt_bits == 16 {
+        if (word & 0x03E0_0000) == (16 << 21) {
             if funct <= 3 {
                 let fs = ((word >> 11) & 31) as usize;
                 let ft = ((word >> 16) & 31) as usize;
-                let x = self.read_f32(fs, fr);
-                let y = self.read_f32(ft, fr);
+                let x = self.read_f32(fs, FR);
+                let y = self.read_f32(ft, FR);
                 let ex = (x >> 23) & 0xFF;
                 let ey = (y >> 23) & 0xFF;
                 if ex.wrapping_sub(1) < 254 && ey.wrapping_sub(1) < 254 {
                     let fd = ((word >> 6) & 31) as usize;
-                    let rm = self.fcsr & FCSR_RM;
+                    let fcsr = self.fcsr;
+                    if !FR && (fcsr & ((EXC_INEXACT << ENABLES_SHIFT) | FCSR_RM)) == 0 {
+                        if funct == 2 {
+                            // MUL.S, RM=RN, Inexact unmasked (most frequent N64 FPU op).
+                            let ma = u64::from((x & 0x7F_FFFF) | 0x80_0000);
+                            let mb = u64::from((y & 0x7F_FFFF) | 0x80_0000);
+                            let prod = ma * mb;
+                            let top48 = (prod >> 47) as u32;
+                            let biased = ex as i32 + ey as i32 - 127 + top48 as i32;
+                            if (biased - 1) as u32 <= 252 {
+                                let norm = prod << (top48 ^ 1);
+                                let k = (norm >> 24) as u32;
+                                let rem = (norm as u32) & 0xFF_FFFF;
+                                let up = u32::from(rem + (k & 1) > 0x80_0000);
+                                let bits = ((x ^ y) & 0x8000_0000)
+                                    | ((((biased - 1) as u32) << 23) + k + up);
+                                let inx_flags = u32::from(rem != 0)
+                                    * ((EXC_INEXACT << CAUSE_SHIFT)
+                                        | (EXC_INEXACT << FLAGS_SHIFT));
+                                self.fcsr = (fcsr & !CAUSE_MASK) | inx_flags;
+                                self.write_f32(fd, bits, FR);
+                                return true;
+                            }
+                            return self.exec_op_burst_slow(word, FR);
+                        } else if funct <= 1 {
+                            // ADD.S / SUB.S, RM=RN, Inexact unmasked.
+                            let mut ax = x;
+                            let mut ay = y ^ (funct << 31);
+                            let mut ea = ex as i32;
+                            let mut eb = ey as i32;
+                            if ea < eb {
+                                std::mem::swap(&mut ax, &mut ay);
+                                std::mem::swap(&mut ea, &mut eb);
+                            }
+                            let d = (ea - eb) as u32;
+                            let ma = ((ax & 0x7F_FFFF) | 0x80_0000) << 6;
+                            let mb = ((ay & 0x7F_FFFF) | 0x80_0000) << 6;
+                            let mb_al = if d == 0 {
+                                mb
+                            } else if d < 30 {
+                                (mb >> d) | u32::from((mb << (32 - d)) != 0)
+                            } else {
+                                1u32
+                            };
+                            let (sign, biased, norm) = if ((ax ^ ay) >> 31) == 0 {
+                                let sum = ma + mb_al;
+                                let carry = sum >> 30;
+                                let biased = ea + carry as i32;
+                                if biased > 253 {
+                                    return self.exec_op_burst_slow(word, FR);
+                                }
+                                (ax & 0x8000_0000, biased, (sum >> carry) | (sum & carry))
+                            } else {
+                                if ma == mb_al {
+                                    self.fcsr = fcsr & !CAUSE_MASK;
+                                    self.write_f32(fd, 0, FR);
+                                    return true;
+                                }
+                                let (sign, diff) = if ma > mb_al {
+                                    (ax & 0x8000_0000, ma - mb_al)
+                                } else {
+                                    (ay & 0x8000_0000, mb_al - ma)
+                                };
+                                let lz = diff.leading_zeros() as i32 - 2;
+                                let biased = ea - lz;
+                                if (biased - 1) as u32 > 252 {
+                                    return self.exec_op_burst_slow(word, FR);
+                                }
+                                (sign, biased, diff << (lz as u32))
+                            };
+                            let k = norm >> 6;
+                            let rem = norm & 0x3F;
+                            let up = u32::from(rem + (k & 1) > 0x20);
+                            let bits = sign | ((((biased - 1) as u32) << 23) + k + up);
+                            let inx_flags = u32::from(rem != 0)
+                                * ((EXC_INEXACT << CAUSE_SHIFT) | (EXC_INEXACT << FLAGS_SHIFT));
+                            self.fcsr = (fcsr & !CAUSE_MASK) | inx_flags;
+                            self.write_f32(fd, bits, FR);
+                            return true;
+                        }
+                    }
+                    let rm = fcsr & FCSR_RM;
                     let packed = if funct == 2 {
-                        mul_s_fast(x, y, rm)
+                        mul_s_fast_exp(x, y, ex as i32, ey as i32, rm)
                     } else if funct <= 1 {
-                        add_s_fast(x, y ^ (funct << 31), rm)
+                        add_s_fast_exp(x, y ^ (funct << 31), ex as i32, ey as i32, rm)
                     } else {
                         div_s_fast(x, y, rm)
                     };
                     if (packed >> 33) == 0 {
-                        return self.commit_fast_s_burst(fd, fr, packed);
+                        return self.commit_fast_s_burst_fcsr::<FR>(fd, fcsr, packed);
                     }
-                    return self.exec_op_burst_slow(word, fr);
+                    return self.exec_op_burst_slow(word, FR);
                 }
                 if ex != 0xFF && ey != 0xFF {
                     let xz = (x & 0x7FFF_FFFF) == 0;
@@ -388,18 +503,18 @@ impl Fpu {
                         };
                         if let Some(res) = exact {
                             self.fcsr &= !CAUSE_MASK;
-                            self.write_f32(fd, res, fr);
+                            self.write_f32(fd, res, FR);
                             return true;
                         }
                     }
                 }
-                return self.exec_op_burst_slow(word, fr);
+                return self.exec_op_burst_slow(word, FR);
             } else if funct >= 48 {
                 let fs = ((word >> 11) & 31) as usize;
                 let ft = ((word >> 16) & 31) as usize;
-                let x = self.read_f32(fs, fr);
-                let y = self.read_f32(ft, fr);
-                if ((x >> 23) & 0xFF) != 0xFF && ((y >> 23) & 0xFF) != 0xFF {
+                let x = self.read_f32(fs, FR);
+                let y = self.read_f32(ft, FR);
+                if (x & 0x7F80_0000) != 0x7F80_0000 && (y & 0x7F80_0000) != 0x7F80_0000 {
                     let cond = funct & 15;
                     let ox = if (x as i32) < 0 { -((x & 0x7FFF_FFFF) as i32) } else { x as i32 };
                     let oy = if (y as i32) < 0 { -((y & 0x7FFF_FFFF) as i32) } else { y as i32 };
@@ -407,19 +522,20 @@ impl Fpu {
                     self.fcsr = (self.fcsr & !(CAUSE_MASK | FCSR_C)) | (u32::from(res) << 23);
                     return true;
                 }
-                return self.exec_op_burst_slow(word, fr);
+                return self.exec_op_burst_slow(word, FR);
             } else if funct == 13 {
                 // TRUNC.W.S
                 let fs = ((word >> 11) & 31) as usize;
-                let x = self.read_f32(fs, fr);
+                let x = self.read_f32(fs, FR);
                 let fd = ((word >> 6) & 31) as usize;
                 if (x & 0x7FFF_FFFF) == 0 {
                     self.fcsr &= !CAUSE_MASK;
-                    self.write_f32(fd, 0, fr);
+                    self.write_f32(fd, 0, FR);
                     return true;
                 }
                 let ex = (x >> 23) & 0xFF;
                 if ex != 0 && ex < 158 {
+                    let fcsr = self.fcsr;
                     let (val, inexact) = if ex < 127 {
                         (0u32, true)
                     } else {
@@ -433,46 +549,50 @@ impl Fpu {
                         };
                         (if (x >> 31) != 0 { mag.wrapping_neg() } else { mag }, inx)
                     };
-                    return self.commit_fast_s_burst(fd, fr, u64::from(val) | (u64::from(inexact) << 32));
+                    return self.commit_fast_s_burst_fcsr::<FR>(
+                        fd,
+                        fcsr,
+                        u64::from(val) | (u64::from(inexact) << 32),
+                    );
                 }
             } else if funct == 6 {
                 let fs = ((word >> 11) & 31) as usize;
                 let fd = ((word >> 6) & 31) as usize;
                 self.fcsr &= !CAUSE_MASK;
-                let v = self.read_f32(fs, fr);
-                self.write_f32(fd, v, fr);
+                let v = self.read_f32(fs, FR);
+                self.write_f32(fd, v, FR);
                 return true;
             } else if funct == 5 || funct == 7 {
                 let fs = ((word >> 11) & 31) as usize;
-                let x = self.read_f32(fs, fr);
+                let x = self.read_f32(fs, FR);
                 let ex = (x >> 23) & 0xFF;
                 if (ex != 0 && ex != 0xFF) || (x & 0x7FFF_FFFF) == 0 {
                     let fd = ((word >> 6) & 31) as usize;
                     self.fcsr &= !CAUSE_MASK;
                     let res = if funct == 5 { x & 0x7FFF_FFFF } else { x ^ 0x8000_0000 };
-                    self.write_f32(fd, res, fr);
+                    self.write_f32(fd, res, FR);
                     return true;
                 }
             } else if matches!(funct, 12 | 14 | 15 | 36) {
                 let fs = ((word >> 11) & 31) as usize;
-                let x = self.read_f32(fs, fr);
+                let x = self.read_f32(fs, FR);
                 if (x & 0x7FFF_FFFF) == 0 {
                     let fd = ((word >> 6) & 31) as usize;
                     self.fcsr &= !CAUSE_MASK;
-                    self.write_f32(fd, 0, fr);
+                    self.write_f32(fd, 0, FR);
                     return true;
                 }
             }
-        } else if fmt_bits == 20 && funct == 32 {
+        } else if (word & 0x03E0_003F) == ((20 << 21) | 32) {
             // CVT.S.W (pure integer IEEE-754 conversion).
             // @ref LLP 0001#d1
             // @ref LLP 0002#d4
             let fs = ((word >> 11) & 31) as usize;
             let fd = ((word >> 6) & 31) as usize;
-            let v = self.read_f32(fs, fr) as i32;
+            let v = self.read_f32(fs, FR) as i32;
             if v == 0 {
                 self.fcsr &= !CAUSE_MASK;
-                self.write_f32(fd, 0, fr);
+                self.write_f32(fd, 0, FR);
                 return true;
             }
             let neg = v < 0;
@@ -483,25 +603,29 @@ impl Fpu {
                 let frac = (mag << (24 - width)) & 0x7F_FFFF;
                 let bits = (u32::from(neg) << 31) | (exp << 23) | frac;
                 self.fcsr &= !CAUSE_MASK;
-                self.write_f32(fd, bits, fr);
+                self.write_f32(fd, bits, FR);
                 return true;
             }
+            let fcsr = self.fcsr;
             let width = 32 - mag.leading_zeros();
             let shift = width - 24;
             let (mut kept, inexact) =
-                shift_round_u64_inner(u64::from(mag), shift, false, neg, self.fcsr & FCSR_RM);
+                shift_round_u64_inner(u64::from(mag), shift, false, neg, fcsr & FCSR_RM);
             let mut biased = 126 + width;
             if (kept >> 24) != 0 {
                 kept >>= 1;
                 biased += 1;
             }
             let bits = (u32::from(neg) << 31) | (biased << 23) | ((kept as u32) & 0x7F_FFFF);
-            return self.commit_fast_s_burst(fd, fr, u64::from(bits) | (u64::from(inexact) << 32));
+            return self.commit_fast_s_burst_fcsr::<FR>(
+                fd,
+                fcsr,
+                u64::from(bits) | (u64::from(inexact) << 32),
+            );
         }
-        self.exec_op_burst_other(word, fr)
+        self.exec_op_burst_other(word, FR)
     }
 
-    #[cold]
     #[inline(never)]
     fn exec_op_burst_other(&mut self, word: u32, fr: bool) -> bool {
         let fmt_bits = (word >> 21) & 31;
@@ -1665,9 +1789,7 @@ const FAST_S_SLOW: u64 = 1u64 << 33;
 /// differences run in 32-bit integer arithmetic with zero `u64` shifts or `clz`.
 /// Returns `bits | (inexact << 32)` for normal non-tiny/non-overflow results, or `FAST_S_SLOW`.
 #[inline(always)]
-fn add_s_fast(mut x: u32, mut y: u32, rm: u32) -> u64 {
-    let mut ea = ((x >> 23) & 0xFF) as i32;
-    let mut eb = ((y >> 23) & 0xFF) as i32;
+fn add_s_fast_exp(mut x: u32, mut y: u32, mut ea: i32, mut eb: i32, rm: u32) -> u64 {
     if ea < eb {
         std::mem::swap(&mut x, &mut y);
         std::mem::swap(&mut ea, &mut eb);
@@ -1723,11 +1845,9 @@ fn add_s_fast(mut x: u32, mut y: u32, rm: u32) -> u64 {
 /// Zero-`sret` single-precision integer-only fast multiply for normal operands.
 /// Returns `bits | (inexact << 32)` for normal non-tiny/non-overflow results, or `FAST_S_SLOW`.
 #[inline(always)]
-fn mul_s_fast(x: u32, y: u32, rm: u32) -> u64 {
+fn mul_s_fast_exp(x: u32, y: u32, ex: i32, ey: i32, rm: u32) -> u64 {
     let ma = u64::from((x & 0x7F_FFFF) | 0x80_0000);
     let mb = u64::from((y & 0x7F_FFFF) | 0x80_0000);
-    let ex = ((x >> 23) & 0xFF) as i32;
-    let ey = ((y >> 23) & 0xFF) as i32;
     let prod = ma * mb;
     let top48 = (prod >> 47) as u32;
     let biased = ex + ey - 127 + top48 as i32;
