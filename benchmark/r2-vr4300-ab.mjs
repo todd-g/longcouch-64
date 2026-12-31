@@ -1254,6 +1254,11 @@ function runVr4300(which, name, { enableCpuJit = true, warmup = 14, frames = 30,
     ramCopy = new Uint8Array(core.memory.buffer, ramPtr, ramLen).slice();
   }
   const diag = {
+    entries: Number(core.oc_cpu_jit_diag(m, 15)),
+    refills: Number(core.oc_cpu_jit_diag(m, 16)),
+    bridges: Number(core.oc_cpu_jit_diag(m, 17)),
+    bridgeSteps: Number(core.oc_cpu_jit_diag(m, 18)),
+    aborts: Number(core.oc_cpu_jit_diag(m, 19)),
     hits: Number(core.oc_cpu_jit_diag(m, 0)),
     misses: Number(core.oc_cpu_jit_diag(m, 1)),
     jitSteps: core.oc_cpu_jit_diag(m, 2),
@@ -1425,6 +1430,17 @@ console.log(`=== Worker E Round-2 VR4300 JIT A/B Benchmark (rounds=${rounds}) ==
 console.log(`A (base): ${basePath} (${baseBytes.length.toLocaleString()} bytes)`);
 console.log(`B (cand): ${candPath} (${candBytes.length.toLocaleString()} bytes, delta ${candBytes.length - baseBytes.length >= 0 ? '+' : ''}${(candBytes.length - baseBytes.length).toLocaleString()} B / ${(((candBytes.length - baseBytes.length) / baseBytes.length) * 100).toFixed(2)}%)\n`);
 
+function residency({ entries, refills, bridges, bridgeSteps, aborts, jitSteps, exits }) {
+  // Older cores counted exits but return zero for unknown diagnostic fields.
+  // Each completed entry contributes exactly one exit, even if it did no work.
+  if (!entries && exits.some(Boolean)) {
+    entries = exits.reduce((a, b) => a + b, 0);
+    refills = bridges = bridgeSteps = aborts = 'n/a';
+  }
+  const avg = entries ? (Number(jitSteps) / entries).toFixed(1) : 'n/a';
+  return `entries=${entries} refills=${refills} bridges=${bridges} bridge_steps=${bridgeSteps} aborts=${aborts} wasm_steps/entry=${avg}`;
+}
+
 const vrBenchSpecs = [
   ['fpu_d', 'VR4300 double-precision FPU loop', 14, 30],
   ['fpu_edge', 'VR4300 FPU.D edge cases (NaN/Inf/±0/RM)', 10, 12],
@@ -1462,7 +1478,7 @@ if (want('parity')) {
       assert(resB.diag.exits[6] > 0, `${key} expected mid-JIT self-mod exit`);
     }
     console.log(
-      `[parity:${key}] ${title}: PASS (B blocks=${resB.diag.blocks} jitSteps=${resB.diag.jitSteps} exits=[${resB.diag.exits.join(',')}])`
+      `[parity:${key}] ${title}: PASS (B blocks=${resB.diag.blocks} jitSteps=${resB.diag.jitSteps} ${residency(resB.diag)} exits=[${resB.diag.exits.join(',')}])`
     );
   }
   for (const [key, expectedPc] of [
@@ -1531,8 +1547,8 @@ for (const [key, title, warmup, frames] of vrBenchSpecs) {
   const medB = median(bMips);
   console.log(`[${key}] ${title}`);
   console.log(`  MIPS:  A=${medA.toFixed(1)}  B=${medB.toFixed(1)}  (${fmtDelta(medA, medB, true)})  [bit-exact RAM+digest vs interp PASS]`);
-  console.log(`  A diag: blocks=${lastA.diag.blocks} jitSteps=${lastA.diag.jitSteps} interpSteps=${lastA.diag.interpSteps} exits=[${lastA.diag.exits.join(',')}]`);
-  console.log(`  B diag: blocks=${lastB.diag.blocks} jitSteps=${lastB.diag.jitSteps} interpSteps=${lastB.diag.interpSteps} exits=[${lastB.diag.exits.join(',')}]`);
+  console.log(`  A diag: blocks=${lastA.diag.blocks} jitSteps=${lastA.diag.jitSteps} interpSteps=${lastA.diag.interpSteps} ${residency(lastA.diag)} exits=[${lastA.diag.exits.join(',')}]`);
+  console.log(`  B diag: blocks=${lastB.diag.blocks} jitSteps=${lastB.diag.jitSteps} interpSteps=${lastB.diag.interpSteps} ${residency(lastB.diag)} exits=[${lastB.diag.exits.join(',')}]`);
 }
 
 if (want('four')) {
