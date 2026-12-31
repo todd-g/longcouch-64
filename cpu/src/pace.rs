@@ -220,10 +220,11 @@ impl Machine {
         }
 
         // Policy step 2: Try RSP-ahead window if first tick is Q/A/B and backoff allows.
+        // Never let a soft skip counter force a VR4300 JIT bridge when `static_avail < want`.
         if can_ahead {
             let cart = self.cartridge.as_deref_mut().unwrap();
             let eff_cap = horizon.min(u32::from(cart.rsp.lead_cap(cache)));
-            if eff_cap > static_avail && !cart.rsp.check_ahead_skip(cache) {
+            if eff_cap > static_avail && (static_avail < want || !cart.rsp.check_ahead_skip(cache)) {
                 cart.rsp.save_ahead_snap(&mut self.rsp_pace.snap);
                 let prev_n = cart.rsp.pace_guard_n as usize;
                 let run = cart.rsp.run_ahead(eff_cap, &self.ram, cache, |da, dl| {
