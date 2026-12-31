@@ -18,8 +18,8 @@ pub(crate) const MAX_LOOP_LEN: usize = 8;
 /// Maximum `delay_pc - target` distance in bytes for a straight-line idle loop.
 pub(crate) const MAX_STRAIGHT_BACK_BYTES: u64 = 4 * (MAX_LOOP_LEN as u64 - 1);
 
-/// Maximum dynamic executed instructions in a forward-branching pure idle loop.
-const MAX_PATH_STEPS: usize = 20;
+/// Maximum dynamic executed instructions in a forward-branching or call-polling pure idle loop.
+const MAX_PATH_STEPS: usize = 48;
 
 /// Maximum `delay_pc - target` distance in bytes for any candidate idle loop
 /// (covers multi-flag forward-branching polling loops up to 17 words).
@@ -81,6 +81,16 @@ fn is_mtc0_status(word: u32) -> bool {
 #[inline(always)]
 fn is_jal(word: u32) -> bool {
     (word >> 26) == 3
+}
+
+#[inline(always)]
+fn is_jr(word: u32) -> bool {
+    (word >> 26) == 0 && (word & 0x001F_FFFF) == 8
+}
+
+#[inline(always)]
+fn is_ram_store_op(word: u32) -> bool {
+    matches!(word >> 26, 40 | 41 | 43 | 63)
 }
 
 #[inline(always)]
@@ -1206,15 +1216,8 @@ impl Machine {
                 if !is_pure_body_op(w, is_cartridge) {
                     if is_mfc0_count(w)
                         || is_mtc0_status(w)
-                        || (!rsp_active
-                            && is_cartridge
-                            && is_jal(w)
-                            && self
-                                .match_os_get_count_callee(decode_jal_target(
-                                    w,
-                                    pc_0.wrapping_add(4 * (i as u64 + 1)),
-                                ))
-                                .is_some())
+                        || (is_cartridge && is_jal(w))
+                        || is_ram_store_op(w)
                         || decode_internal_branch(w, pc_0.wrapping_add(4 * (i as u64 + 1)))
                             .is_some()
                     {
@@ -1237,7 +1240,7 @@ impl Machine {
                 return Ok(0);
             };
             if !is_pure_body_op(delay_word, is_cartridge) {
-                if is_mtc0_status(delay_word) {
+                if is_mtc0_status(delay_word) || is_ram_store_op(delay_word) {
                     return self.try_fold_branching_or_cop0_idle(
                         pc_0,
                         back_bytes,
@@ -1537,7 +1540,10 @@ impl Machine {
         let Some(closing_delay_word) = self.read_ram_word_readonly(delay_pc) else {
             return Ok(0);
         };
-        if !is_pure_body_op(closing_delay_word, is_cartridge) && !is_mtc0_status(closing_delay_word) {
+        if !is_pure_body_op(closing_delay_word, is_cartridge)
+            && !is_mtc0_status(closing_delay_word)
+            && !is_ram_store_op(closing_delay_word)
+        {
             return Ok(0);
         }
         let mut path = [PathStep::default(); MAX_PATH_STEPS];
@@ -1549,19 +1555,23 @@ impl Machine {
         let mut touched_status = false;
 
         let ok = {
-            let mut gpr_buf = [(0usize, 0u64); MAX_PATH_STEPS];
+            let mut gpr_buf = [(0usize, 0u64); 32];
             let mut gpr = GprOverlay::new(&self.cpu.gpr, &mut gpr_buf);
             let mut cur = pc_0;
+            let mut call_depth = 0usize;
+            let mut ret_stack = [0u64; 2];
             let mut closed = false;
             loop {
-                if path_len >= MAX_PATH_STEPS || cur.wrapping_sub(pc_0) > back_bytes {
+                if path_len >= MAX_PATH_STEPS
+                    || (call_depth == 0 && cur.wrapping_sub(pc_0) > back_bytes)
+                {
                     break;
                 }
                 let Some(word) = self.read_ram_word_readonly(cur) else {
                     break;
                 };
                 let d_pc = cur.wrapping_add(4);
-                let is_closing = cur == branch_pc;
+                let is_closing = call_depth == 0 && cur == branch_pc;
                 let branch_dest = if is_closing {
                     if !is_loop_branch_to(word, delay_pc, pc_0) {
                         break;
@@ -1572,11 +1582,28 @@ impl Machine {
                         break;
                     }
                     Some((pc_0, false))
-                } else if let Some((target, likely)) = decode_internal_branch(word, d_pc) {
-                    let cur_off = cur.wrapping_sub(pc_0);
-                    let tgt_off = target.wrapping_sub(pc_0);
-                    if tgt_off <= cur_off || tgt_off > back_bytes - 4 {
+                } else if is_cartridge && is_jal(word) && call_depth < ret_stack.len() {
+                    let link_pc = d_pc.wrapping_add(4);
+                    let target = decode_jal_target(word, d_pc);
+                    ret_stack[call_depth] = link_pc;
+                    call_depth += 1;
+                    gpr.set(31, link_pc);
+                    Some((target, false))
+                } else if call_depth > 0 && is_jr(word) {
+                    let rs = ((word >> 21) & 31) as usize;
+                    let target = gpr.get(rs);
+                    if target != ret_stack[call_depth - 1] {
                         break;
+                    }
+                    call_depth -= 1;
+                    Some((target, false))
+                } else if let Some((target, likely)) = decode_internal_branch(word, d_pc) {
+                    if call_depth == 0 {
+                        let cur_off = cur.wrapping_sub(pc_0);
+                        let tgt_off = target.wrapping_sub(pc_0);
+                        if tgt_off <= cur_off || tgt_off > back_bytes - 4 {
+                            break;
+                        }
                     }
                     let rs = ((word >> 21) & 31) as usize;
                     let rt = ((word >> 16) & 31) as usize;
@@ -1665,7 +1692,11 @@ impl Machine {
                 path_len += 1;
                 cur = d_pc;
             }
-            closed && path_len >= 2 && gpr.is_unchanged() && sim_status == init_status
+            closed
+                && call_depth == 0
+                && path_len >= 2
+                && gpr.is_unchanged()
+                && sim_status == init_status
         };
         if !ok {
             return Ok(0);
@@ -1904,6 +1935,9 @@ impl Machine {
             }
             return false;
         }
+        if is_ram_store_op(word) {
+            return self.dry_exec_idempotent_store(word, gpr);
+        }
         if !is_pure_body_op(word, is_cartridge) {
             return false;
         }
@@ -1911,16 +1945,53 @@ impl Machine {
     }
 
     #[inline(never)]
+    fn dry_exec_idempotent_store(&self, word: u32, gpr: &GprOverlay<'_>) -> bool {
+        let op = word >> 26;
+        let rs = ((word >> 21) & 31) as usize;
+        let rt = ((word >> 16) & 31) as usize;
+        let simm = (word as u16) as i16 as i64 as u64;
+        let addr = gpr.get(rs).wrapping_add(simm);
+        if addr.wrapping_sub(0xFFFF_FFFF_8000_0000) >= 0x4000_0000 {
+            return false;
+        }
+        let phys = (addr as usize) & 0x1FFF_FFFF;
+        let size = match op {
+            40 => 1,
+            41 => 2,
+            43 => 4,
+            _ => 8,
+        };
+        if (phys & (size - 1)) != 0
+            || !crate::in_ram(phys, size, self.ram.len())
+            || self.rdp_guard_overlaps(phys, size)
+            || !self.dirty.is_dirty_data_page(phys >> 12)
+        {
+            return false;
+        }
+        let t = gpr.get(rt);
+        match op {
+            40 => self.ram[phys] == (t as u8),
+            41 => self.ram[phys..phys + 2] == (t as u16).to_be_bytes(),
+            43 => self.ram[phys..phys + 4] == (t as u32).to_be_bytes(),
+            _ => self.ram[phys..phys + 8] == t.to_be_bytes(),
+        }
+    }
+
+    #[inline(never)]
     fn run_path_span(&mut self, path: &[PathStep], from: usize, to: usize) {
         if from == to {
             return;
         }
-        let mut writes = [(0usize, 0u64); MAX_PATH_STEPS];
+        let mut writes = [(0usize, 0u64); 32];
         let count = {
             let mut gpr = GprOverlay::new(&self.cpu.gpr, &mut writes);
             let mut reads = Reads::default();
             for step in &path[from..to] {
-                if !step.is_branch {
+                if step.is_branch {
+                    if is_jal(step.word) {
+                        gpr.set(31, step.post_pc.wrapping_add(4));
+                    }
+                } else if !is_ram_store_op(step.word) {
                     let ok = self.dry_exec_pure(step.word, &mut gpr, &mut reads);
                     debug_assert!(ok, "verified path step failed");
                 }
@@ -2069,7 +2140,11 @@ impl Machine {
                     p if (crate::rsp::DMEM_BASE..crate::rsp::MEM_END).contains(&p) => {
                         reads.sp_mem = true
                     }
-                    p if crate::ai::Audio::decodes(p) => reads.ai = true,
+                    p if crate::ai::Audio::decodes(p) => {
+                        if (p & !3) != crate::ai::AI_STATUS {
+                            reads.ai = true;
+                        }
+                    }
                     _ => {}
                 }
                 let v = match op {
@@ -2095,5 +2170,135 @@ impl Machine {
         };
         gpr.set(dst, val);
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{cartridge, Pad};
+
+    fn make_cart_rom(entry: u32, words: &[u32]) -> Vec<u8> {
+        let mut rom = vec![0u8; 4096 + (1 << 20)];
+        rom[0..4].copy_from_slice(&0x8037_1240u32.to_be_bytes());
+        rom[8..12].copy_from_slice(&entry.to_be_bytes());
+        for (i, &w) in words.iter().enumerate() {
+            rom[4096 + i * 4..4096 + i * 4 + 4].copy_from_slice(&w.to_be_bytes());
+        }
+        rom
+    }
+
+    #[test]
+    fn idempotent_call_polling_and_ai_status_fold_bit_exact() {
+        // Synthetic cartridge program matching a stack-preserving `JAL` polling loop that
+        // calls an `osAiGetStatus` leaf callee (`AI_STATUS = 0xA450_000C`) and returns early
+        // while `AI_FULL` (bit 31) is set, then exits once the first AI DMA buffer finishes.
+        const ENTRY: u32 = 0x8000_0400;
+        let lui = |rt: u32, imm: u32| (15 << 26) | (rt << 16) | (imm & 0xFFFF);
+        let ori = |rt: u32, rs: u32, imm: u32| (13 << 26) | (rs << 21) | (rt << 16) | (imm & 0xFFFF);
+        let addiu = |rt: u32, rs: u32, imm: i32| {
+            (9 << 26) | (rs << 21) | (rt << 16) | ((imm as u32) & 0xFFFF)
+        };
+        let lw = |rt: u32, off: i32, rs: u32| {
+            (35 << 26) | (rs << 21) | (rt << 16) | ((off as u32) & 0xFFFF)
+        };
+        let sw = |rt: u32, off: i32, rs: u32| {
+            (43 << 26) | (rs << 21) | (rt << 16) | ((off as u32) & 0xFFFF)
+        };
+        let bne = |rs: u32, rt: u32, off: i32| {
+            (5 << 26) | (rs << 21) | (rt << 16) | ((off as u32) & 0xFFFF)
+        };
+        let bltz = |rs: u32, off: i32| (1 << 26) | (rs << 21) | ((off as u32) & 0xFFFF);
+        let jal = |addr: u32| (3 << 26) | ((addr >> 2) & 0x03FF_FFFF);
+        let jr = |rs: u32| (rs << 21) | 8;
+
+        let mut c: Vec<u32> = Vec::new();
+        // Configure VI so a full frame completes.
+        c.extend_from_slice(&[
+            lui(8, 0xA440),
+            ori(9, 0, 0x302),
+            sw(9, 0x00, 8),
+            lui(9, 0x0010),
+            sw(9, 0x04, 8),
+            ori(9, 0, 160),
+            sw(9, 0x08, 8),
+            ori(9, 0, 256),
+            sw(9, 0x0C, 8),
+            ori(9, 0, 1791),
+            sw(9, 0x1C, 8),
+            ori(9, 0, 259),
+            sw(9, 0x18, 8),
+            // Set up SP = 0x8001_0000 and flag *(0x8001_0100) = 1
+            lui(29, 0x8001),
+            ori(16, 0, 1),
+            sw(16, 0x0100, 29),
+            // Start 2 AI DMA buffers (AI_FULL = bit 31 set until buffer 0 completes!)
+            lui(10, 0xA450),
+            ori(11, 0, 1),
+            sw(11, 0x08, 10), // AI_CONTROL = 1
+            ori(11, 0, 127),
+            sw(11, 0x10, 10), // AI_DACRATE = 127 (128 steps/sample)
+            ori(11, 0, 15),
+            sw(11, 0x14, 10), // AI_BITRATE = 15
+            lui(11, 0x0002),
+            sw(11, 0x00, 10), // AI_DRAM_ADDR = 0x0002_0000
+            ori(11, 0, 128),
+            sw(11, 0x04, 10), // AI_LEN = 128 (32 samples * 128 = 4096 steps)
+            sw(11, 0x04, 10), // Second buffer -> AI_STATUS bit 31 (FULL) = 1!
+        ]);
+        let loop_pc = ENTRY + (c.len() as u32) * 4;
+        let jal_idx = c.len();
+        c.push(0); // patched: jal poll_fn
+        c.push(0); // nop
+        c.push(lw(2, 0x0100, 29)); // lw v0, 0x100(sp)
+        let bne_off = -(((c.len() as u32 * 4 + ENTRY) - loop_pc) as i32 / 4) - 1;
+        c.push(bne(2, 0, bne_off));
+        c.push(0); // nop
+        // After loop exits (AI_FULL cleared -> poll_fn clears flag), spin until VI frame end.
+        c.push(0x1000_FFFF);
+        c.push(0);
+
+        // poll_fn: save ra/s0, call get_ai_status, if < 0 return early, else clear flag & return.
+        let poll_pc = ENTRY + (c.len() as u32) * 4;
+        c[jal_idx] = jal(poll_pc);
+        c.push(addiu(29, 29, -16));
+        c.push(sw(31, 12, 29));
+        let jal_ai_idx = c.len();
+        c.push(0); // patched: jal get_ai_status
+        c.push(sw(16, 8, 29));
+        let bltz_idx = c.len();
+        c.push(0); // patched: bltz v0, epilogue
+        c.push(0);
+        // Non-full path: clear flag *(sp + 16 + 0x100) = 0
+        c.push(sw(0, 0x0110, 29));
+        let epilogue_idx = c.len();
+        c[bltz_idx] = bltz(2, (epilogue_idx - bltz_idx - 1) as i32);
+        c.push(lw(31, 12, 29));
+        c.push(lw(16, 8, 29));
+        c.push(jr(31));
+        c.push(addiu(29, 29, 16));
+
+        // get_ai_status leaf callee
+        let ai_pc = ENTRY + (c.len() as u32) * 4;
+        c[jal_ai_idx] = jal(ai_pc);
+        c.push(lui(2, 0xA450));
+        c.push(ori(2, 2, 0x000C));
+        c.push(jr(31));
+        c.push(lw(2, 0, 2));
+
+        let rom = make_cart_rom(ENTRY, &c);
+        let mut fast = cartridge::load(&rom, 4).expect("load fast");
+        let mut slow = cartridge::load(&rom, 4).expect("load slow");
+        let pad = Pad::default();
+        for _ in 0..2 {
+            let sf = fast.step_frame_fast(pad, 2_000_000).expect("fast step");
+            let ss = slow.step_frame(pad, 2_000_000).expect("slow step");
+            assert_eq!(sf, ss);
+            assert_eq!(fast.digest(), slow.digest());
+            assert_eq!(fast.sync_digest(), slow.sync_digest());
+        }
+        assert!(
+            fast.frame_profile().stat(1) > 1000,
+            "expected AI_STATUS call-polling loop to fold idle steps"
+        );
     }
 }

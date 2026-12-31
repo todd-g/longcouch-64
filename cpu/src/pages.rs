@@ -480,6 +480,17 @@ impl DirtyPages {
         (self.code_clean[idx].get() >> (page & 63)) & 1 != 0
     }
 
+    /// True iff `page` is already marked dirty in `words` and is neither `code_clean` nor
+    /// `jit_watched`, so an idempotent RAM store writing identical bytes is 100% unobservable.
+    #[inline(always)]
+    pub(crate) fn is_dirty_data_page(&self, page: usize) -> bool {
+        let idx = (page >> 6) & (MAX_DIRTY_WORDS - 1);
+        let mask = 1u64 << (page & 63);
+        (self.words[idx].get() & mask) != 0
+            && (self.code_clean[idx].get() & mask) == 0
+            && (self.jit_watched[idx].get() & mask) == 0
+    }
+
     #[inline(always)]
     pub(crate) fn set_code_clean(&self, page: usize) {
         let idx = (page >> 6) & (MAX_DIRTY_WORDS - 1);

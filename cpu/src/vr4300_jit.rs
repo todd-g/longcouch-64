@@ -125,12 +125,12 @@ const PROFILE_FRAMES: u32 = 6;
 const REPROFILE_FRAMES: u32 = 1;
 /// Maximum deterministic phase-change re-profile attempts per session (allows boot ->
 /// logo -> title -> gameplay transitions while bounding compile churn via backoff).
-const MAX_REPROFILE_ATTEMPTS: u32 = 3;
+const MAX_REPROFILE_ATTEMPTS: u32 = 5;
 /// Initial cooldown in emulated frames between dead-module phase-change re-profiles.
 const INIT_REPROFILE_COOLDOWN: u32 = 24;
 /// Initial cooldown in emulated frames after detaching an unprofitable early-phase module.
 #[cfg(any(test, target_arch = "wasm32"))]
-const PAUSE_INIT_COOLDOWN: u32 = 180;
+const PAUSE_INIT_COOLDOWN: u32 = 120;
 /// Maximum backed-off cooldown in emulated frames when re-profiling finds no better module.
 const MAX_REPROFILE_COOLDOWN: u32 = 720;
 /// Cold-module miss threshold over a cooldown window (when active module has gone cold
@@ -555,7 +555,11 @@ impl Vr4300Jit {
             self.detach_active(dirty);
             self.last_plan = Some(prev);
             self.collecting = false;
-            self.reprofile_attempts = MAX_REPROFILE_ATTEMPTS;
+            self.reprofile_cooldown = self
+                .reprofile_cooldown
+                .max(120)
+                .saturating_mul(2)
+                .min(MAX_REPROFILE_COOLDOWN);
             return;
         }
         self.last_plan = None;
@@ -925,6 +929,7 @@ impl Vr4300Jit {
                 };
                 if self.frames_since_reprofile >= wait {
                     let win_hits = self.hits.saturating_sub(self.win_hits_base);
+                    let win_steps = self.jit_steps.saturating_sub(self.win_steps_base);
                     let is_grace_end = self.recompiles == 1
                         && self.reprofile_cooldown == INIT_REPROFILE_COOLDOWN;
                     let min_misses = if self.jit_steps >= 50_000 {
@@ -933,8 +938,10 @@ impl Vr4300Jit {
                         DEAD_REPROFILE_MISSES
                     };
                     let is_dead = !is_grace_end
-                        && win_hits == 0
-                        && self.win_misses >= min_misses;
+                        && self.win_misses >= min_misses
+                        && (win_hits == 0
+                            || (self.win_misses >= win_hits.saturating_mul(3)
+                                && win_steps < u64::from(self.win_misses) * 4));
                     self.win_misses = 0;
                     self.win_hits_base = self.hits;
                     self.win_steps_base = self.jit_steps;
@@ -1012,28 +1019,24 @@ impl Vr4300Jit {
                 shared * 10 >= denom * 7
             });
             let low_phase_coverage = if !already_covered && self.jit_steps >= 50_000 {
-                if plan.blocks.len() > 64 {
-                    true
-                } else {
-                    let mut covered_hits = 0u64;
-                    for slot in self.prof_slots.iter() {
-                        if slot.hits == 0 {
-                            continue;
-                        }
-                        let vpage = slot.vpc & !0xFFF;
-                        if let Some(pi) = plan
-                            .pages
-                            .iter()
-                            .position(|p| p.vpage == vpage && p.ppage == slot.ppage)
-                        {
-                            let wi = ((slot.vpc as usize) >> 2) & 1023;
-                            if (plan.page_word_masks[pi][wi >> 6] & (1u64 << (wi & 63))) != 0 {
-                                covered_hits += u64::from(slot.hits);
-                            }
+                let mut covered_hits = 0u64;
+                for slot in self.prof_slots.iter() {
+                    if slot.hits == 0 {
+                        continue;
+                    }
+                    let vpage = slot.vpc & !0xFFF;
+                    if let Some(pi) = plan
+                        .pages
+                        .iter()
+                        .position(|p| p.vpage == vpage && p.ppage == slot.ppage)
+                    {
+                        let wi = ((slot.vpc as usize) >> 2) & 1023;
+                        if (plan.page_word_masks[pi][wi >> 6] & (1u64 << (wi & 63))) != 0 {
+                            covered_hits += u64::from(slot.hits);
                         }
                     }
-                    covered_hits * 2 < u64::from(self.prof_total)
                 }
+                covered_hits * 2 < u64::from(self.prof_total)
             } else {
                 false
             };
@@ -1354,12 +1357,12 @@ fn is_branch_tag(tag: u8) -> bool {
 
 #[inline]
 fn is_supported_body_insn(ins: DecodedInsn) -> bool {
-    matches!(ins.tag, 0..=61 | 76..=80)
+    matches!(ins.tag, 0..=61 | 76..=80 | 83)
 }
 
 #[inline]
 fn is_impure_tag(tag: u8) -> bool {
-    matches!(tag, 2 | 22 | 23 | 26..=32 | 41..=43 | 75..=80)
+    matches!(tag, 2 | 22 | 23 | 26..=32 | 41..=43 | 75..=80 | 83)
 }
 
 /// True iff `blk` is a 1-block backward self-loop that `idle::try_fold_idle_loop` could
@@ -1384,8 +1387,8 @@ fn is_block_idle_foldable(blk: &HotBlock) -> bool {
     if !matches!(br.tag, 62 | 63 | 66 | 68..=73) && !(br.tag == 74 && (br.c & 16) == 0) {
         return false;
     }
-    // `idle::is_pure_body_op` rejects all stores, FPU, mul/div, trapping ADD/SUB, COP0, LWL/LWR.
-    let pure_idle_tag = |t: u8| !matches!(t, 2 | 22 | 23 | 26..=32 | 38..=43 | 50 | 51 | 75..=80);
+    // `idle::is_pure_body_op` rejects all stores, FPU, mul/div, trapping ADD/SUB, COP0, LWL/LWR, traps.
+    let pure_idle_tag = |t: u8| !matches!(t, 2 | 22 | 23 | 26..=32 | 38..=43 | 50 | 51 | 75..=80 | 83);
     pure_idle_tag(delay.tag) && blk.body.iter().all(|ins| pure_idle_tag(ins.tag))
 }
 
@@ -1405,6 +1408,28 @@ impl DecodedInsn {
         let raw = decode_vr4300(word);
         let lo = raw as u32;
         let tag = (lo & 0xFF) as u8;
+        if tag == 81 {
+            let op = word >> 26;
+            let rs = ((word >> 21) & 31) as u8;
+            let rt = ((word >> 16) & 31) as u8;
+            if op == 0 {
+                let fn_code = word & 63;
+                if matches!(fn_code, 48..=52 | 54) {
+                    // SPECIAL trap: TGE(48), TGEU(49), TLT(50), TLTU(51), TEQ(52), TNE(54)
+                    return Self { raw, tag: 83, a: (fn_code - 48) as u8, b: rs, c: rt, imm: 0 };
+                }
+            } else if op == 1 && matches!(rt, 8..=12 | 14) {
+                // REGIMM immediate trap: TGEI(8)..TEQI(12), TNEI(14)
+                return Self {
+                    raw,
+                    tag: 83,
+                    a: (rt - 8) | 0x80,
+                    b: rs,
+                    c: 0,
+                    imm: (word as i16 as i32) as u32,
+                };
+            }
+        }
         let mut imm = (raw >> 32) as u32;
         if matches!(tag, 1 | 2 | 18..=30) {
             imm = imm.wrapping_sub(0x8000_0000);
@@ -1458,6 +1483,7 @@ fn static_branch_target(br_vpc: u64, br: DecodedInsn) -> Option<u64> {
     }
 }
 
+#[inline(never)]
 fn discover_all_blocks(ram: &[u8], pages: &[JitPageMeta]) -> Vec<HotBlock> {
     let mut page_words: Vec<Vec<DecodedInsn>> = Vec::with_capacity(pages.len());
     let mut page_by_vpage: HashMap<u64, usize> = HashMap::with_capacity(pages.len() * 2);
@@ -1620,6 +1646,7 @@ fn shell_sort_by<T, F: FnMut(&T, &T) -> bool>(s: &mut [T], mut lt: F) {
     }
 }
 
+#[inline(never)]
 fn select_hot_blocks(
     ram: &[u8],
     samples: &[ProfPcSlot],
@@ -1696,12 +1723,22 @@ fn select_hot_blocks(
         seen.insert(first_idx);
         while let Some(ci) = stack.pop() {
             let cb = &all_blocks[ci];
-            visited.push(ci);
-            if visited.len() > max_blks {
-                return None;
+            match cb.term {
+                BlockTerm::Bail { .. } => {
+                    if blk_weights[ci] > 0 {
+                        return None;
+                    }
+                    continue;
+                }
+                _ => {
+                    visited.push(ci);
+                    if visited.len() > max_blks {
+                        return None;
+                    }
+                }
             }
             match cb.term {
-                BlockTerm::Bail { .. } => return None,
+                BlockTerm::Bail { .. } => unreachable!(),
                 BlockTerm::Fallthrough { next_vpc } => {
                     if let Some(&ni) = vpc_to_idx.get(&next_vpc) {
                         if seen.insert(ni) {
@@ -1727,26 +1764,32 @@ fn select_hot_blocks(
                             if seen.insert(ti) {
                                 stack.push(ti);
                             }
-                        } else if br.tag == 64 {
-                            // Nested JAL outside profiled pages -> reject callee.
+                        } else if br.tag == 64 && blk_weights[ci] > 0 {
+                            // Hot nested JAL outside profiled pages -> reject callee.
                             return None;
                         }
                     }
                 }
             }
         }
-        Some(visited)
+        if visited.is_empty() {
+            None
+        } else {
+            Some(visited)
+        }
     };
 
     let total_weight: u64 = blk_weights.iter().copied().sum();
     let min_loop_w = (total_weight / 100).max(16); // >= 1% of sampled execution!
-    // Select complete, closed, clean, high-weight inner loops (`<= 2 KiB`, `<= 48` blocks)
-    // plus any clean `JAL` callees (`<= 24` blocks) they invoke.
+    // Select complete, closed, clean, high-weight inner loops (`<= 3 KiB`, `<= 64` blocks)
+    // plus any clean `JAL` callees (`<= 40` blocks) they invoke. Cold/unsampled `Bail`
+    // blocks (e.g. GCC `DIV` divide-by-zero `break 7` or Zig panic traps) and cold `JAL`s
+    // are skipped rather than disqualifying the surrounding hot loop.
     let mut loop_spans: Vec<(u64, u64, u64, Vec<usize>)> = Vec::new();
     for b in &all_blocks {
         if let BlockTerm::Branch { br_vpc, br, .. } = b.term {
             if let Some(dst) = static_branch_target(br_vpc, br) {
-                if dst <= br_vpc && br_vpc - dst <= 2048 {
+                if dst <= br_vpc && br_vpc - dst <= 3072 {
                     let vp0 = dst & !0xFFF;
                     let vp1 = (br_vpc + 4) & !0xFFF;
                     let mut span_w = 0u64;
@@ -1773,20 +1816,25 @@ fn select_hot_blocks(
                                     let sv = all_blocks[idx].start_vpc;
                                     if sv >= dst && sv <= br_vpc + 4 {
                                         match all_blocks[idx].term {
-                                            BlockTerm::Bail { .. } => clean = false,
+                                            BlockTerm::Bail { .. } => {
+                                                if blk_weights[idx] > 0 {
+                                                    clean = false;
+                                                }
+                                                continue;
+                                            }
                                             BlockTerm::Branch { br_vpc: bv, br: b2, .. } => {
                                                 if b2.tag == 64 {
                                                     if let Some(tgt) = static_branch_target(bv, b2) {
                                                         if tgt < dst || tgt > br_vpc + 4 {
                                                             if let Some(cb) =
-                                                                collect_clean_callee(tgt, 24)
+                                                                collect_clean_callee(tgt, 40)
                                                             {
                                                                 callee_blks.extend(cb);
-                                                            } else {
+                                                            } else if blk_weights[idx] > 0 {
                                                                 clean = false;
                                                             }
                                                         }
-                                                    } else {
+                                                    } else if blk_weights[idx] > 0 {
                                                         clean = false;
                                                     }
                                                 }
@@ -1803,7 +1851,7 @@ fn select_hot_blocks(
                             }
                             vp_cur = vp_cur.wrapping_add(4096);
                         }
-                        if clean && span_w >= min_loop_w && span_cnt > 0 && span_cnt <= 48 {
+                        if clean && span_w >= min_loop_w && span_cnt > 0 && span_cnt <= 64 {
                             shell_sort_by(&mut callee_blks, |a, b| a < b);
                             callee_blks.dedup();
                             for &ci in &callee_blks {
@@ -1823,7 +1871,7 @@ fn select_hot_blocks(
 
     let mut chosen_set: HashSet<usize> = HashSet::new();
     let mut chosen_list: Vec<usize> = Vec::with_capacity(MAX_JIT_BLOCKS);
-    for &(_w, dst, end_v, ref callee_blks) in &loop_spans {
+    for &(w, dst, end_v, ref callee_blks) in &loop_spans {
         if chosen_list.len() >= MAX_JIT_BLOCKS {
             break;
         }
@@ -1854,7 +1902,12 @@ fn select_hot_blocks(
                 to_add.push(ci);
             }
         }
-        if chosen_list.len() + to_add.len() <= MAX_JIT_BLOCKS {
+        let next_len = chosen_list.len() + to_add.len();
+        // Stay within single-chunk (`<= CHUNK_BLOCKS`) unless a genuinely hot loop (`>= 5%`
+        // weight) justifies multi-chunk trampoline overhead.
+        if next_len <= CHUNK_BLOCKS
+            || (next_len <= MAX_JIT_BLOCKS && w.saturating_mul(20) >= total_weight)
+        {
             for idx in to_add {
                 chosen_set.insert(idx);
                 chosen_list.push(idx);
@@ -1878,7 +1931,12 @@ fn select_hot_blocks(
             BlockTerm::Branch { br, .. } if br.tag == 67 || (br.tag == 65 && br.b != 31)
         )
     });
-    if has_indirect && chosen_list.len() < MAX_JIT_BLOCKS {
+    let extra_cap = if chosen_list.len() <= CHUNK_BLOCKS {
+        CHUNK_BLOCKS
+    } else {
+        MAX_JIT_BLOCKS
+    };
+    if has_indirect && chosen_list.len() < extra_cap {
         let min_callee_w = (total_weight / 200).max(32);
         let mut hot_extra: Vec<(u64, usize)> = all_blocks
             .iter()
@@ -1897,7 +1955,7 @@ fn select_hot_blocks(
             .collect();
         shell_sort_by(&mut hot_extra, |a, b| a.0 > b.0 || (a.0 == b.0 && a.1 < b.1));
         for &(_, idx) in &hot_extra {
-            if chosen_list.len() >= MAX_JIT_BLOCKS {
+            if chosen_list.len() >= extra_cap {
                 break;
             }
             if chosen_set.contains(&idx) {
@@ -1910,7 +1968,7 @@ fn select_hot_blocks(
                         to_add.push(ci);
                     }
                 }
-                if !to_add.is_empty() && chosen_list.len() + to_add.len() <= MAX_JIT_BLOCKS {
+                if !to_add.is_empty() && chosen_list.len() + to_add.len() <= extra_cap {
                     for ci in to_add {
                         chosen_set.insert(ci);
                         chosen_list.push(ci);
@@ -1956,6 +2014,7 @@ fn select_hot_blocks(
     })
 }
 
+#[inline(never)]
 fn build_selected_blocks(ram: &[u8], plan: &PendingPlan) -> (Vec<HotBlock>, HashMap<u64, u32>) {
     let selected: Vec<HotBlock> = if !plan.blocks.is_empty() {
         plan.blocks.clone()
@@ -2020,6 +2079,7 @@ struct PinPlan {
     reg_to_local: [u32; 32],
 }
 
+#[inline(never)]
 fn analyze_pinned_gprs(blocks: &[HotBlock]) -> PinPlan {
     let mut reads = [0u32; 32];
     let mut writes = [0u32; 32];
@@ -2113,6 +2173,12 @@ fn analyze_pinned_gprs(blocks: &[HotBlock]) -> PinPlan {
             79 | 80 => {
                 reads[a] += 1;
                 reads[b] += 1;
+            }
+            83 => {
+                reads[b] += 1;
+                if (a & 0x80) == 0 {
+                    reads[c] += 1;
+                }
             }
             _ => {}
         }
@@ -2481,47 +2547,47 @@ impl WasmBuf {
         self.uleb(fn_idx);
     }
 
-    #[inline]
+    #[inline(never)]
     fn global_get(&mut self, idx: u32) {
         self.op(0x23);
         self.uleb(idx);
     }
 
-    #[inline]
+    #[inline(never)]
     fn global_set(&mut self, idx: u32) {
         self.op(0x24);
         self.uleb(idx);
     }
 
-    #[inline]
+    #[inline(never)]
     fn br(&mut self, rel_depth: u32) {
         self.op(0x0C);
         self.uleb(rel_depth);
     }
 
     /// Jump to `block $exit` (outermost block at depth 1) -> unified exit-to-Rust epilogue!
-    #[inline]
+    #[inline(never)]
     fn br_exit(&mut self) {
         debug_assert!(self.depth >= 1);
         self.br(self.depth - 1);
     }
 
     // Jump to `block $hop` (at depth 2) -> cross-chunk handoff epilogue (multi-chunk only).
-    #[inline]
+    #[inline(never)]
     fn br_hop(&mut self) {
         debug_assert!(self.multi_chunk && self.depth >= 2);
         self.br(self.depth - 2);
     }
 
     /// Jump to `loop $dispatch` (depth 2 in single-chunk, depth 3 in multi-chunk).
-    #[inline]
+    #[inline(never)]
     fn br_dispatch(&mut self) {
         let target_depth = if self.multi_chunk { 3 } else { 2 };
         debug_assert!(self.depth >= target_depth);
         self.br(self.depth - target_depth);
     }
 
-    #[inline]
+    #[inline(never)]
     fn fpr32_off(&self, reg: u8) -> u32 {
         let r = (reg & 31) as u32;
         if self.fpu_fr || (r & 1) == 0 {
@@ -2531,14 +2597,14 @@ impl WasmBuf {
         }
     }
 
-    #[inline]
+    #[inline(never)]
     fn fpr64_off(&self, reg: u8) -> u32 {
         let r = if self.fpu_fr { (reg & 31) as u32 } else { (reg & 30) as u32 };
         Fpu::OFF_FPR + r * 8
     }
 
     /// Push `gpr[reg]` (i64): instant `local.get` for pinned GPRs, 1 load for others.
-    #[inline]
+    #[inline(never)]
     fn get_gpr(&mut self, reg: u8) {
         if reg == 0 {
             self.i64_const(0);
@@ -2554,7 +2620,7 @@ impl WasmBuf {
     }
 
     /// Pop i64 value from stack and store into `gpr[reg]`.
-    #[inline]
+    #[inline(never)]
     fn set_gpr(&mut self, reg: u8) {
         if reg == 0 {
             self.op(0x1A); // drop
@@ -2572,6 +2638,7 @@ impl WasmBuf {
     }
 
     /// Flush all written pinned GPRs to `gpr[]` (used only by rare `FN_IMP_MISC` / `$exit`).
+    #[inline(never)]
     fn flush_pinned_written(&mut self) {
         for i in 0..self.pin_regs.len() {
             if self.pin_written[i] {
@@ -2584,6 +2651,7 @@ impl WasmBuf {
     }
 
     /// Reload all pinned GPRs from `gpr[]` (used at prologue and after rare `FN_IMP_MISC`).
+    #[inline(never)]
     fn load_all_pinned(&mut self) {
         for i in 0..self.pin_regs.len() {
             let r = self.pin_regs[i];
@@ -2594,6 +2662,7 @@ impl WasmBuf {
     }
 
     /// Emit compact exit to unified `$exit` epilogue (body/non-delay).
+    #[inline(never)]
     fn emit_exit_body(&mut self, pc: u64, prev_pc: Option<u64>, sub_rem: u32, reason: i32) {
         self.i64_const(pc as i64);
         self.local_set(L_EXIT_PC);
@@ -2617,6 +2686,7 @@ impl WasmBuf {
     }
 
     /// Emit compact exit to unified `$exit` epilogue with dynamic `pc` in `L_BR_TGT`.
+    #[inline(never)]
     fn emit_exit_dyn_pc(&mut self, prev_pc: u64, sub_rem: u32, reason: i32) {
         self.local_get(L_BR_TGT);
         self.local_set(L_EXIT_PC);
@@ -2640,6 +2710,7 @@ impl WasmBuf {
     }
 
     /// Emit compact delay-slot exit (`in_delay = 1`) to unified `$exit` epilogue.
+    #[inline(never)]
     fn emit_exit_delay(&mut self, br_vpc: u64, next_const: Option<u64>, sub_rem: u32, reason: i32) {
         self.i64_const(br_vpc.wrapping_add(4) as i64);
         self.local_set(L_EXIT_PC);
@@ -2667,6 +2738,7 @@ impl WasmBuf {
     /// Fast KSEG0/KSEG1 RDRAM address resolution with compile-time `OOB_MASK | align_mask`,
     /// inline KUSEG/KSSEG/KSEG3 TLB fallback (`FN_TLB_RESOLVE`), and zero-cost `RDP_GUARD`
     /// elision in GPU-RDP mode!
+    #[inline(never)]
     fn emit_resolve_kseg0(
         &mut self,
         base_reg: u8,
@@ -2728,6 +2800,7 @@ impl WasmBuf {
 
     /// Resolve unaligned KSEG0/KSEG1 RDRAM word address (`LWL`/`LWR`/`SWL`/`SWR`):
     /// stores 4-byte-aligned physical offset into `L_T0` and byte offset `addr & 3` into `L_T1`.
+    #[inline(never)]
     fn emit_resolve_kseg0_unaligned(
         &mut self,
         base_reg: u8,
@@ -2786,6 +2859,7 @@ impl WasmBuf {
 
     /// Fast 1 KiB sub-block `safe_store_map[phys >> 10]` store commit (2 Wasm ops on hit,
     /// keeping non-compiled `.data` regions on mixed `.text+.data` pages inline at zero extra cost!).
+    #[inline(never)]
     fn emit_commit_store(
         &mut self,
         bytes: u32,
@@ -4167,11 +4241,35 @@ impl WasmBuf {
                 self.end();
                 self.load_all_pinned();
             }
+            83 => {
+                // Inline MIPS trap check (`TGE`/`TGEU`/`TLT`/`TLTU`/`TEQ`/`TNE` & immediate
+                // variants, e.g. LLVM/Zig `TEQ rt, $0, 7` after `DIV`/`DIVU`): zero-cost fallthrough
+                // when not triggered, clean side-exit to interpreter on trap.
+                self.get_gpr(b);
+                if (a & 0x80) != 0 {
+                    self.i64_const(imm as i32 as i64);
+                } else {
+                    self.get_gpr(c);
+                }
+                let cmp_op = match a & 7 {
+                    0 => 0x57, // i64.ge_s (TGE/TGEI)
+                    1 => 0x58, // i64.ge_u (TGEU/TGEIU)
+                    2 => 0x53, // i64.lt_s (TLT/TLTI)
+                    3 => 0x54, // i64.lt_u (TLTU/TLTIU)
+                    4 => 0x51, // i64.eq   (TEQ/TEQI)
+                    _ => 0x52, // i64.ne   (TNE/TNEI)
+                };
+                self.op(cmp_op);
+                self.if_();
+                side_exit.emit(self, 6);
+                self.end();
+            }
             _ => unreachable!("unsupported tag {} reached emit_insn", ins.tag),
         }
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
     fn emit_jump_static(
         &mut self,
         target_vpc: u64,
@@ -4247,6 +4345,7 @@ impl WasmBuf {
         }
     }
 
+    #[inline(never)]
     fn emit_jump_dynamic(&mut self, prev_pc: u64) {
         // Reject non-canonical 64-bit targets OR misaligned targets (`lo & 3 != 0`),
         // which also prevents `-1` (`0xFFFF_FFFF_FFFF_FFFF`) from colliding with the
@@ -4340,6 +4439,7 @@ impl WasmBuf {
 }
 
 impl SideExitInfo {
+    #[inline(never)]
     fn emit(&self, w: &mut WasmBuf, reason: i32) {
         match *self {
             SideExitInfo::Body { pc, prev_pc, retired } => {
@@ -4356,6 +4456,7 @@ impl SideExitInfo {
 }
 
 impl SelfModExitInfo {
+    #[inline(never)]
     fn emit(&self, w: &mut WasmBuf) {
         match *self {
             SelfModExitInfo::Body { cur_pc, retired_after } => {
@@ -4371,6 +4472,7 @@ impl SelfModExitInfo {
     }
 }
 
+#[inline(never)]
 fn emit_branch_cond(w: &mut WasmBuf, br: DecodedInsn) {
     let (a, b, c) = (br.a, br.b, br.c);
     match br.tag {
@@ -10009,5 +10111,49 @@ mod tests {
                 assert!(got * got <= n && (got + 1) * (got + 1) > n);
             }
         }
+    }
+
+    #[test]
+    fn selects_and_emits_inline_traps_and_cold_bail_loops() {
+        let mut ram = vec![0u8; 4096];
+        // Hot loop with DIVU + TEQ $a1, $zero, 7 + MFLO + cold branch to BREAK (Bail).
+        let prog: [u32; 12] = [
+            (0 << 26) | (4 << 21) | (5 << 16) | 27,        // 0x00: DIVU a0, a1
+            (0 << 26) | (5 << 21) | (0 << 16) | (7 << 6) | 52, // 0x04: TEQ a1, zero, 7
+            (0 << 26) | (2 << 11) | 18,                    // 0x08: MFLO v0
+            (4 << 26) | (4 << 21) | (0 << 16) | 4,         // 0x0C: BEQ a0, zero, 0x20 (cold bail)
+            0,                                             // 0x10: NOP
+            (9 << 26) | (8 << 21) | (8 << 16) | 0xFFFF,    // 0x14: ADDIU t0, t0, -1
+            (5 << 26) | (8 << 21) | 0xFFF9,                // 0x18: BNE t0, zero, 0x00
+            0,                                             // 0x1C: NOP
+            0x0000_000D,                                   // 0x20: BREAK (cold Bail!)
+            0,                                             // 0x24: NOP
+            (1 << 26) | (4 << 21) | (12 << 16) | 0,        // 0x28: TEQI a0, 0
+            0,                                             // 0x2C: NOP
+        ];
+        for (i, w) in prog.iter().enumerate() {
+            ram[i * 4..i * 4 + 4].copy_from_slice(&w.to_be_bytes());
+        }
+        // Verify TEQ and TEQI decode to inline trap tag 83.
+        let teq = DecodedInsn::from_word(prog[1]);
+        assert_eq!(teq.tag, 83);
+        assert_eq!(teq.a, 4);
+        let teqi = DecodedInsn::from_word(prog[10]);
+        assert_eq!(teqi.tag, 83);
+        assert_eq!(teqi.a, 4 | 0x80);
+
+        // Profile only the hot path (cold BREAK at 0x20 has 0 samples): loop must be selected
+        // and emitted into a valid Wasm module without being disqualified by the cold BREAK.
+        let mut slots = [ProfPcSlot::default(); 8];
+        slots[0] = ProfPcSlot { vpc: 0xFFFF_FFFF_8000_0000, ppage: 0, hits: 500 };
+        slots[1] = ProfPcSlot { vpc: 0xFFFF_FFFF_8000_0014, ppage: 0, hits: 500 };
+        let plan = select_hot_blocks(&ram, &slots, true, false)
+            .expect("hot loop with inline TEQ and cold BREAK must be selected");
+        assert!(plan.block_vpcs.contains(&0xFFFF_FFFF_8000_0000));
+        assert!(!plan.block_vpcs.contains(&0xFFFF_FFFF_8000_0020));
+        let mut lut = [0xFFFF_FFFFu64; LUT_SIZE];
+        let mut out = Vec::new();
+        assert!(emit_module_for_plan(&ram, &plan, &mut lut, &mut out));
+        assert_eq!(&out[0..8], &[0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00]);
     }
 }
