@@ -1,5 +1,6 @@
-//! Donkey Kong 64 traps when a frame takes no whole refresh, so its DP interrupt waits one.
-//! @ref LLP 0005#d6
+//! Games whose frame timing breaks under instantaneous SYNC_FULL (DK64 divide-by-zero on
+//! elapsed refreshes, Rayman 2 inline texture sub-DL cycle when `vi_count` is unchanged) wait one
+//! vertical refresh before MI_DP rises. @ref LLP 0005#d6
 use longcouch_64::{asm::*, cartridge, rdp, vi, Machine, Pad};
 
 const FIELD: u64 = 820_000;
@@ -96,6 +97,8 @@ fn only_a_listed_game_waits() {
     assert_eq!(steps(b"XX", b'E'), 0);
     assert_eq!(steps(b"DO", b'E'), FIELD);
     assert_eq!(steps(b"DO", b'P'), 1_000_000);
+    assert_eq!(steps(b"Y2", b'E'), FIELD);
+    assert_eq!(steps(b"Y2", b'P'), 1_000_000);
 }
 
 /// The first list only begins the frame. Its SYNC_FULL comes in a second list 983,040 steps later.
@@ -125,33 +128,43 @@ fn drawing_that_took_longer_is_not_held_back() {
 /// Folded, compiled and queued paths must land the interrupt on the step single-stepping does.
 #[test]
 fn every_path_agrees_with_single_steps_and_checkpoints_mid_wait() {
-    for (lists, gap) in [(1, 0), (1, 37), (2, 0), (3, 90)] {
-        let rom = rom(b"DO", b'E', lists, gap);
-        let mut slow = cartridge::load(&rom, 4).unwrap();
-        let mut fast = cartridge::load(&rom, 4).unwrap();
-        let mut queued = cartridge::load(&rom, 4).unwrap();
-        assert!(queued.rdp_gpu_enable(true));
-        for frame in 0..4 {
-            slow.step_frame(Pad::default(), 4_000_000).unwrap();
-            fast.step_frame_fast(Pad::default(), 4_000_000).unwrap();
-            assert!(queued.rdp_begin_frame(Pad::default(), 4_000_000, true));
-            loop {
-                match queued.rdp_step_chunk() {
-                    longcouch_64::RDP_CHUNK_DONE => break,
-                    longcouch_64::RDP_CHUNK_PUSH => queued.rdp_queue_clear(),
-                    longcouch_64::RDP_CHUNK_SYNC => queued.rdp_sync_done(0, 0, 0, 0),
-                    other => panic!("unexpected chunk {other}"),
+    for code in [b"DO", b"Y2"] {
+        for (lists, gap) in [(1, 0), (1, 37), (2, 0), (3, 90)] {
+            let rom = rom(code, b'E', lists, gap);
+            let mut slow = cartridge::load(&rom, 4).unwrap();
+            let mut fast = cartridge::load(&rom, 4).unwrap();
+            let mut queued = cartridge::load(&rom, 4).unwrap();
+            assert!(queued.rdp_gpu_enable(true));
+            for frame in 0..4 {
+                slow.step_frame(Pad::default(), 4_000_000).unwrap();
+                fast.step_frame_fast(Pad::default(), 4_000_000).unwrap();
+                assert!(queued.rdp_begin_frame(Pad::default(), 4_000_000, true));
+                loop {
+                    match queued.rdp_step_chunk() {
+                        longcouch_64::RDP_CHUNK_DONE => break,
+                        longcouch_64::RDP_CHUNK_PUSH => queued.rdp_queue_clear(),
+                        longcouch_64::RDP_CHUNK_SYNC => queued.rdp_sync_done(0, 0, 0, 0),
+                        other => panic!("unexpected chunk {other}"),
+                    }
                 }
+                assert_eq!(
+                    slow.digest(),
+                    fast.digest(),
+                    "{code:?}: {lists} lists, gap {gap}, frame {frame}"
+                );
+                assert_eq!(
+                    slow.digest(),
+                    queued.digest(),
+                    "queued {code:?}: {lists} lists, gap {gap}, frame {frame}"
+                );
+                // Frame 0 ends inside the wait. Carry on from a checkpoint taken there.
+                let mut cp = vec![0u8; fast.checkpoint_size()];
+                fast.write_checkpoint(&mut cp).unwrap();
+                fast = cartridge::load(&rom, 4).unwrap();
+                fast.restore_checkpoint(&cp).unwrap();
+                assert_eq!(slow.digest(), fast.digest());
+                assert_eq!(mi_dp(&slow), frame > 0);
             }
-            assert_eq!(slow.digest(), fast.digest(), "{lists} lists, gap {gap}, frame {frame}");
-            assert_eq!(slow.digest(), queued.digest(), "queued: {lists} lists, gap {gap}, frame {frame}");
-            // Frame 0 ends inside the wait. Carry on from a checkpoint taken there.
-            let mut cp = vec![0u8; fast.checkpoint_size()];
-            fast.write_checkpoint(&mut cp).unwrap();
-            fast = cartridge::load(&rom, 4).unwrap();
-            fast.restore_checkpoint(&cp).unwrap();
-            assert_eq!(slow.digest(), fast.digest());
-            assert_eq!(mi_dp(&slow), frame > 0);
         }
     }
 }

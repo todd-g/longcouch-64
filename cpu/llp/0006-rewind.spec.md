@@ -2,7 +2,7 @@
 
 ### D1
 
-[Page snapshots](../src/pages.rs) reuse unchanged pages and may recycle uniquely-owned `Page`/`DenseRam` buffers through bounded thread-local pools while coalescing contiguous zero or dirty runs on restore. Every writer, including DMA and generated code, must report dirty pages. Incremental `sync_hash` updates (including batched multi-page scalar+SIMD128 hashing and all-zero page fast paths in [memory_digest](../src/memory_digest.rs)) must remain 100% bit-exact with `sync_hash_scratch`. Compare a restore with a full copy across a page boundary.
+[Page snapshots](../src/pages.rs) reuse unchanged pages via pooled flat `SparsePages` tables (recycled `Vec<Option<Page>>` populated in a single sequential pass directly into pre-reserved spare capacity to avoid redundant `Rc::clone`+`Page::drop` churn on mutated pages, with batched single-borrow `PAGE_POOL` recycling on drop and 4 MiB warm pool capacity `MAX_POOL_PAGES = 1024`), switch from `Sparse` to pooled contiguous `DenseRam` at `>= 62.5%` dirty pages with `>= 25%` hysteresis while already `Dense` (avoiding `Dense <-> capture_scan` thrash on 8 MiB rings), skip already-proven-zero 64-byte prefixes via the shared `first_nonzero_chunk64_from` SIMD scanner (`blank`/`blank_from`/`copy_if_nonzero`), and coalesce contiguous zero or dirty runs on restore. Every writer, including DMA and generated code, must report dirty pages. Incremental `sync_hash` updates (including pre-mixed cached page hashes `premix64`/`mix64_premixed`, batched multi-page scalar+SIMD128 hashing, and all-zero page fast paths in [memory_digest](../src/memory_digest.rs)) must remain 100% bit-exact with `sync_hash_scratch`. Compare a restore with a full copy across a page boundary.
 
 ### D2
 

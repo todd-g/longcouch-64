@@ -266,6 +266,39 @@ async function runRealWebGl2Tests(browser) {
   }
 }
 
+async function runStandaloneWebGl2FallbackCheck(browser, fileUrl, cartBuffer) {
+  const page = await browser.newPage({ viewport: { width: 390, height: 844 }, hasTouch: true });
+  page.setDefaultTimeout(10000);
+  const errors = [], requests = [];
+  page.on('pageerror', e => errors.push(e.message));
+  page.on('console', m => { if (m.type() === 'error') console.error(m.text().slice(0, 250)); });
+  page.on('request', r => { if (r.url() !== fileUrl) requests.push(r.url()); });
+  try {
+    await page.goto(fileUrl);
+    const status = page.locator('#status');
+    const load = page.getByRole('button', { name: 'LOAD ROM', exact: true });
+    await load.waitFor();
+    const [picker] = await Promise.all([page.waitForEvent('filechooser'), load.click()]);
+    await picker.setFiles({ name: 'gpu-test.z64', mimeType: 'application/octet-stream', buffer: cartBuffer });
+    await status.filter({ hasText: /^Local ROM · Frame [1-9]/ }).waitFor();
+    // Default renderer is WebGL2 (canvas already owns a WebGL2 context, so getContext('2d') is null).
+    assert.equal(await page.locator('canvas').evaluate(c => c.getContext('2d')), null);
+    assert.equal(await page.locator('#renderer').count(), 0);
+
+    // Simulated webglcontextlost silently falls back to Software RDP and keeps advancing.
+    await page.locator('canvas').evaluate(c => {
+      c.dispatchEvent(new Event('webglcontextlost', { cancelable: true }));
+    });
+    await page.waitForFunction(() => document.querySelector('canvas')?.getContext('2d') !== null);
+    await status.filter({ hasText: /^Local ROM · Frame [1-9]/ }).waitFor();
+    assert.equal(await page.locator('#error').isVisible(), false);
+    assert.deepEqual(errors, []);
+    assert.deepEqual(requests, []);
+  } finally {
+    await page.close();
+  }
+}
+
 async function checkController(page, engine) {
   const codes = ['Space', 'KeyZ', 'Enter', 'ShiftLeft', 'KeyQ', 'KeyE', 'KeyW', 'KeyS',
     'KeyA', 'KeyD', 'KeyI', 'KeyJ', 'KeyK', 'KeyL'];
@@ -378,7 +411,10 @@ async function checkController(page, engine) {
 const file = new URL('../site/index.html', import.meta.url).href;
 const cartridge = cartridgeImage(readFileSync('sunset/out/four.elf'));
 for (const engine of [chromium, webkit]) {
-  const browser = await engine.launch(engine === chromium && process.env.CHROME_CHANNEL ? { channel: process.env.CHROME_CHANNEL } : {});
+  const launchOpts = engine === chromium
+    ? { args: ['--mute-audio'], ...(process.env.CHROME_CHANNEL ? { channel: process.env.CHROME_CHANNEL } : {}) }
+    : {};
+  const browser = await engine.launch(launchOpts);
   try {
     const page = await browser.newPage({ viewport: { width: 390, height: 844 }, hasTouch: true });
     page.setDefaultTimeout(10000);
@@ -416,7 +452,8 @@ for (const engine of [chromium, webkit]) {
     await page.locator('#error').waitFor();
     assert.equal(await page.locator('#pad').isVisible(), false);
     await choose(load, cartridge);
-    await status.filter({ hasText: /Local ROM .*Frame [1-9]/ }).waitFor();
+    await status.filter({ hasText: /^Local ROM · Frame [1-9]/ }).waitFor();
+    assert.equal(await page.locator('#renderer').count(), 0);
     assert.equal(await load.isVisible(), false);
     assert.match(await page.locator('#hint').textContent(), /Start or Menu/);
     const picture = () => page.locator('canvas').evaluate(c => c.toDataURL());
@@ -514,6 +551,7 @@ for (const engine of [chromium, webkit]) {
     assert.deepEqual(errors, []);
     assert.deepEqual(requests, []);
     await runRealWebGl2Tests(browser);
-    console.log(engine.name(), 'ROM picker, 4:3 display, interactive controller, simulated standard and 8BitDo 64 gamepads, offline play, pause, cartridge, reload, WebGL2 RDP passed');
+    await runStandaloneWebGl2FallbackCheck(browser, file, cartridge);
+    console.log(engine.name(), 'ROM picker, 4:3 display, interactive controller, simulated standard and 8BitDo 64 gamepads, offline play, pause, cartridge, reload, default WebGL2 RDP & context-loss fallback passed');
   } finally { await browser.close(); }
 }

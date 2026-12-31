@@ -225,7 +225,8 @@ impl Px {
         self.color_dirty = false;
         self.cindex = fb.addr_index.wrapping_add(fb.width * y + x);
     }
-    #[inline]
+    #[cold]
+    #[inline(never)]
     pub(super) fn load_color(&mut self, fb: &Fb, hidden: &Hidden, ram: &[u8], x: u32, y: u32) {
         self.color_dirty = false;
         let index = fb.addr_index.wrapping_add(fb.width * y + x);
@@ -259,7 +260,8 @@ impl Px {
             }
         }
     }
-    #[inline]
+    #[cold]
+    #[inline(never)]
     pub(super) fn load_depth(&mut self, fb: &Fb, hidden: &Hidden, ram: &[u8], x: u32, y: u32) {
         self.depth_dirty = false;
         let dindex = fb.depth_index.wrapping_add(fb.width * y + x);
@@ -280,6 +282,8 @@ impl Px {
     }
 
     /// `init_tile`: load the pixel's color and depth.
+    #[cold]
+    #[inline(never)]
     pub(super) fn load(&mut self, fb: &Fb, hidden: &Hidden, ram: &[u8], x: u32, y: u32) {
         self.load_color(fb, hidden, ram, x, y);
         self.load_depth(fb, hidden, ram, x, y);
@@ -299,6 +303,8 @@ impl Px {
     }
 
     /// `finish_tile`: write back what changed.
+    #[cold]
+    #[inline(never)]
     pub(super) fn store(&mut self, fb: &Fb, hidden: &mut Hidden, ram: &mut [u8], dirty: &mut Dirty) {
         if self.color_dirty {
             let c = self.color;
@@ -521,10 +527,12 @@ fn clamp_9bit_v128(v: std::arch::wasm32::v128) -> std::arch::wasm32::v128 {
 
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[inline(always)]
-pub(super) fn combine_raw_v128(
+#[allow(clippy::too_many_arguments)]
+fn combine_raw_v128(
     consts: &[[i32; 4]; 4],
     v_shade: std::arch::wasm32::v128,
-    v_combined: std::arch::wasm32::v128,
+    v_comb_raw: std::arch::wasm32::v128,
+    v_comb_se: std::arch::wasm32::v128,
     v_tex0: std::arch::wasm32::v128,
     v_tex1: std::arch::wasm32::v128,
     lod_frac: i32,
@@ -535,8 +543,12 @@ pub(super) fn combine_raw_v128(
 ) -> std::arch::wasm32::v128 {
     use std::arch::wasm32::*;
     let c80 = i32x4_splat(0x80);
-    let mut ad = match sel[3] {
-        0 => v_combined,
+    // All non-combined inputs (`tex0`, `tex1`, `shade`, `0x100`, `noise`, `consts` except `k4`/`k5`)
+    // lie in `[-128, 256]`, where `special_expand(x) == x` and `sext9(x) == x` (for `[-256, 255]`).
+    // Combined inputs are pre-expanded into `v_comb_se` (`special_expand`) and `v_comb_s9` (`sext9`),
+    // and `k4`/`k5`/`lod_frac` are expanded inline in their match arms, eliminating 12 SIMD ops/cycle.
+    let mut ed = match sel[3] {
+        0 => v_comb_se,
         1 => v_tex0,
         2 => v_tex1,
         4 => v_shade,
@@ -545,22 +557,21 @@ pub(super) fn combine_raw_v128(
     };
     if sel[7] != sel[3] {
         let a3 = match sel[7] {
-            0 => i32x4_extract_lane::<3>(v_combined),
+            0 => i32x4_extract_lane::<3>(v_comb_se),
             1 => i32x4_extract_lane::<3>(v_tex0),
             2 => i32x4_extract_lane::<3>(v_tex1),
             4 => i32x4_extract_lane::<3>(v_shade),
             6 => 0x100,
             _ => consts[3][3],
         };
-        ad = i32x4_replace_lane::<3>(ad, a3);
+        ed = i32x4_replace_lane::<3>(ed, a3);
     }
-    let ed = i32x4_add(sext9_shifted_v128(ad, c80), c80);
     if rgb_mul_zero {
         if alpha_mul_zero {
             return ed;
         }
         let a0 = match sel[4] {
-            0 => i32x4_extract_lane::<3>(v_combined),
+            0 => i32x4_extract_lane::<3>(v_comb_se),
             1 => i32x4_extract_lane::<3>(v_tex0),
             2 => i32x4_extract_lane::<3>(v_tex1),
             4 => i32x4_extract_lane::<3>(v_shade),
@@ -568,7 +579,7 @@ pub(super) fn combine_raw_v128(
             _ => consts[0][3],
         };
         let a1 = match sel[5] {
-            0 => i32x4_extract_lane::<3>(v_combined),
+            0 => i32x4_extract_lane::<3>(v_comb_se),
             1 => i32x4_extract_lane::<3>(v_tex0),
             2 => i32x4_extract_lane::<3>(v_tex1),
             4 => i32x4_extract_lane::<3>(v_shade),
@@ -576,44 +587,47 @@ pub(super) fn combine_raw_v128(
             _ => consts[1][3],
         };
         let a2 = match sel[6] {
-            0 => lod_frac,
+            0 => sext9(lod_frac),
             1 => i32x4_extract_lane::<3>(v_tex0),
             2 => i32x4_extract_lane::<3>(v_tex1),
             4 => i32x4_extract_lane::<3>(v_shade),
             _ => consts[2][3],
         };
-        let a = equation(a0, a1, a2, i32x4_extract_lane::<3>(ad));
+        let a = ((a0 - a1).wrapping_mul(a2).wrapping_add(0x80) >> 8) + i32x4_extract_lane::<3>(ed);
         return i32x4_replace_lane::<3>(ed, a);
     }
 
     let mut ma = match sel[0] {
-        0 => v_combined,
+        0 => v_comb_se,
         1 => v_tex0,
         2 => v_tex1,
         4 => v_shade,
         6 => i32x4_splat(0x100),
-        7 => i32x4_splat(noise),
+        7 => i32x4_splat(special_expand(noise)),
         _ => load_v128(&consts[0]),
     };
     let mut ms = match sel[1] {
-        0 => v_combined,
+        0 => v_comb_se,
         1 => v_tex0,
         2 => v_tex1,
         4 => v_shade,
-        7 => i32x4_splat((consts[1][1] << 8) | consts[1][2]),
+        7 => i32x4_splat(special_expand((consts[1][1] << 8) | consts[1][2])),
         _ => load_v128(&consts[1]),
     };
     let mut mu = match sel[2] {
-        0 => v_combined,
+        0 => i32x4_shr(i32x4_shl(v_comb_raw, 23), 23),
         1 => v_tex0,
         2 => v_tex1,
         4 => v_shade,
-        7 => i32x4_shuffle::<3, 3, 3, 3>(v_combined, v_combined),
+        7 => {
+            let s9 = i32x4_shr(i32x4_shl(v_comb_raw, 23), 23);
+            i32x4_shuffle::<3, 3, 3, 3>(s9, s9)
+        }
         8 => i32x4_shuffle::<3, 3, 3, 3>(v_tex0, v_tex0),
         9 => i32x4_shuffle::<3, 3, 3, 3>(v_tex1, v_tex1),
         11 => i32x4_shuffle::<3, 3, 3, 3>(v_shade, v_shade),
-        13 => i32x4_splat(lod_frac),
-        15 => i32x4_splat((consts[2][1] << 8) | consts[2][2]),
+        13 => i32x4_splat(sext9(lod_frac)),
+        15 => i32x4_splat(sext9((consts[2][1] << 8) | consts[2][2])),
         _ => load_v128(&consts[2]),
     };
     if alpha_mul_zero {
@@ -621,7 +635,7 @@ pub(super) fn combine_raw_v128(
     } else {
         if sel[4] != sel[0] || sel[0] == 7 {
             let a0 = match sel[4] {
-                0 => i32x4_extract_lane::<3>(v_combined),
+                0 => i32x4_extract_lane::<3>(v_comb_se),
                 1 => i32x4_extract_lane::<3>(v_tex0),
                 2 => i32x4_extract_lane::<3>(v_tex1),
                 4 => i32x4_extract_lane::<3>(v_shade),
@@ -632,7 +646,7 @@ pub(super) fn combine_raw_v128(
         }
         if sel[5] != sel[1] || sel[1] >= 6 {
             let a1 = match sel[5] {
-                0 => i32x4_extract_lane::<3>(v_combined),
+                0 => i32x4_extract_lane::<3>(v_comb_se),
                 1 => i32x4_extract_lane::<3>(v_tex0),
                 2 => i32x4_extract_lane::<3>(v_tex1),
                 4 => i32x4_extract_lane::<3>(v_shade),
@@ -642,7 +656,7 @@ pub(super) fn combine_raw_v128(
             ms = i32x4_replace_lane::<3>(ms, a1);
         }
         let a2 = match sel[6] {
-            0 => lod_frac,
+            0 => sext9(lod_frac),
             1 => i32x4_extract_lane::<3>(v_tex0),
             2 => i32x4_extract_lane::<3>(v_tex1),
             4 => i32x4_extract_lane::<3>(v_shade),
@@ -650,36 +664,10 @@ pub(super) fn combine_raw_v128(
         };
         mu = i32x4_replace_lane::<3>(mu, a2);
     }
-    // All 4 RGBA channels computed simultaneously:
-    // `special_expand(ma) - special_expand(ms) == sext9(ma - 0x80) - sext9(ms - 0x80)`.
-    let diff = i32x4_sub(sext9_shifted_v128(ma, c80), sext9_shifted_v128(ms, c80));
-    let ec = i32x4_shr(i32x4_shl(mu, 23), 23);
-    let color = i32x4_add(i32x4_mul(diff, ec), c80);
+    let color = i32x4_add(i32x4_mul(i32x4_sub(ma, ms), mu), c80);
     // Low 9 bits of `((color >> 8) as i16).wrapping_add(ed as i16)` equal `(color >> 8) + ed`;
     // every downstream consumer (`special_expand`, `sext9`, `clamp_9bit`) only observes bits 8..0.
     i32x4_add(i32x4_shr(color, 8), ed)
-}
-
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-#[inline(always)]
-fn combine_v128(
-    i: &CombinerInputs<'_>,
-    sel: &[u8; 8],
-    rgb_mul_zero: bool,
-    alpha_mul_zero: bool,
-) -> std::arch::wasm32::v128 {
-    combine_raw_v128(
-        i.consts,
-        load_v128(&i.shade),
-        load_v128(&i.combined),
-        load_v128(&i.texel0),
-        load_v128(&i.texel1),
-        i.lod_frac,
-        i.noise,
-        sel,
-        rgb_mul_zero,
-        alpha_mul_zero,
-    )
 }
 
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
@@ -702,10 +690,12 @@ pub(super) fn combiner_cycle0_v128(
     alpha_test: bool,
 ) -> (std::arch::wasm32::v128, i32) {
     use std::arch::wasm32::*;
+    let z = i32x4_splat(0);
     let v_comb = combine_raw_v128(
         consts,
         v_shade,
-        i32x4_splat(0),
+        z,
+        z,
         v_tex0,
         v_tex1,
         lod_frac,
@@ -747,12 +737,19 @@ pub(super) fn combiner_cycle1_v128(
     coverage: &mut i32,
     cvg_times_alpha: bool,
     alpha_cvg_select: bool,
+    multi_cycle: bool,
 ) -> (std::arch::wasm32::v128, i32) {
     use std::arch::wasm32::*;
+    let vc_se = if multi_cycle {
+        special_expand_v128(v_combined)
+    } else {
+        i32x4_splat(0)
+    };
     let clamped = clamp_9bit_v128(combine_raw_v128(
         consts,
         v_shade,
         v_combined,
+        vc_se,
         v_tex0,
         v_tex1,
         lod_frac,
@@ -779,17 +776,9 @@ pub(super) fn combiner_cycle1_v128(
     (clamped, final_a)
 }
 
-#[inline(always)]
+#[cold]
+#[inline(never)]
 fn combine(i: &CombinerInputs<'_>, sel: &[u8; 8], rgb_mul_zero: bool, alpha_mul_zero: bool) -> [i32; 4] {
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    {
-        let mut out = [0i32; 4];
-        // SAFETY: `[i32; 4]` is 16 contiguous writable bytes; Wasm `v128.store` accepts any alignment.
-        unsafe { std::arch::wasm32::v128_store(out.as_mut_ptr().cast(), combine_v128(i, sel, rgb_mul_zero, alpha_mul_zero)) };
-        return out;
-    }
-    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-    {
     let ad = match sel[3] {
         0 => [i.combined[0], i.combined[1], i.combined[2]],
         1 => [i.texel0[0], i.texel0[1], i.texel0[2]],
@@ -880,7 +869,6 @@ fn combine(i: &CombinerInputs<'_>, sel: &[u8; 8], rgb_mul_zero: bool, alpha_mul_
         equation(a0, a1, a2, a3)
     };
     [r, g, b, a]
-    }
 }
 
 /// clamping.h `clamp_9bit_notrunc`.
@@ -951,19 +939,8 @@ pub(super) fn combiner_cycle1(
     cvg_times_alpha: bool,
     alpha_cvg_select: bool,
 ) -> [i32; 4] {
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    let mut combined = {
-        let clamped = clamp_9bit_v128(combine_v128(i, sel, rgb_mul_zero, alpha_mul_zero));
-        let mut out = [0i32; 4];
-        // SAFETY: `[i32; 4]` is 16 contiguous writable bytes; Wasm `v128.store` accepts any alignment.
-        unsafe { std::arch::wasm32::v128_store(out.as_mut_ptr().cast(), clamped) };
-        out
-    };
-    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-    let mut combined = {
-        let c = combine(i, sel, rgb_mul_zero, alpha_mul_zero);
-        [clamp_9bit(c[0]), clamp_9bit(c[1]), clamp_9bit(c[2]), clamp_9bit(c[3])]
-    };
+    let c = combine(i, sel, rgb_mul_zero, alpha_mul_zero);
+    let mut combined = [clamp_9bit(c[0]), clamp_9bit(c[1]), clamp_9bit(c[2]), clamp_9bit(c[3])];
     let mut expanded = combined[3] + ((combined[3] + 1) >> 8);
     let modulated = if cvg_times_alpha {
         let m = (expanded * *coverage + 4) >> 3;
@@ -1082,6 +1059,58 @@ pub(super) fn z_compress(z: i32) -> i32 {
     let shift = (6 - exponent).max(0);
     let mantissa = (z >> shift) & 0x7ff;
     (exponent << 11) | mantissa
+}
+
+/// Compress and store `hits_z.len()` contiguous Z values into big-endian `d_buf` (2 bytes/px),
+/// using a 4-pixel Wasm SIMD128 uniform-exponent fast path.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(never)]
+pub(super) fn write_z_batch_contiguous(hits_z: &[i32], d_buf: &mut [u8], dzc_lo: u32) {
+    let n = hits_z.len();
+    debug_assert!(d_buf.len() >= n * 2);
+    let mut k = 0usize;
+    {
+        use std::arch::wasm32::*;
+        let m7ff = i32x4_splat(0x7ff);
+        let zp = hits_z.as_ptr();
+        let dp = d_buf.as_mut_ptr();
+        while k + 4 <= n {
+            // SAFETY: `k + 4 <= n` and `d_buf.len() >= n * 2`.
+            unsafe {
+                let z4 = v128_load(zp.add(k).cast());
+                let z0 = *zp.add(k);
+                let exp = ((((0x3ffff - z0) | 1) as u32).leading_zeros() as i32 - 14).clamp(0, 7);
+                let lo = 0x40000 - (0x40000 >> exp);
+                let hi = if exp == 7 { 0x40000 } else { 0x40000 - (0x20000 >> exp) };
+                let ok = v128_and(i32x4_ge(z4, i32x4_splat(lo)), i32x4_lt(z4, i32x4_splat(hi)));
+                if i32x4_all_true(ok) {
+                    let sh = (6 - exp).max(0) as u32;
+                    let mant = v128_and(u32x4_shr(z4, sh), m7ff);
+                    let dw4 = v128_or(i32x4_shl(mant, 2), i32x4_splat((exp << 13) | dzc_lo as i32));
+                    let be = i8x16_shuffle::<1, 0, 5, 4, 9, 8, 13, 12, 0, 0, 0, 0, 0, 0, 0, 0>(dw4, dw4);
+                    v128_store64_lane::<0>(be, dp.add(k * 2).cast());
+                    k += 4;
+                    continue;
+                }
+            }
+            for j in 0..4 {
+                let zc = z_compress(hits_z[k + j]);
+                let dw = ((zc << 2) as u32 | dzc_lo) & 0xffff;
+                let off = (k + j) * 2;
+                d_buf[off] = (dw >> 8) as u8;
+                d_buf[off + 1] = dw as u8;
+            }
+            k += 4;
+        }
+    }
+    while k < n {
+        let zc = z_compress(hits_z[k]);
+        let dw = ((zc << 2) as u32 | dzc_lo) & 0xffff;
+        let off = k * 2;
+        d_buf[off] = (dw >> 8) as u8;
+        d_buf[off + 1] = dw as u8;
+        k += 1;
+    }
 }
 
 /// Conservative early-Z reject valid even when `cvg_times_alpha` is set: returns `true` only
@@ -1219,6 +1248,8 @@ pub(super) fn blend_rgba5551_pack_v128(
     c: &Ctx,
     v_memory: std::arch::wasm32::v128,
     v_combined: std::arch::wasm32::v128,
+    v_fog: std::arch::wasm32::v128,
+    v_blend: std::arch::wasm32::v128,
     pixel_a: i32,
     shade_alpha: i32,
     d: DepthOut,
@@ -1229,12 +1260,12 @@ pub(super) fn blend_rgba5551_pack_v128(
     v_dith: std::arch::wasm32::v128,
 ) -> (u32, u8) {
     use std::arch::wasm32::*;
-    let v_fog = load_v128(&c.fog);
-    let v_blend = load_v128(&c.blend_color);
     let fog_a = c.fog[3];
     let mut v_pix = v_combined;
-    let mut modes = &c.blend_modes[0];
-    if c.blend_multi {
+    let mut cyc = if c.blend_multi { 0usize } else { 1usize };
+    loop {
+        let final_cycle = cyc == 1;
+        let modes = &c.blend_modes[if !c.blend_multi { 0 } else { cyc }];
         v_pix = blender_v128(
             v_pix,
             pixel_a,
@@ -1250,27 +1281,14 @@ pub(super) fn blend_rgba5551_pack_v128(
             c.color_on_cvg,
             d.coverage_wrap,
             d.shift,
-            false,
+            final_cycle,
         );
-        modes = &c.blend_modes[1];
+        if final_cycle {
+            break;
+        }
+        cyc = 1;
     }
-    let mut v = blender_v128(
-        v_pix,
-        pixel_a,
-        v_memory,
-        mem_cvg,
-        v_fog,
-        fog_a,
-        v_blend,
-        shade_alpha,
-        modes,
-        c.force_blend,
-        d.blend_en,
-        c.color_on_cvg,
-        d.coverage_wrap,
-        d.shift,
-        true,
-    );
+    let mut v = v_pix;
     if c.dither_en {
         let vd = if rgb_dith_noise {
             i32x4(
@@ -1405,7 +1423,7 @@ pub(super) fn blend_rgba5551(
 /// Fast cycle-1 opaque AA-edge blender + RGBA5551 packer for `!force_blend`,
 /// `!color_on_cvg`, `alpha_cvg_select`, `!cvg_times_alpha`, `image_read`,
 /// `cvg_mode == 0`, and `final_modes == [0, 0, 1, 0 | 1]`. Bit-identical to `blend_rgba5551`.
-#[inline(always)]
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn blend_aa_opaque_edge(
     rgb0: [i32; 3],
@@ -1760,6 +1778,7 @@ fn blender_inline(
 }
 
 /// Out-of-line `blender` for cold paths (`blend_rgba5551`, `finish_blend`).
+#[cold]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn blender(
@@ -1799,7 +1818,8 @@ fn blend_coverage(coverage: i32, memory: i32, blend_en: bool, mode: u32) -> i32 
 }
 
 /// Finish blending, dithering and write-back after `depth_test` has already passed.
-#[inline]
+#[cold]
+#[inline(never)]
 pub(super) fn finish_blend(c: &Ctx, fb: &Fb, px: &mut Px, sh: &Shaded, d: DepthOut, coverage: i32, mem_cvg: i32) {
     let mem_rgb = match fb.fmt {
         FMT_I4 => [0; 3],
@@ -1862,6 +1882,8 @@ pub(super) fn finish_blend(c: &Ctx, fb: &Fb, px: &mut Px, sh: &Shaded, d: DepthO
 }
 
 /// memory_interfacing.h `depth_blend`: depth test, blend, dither, coverage and write-back.
+#[cold]
+#[inline(never)]
 pub(super) fn depth_blend(c: &Ctx, fb: &Fb, px: &mut Px, sh: &Shaded) {
     let mut coverage = sh.coverage;
     let mem_cvg = if c.image_read && fb.fmt != FMT_I4 && fb.fmt != FMT_I8 {

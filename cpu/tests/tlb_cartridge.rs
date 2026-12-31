@@ -738,4 +738,36 @@ fn unaligned_word_and_dword_consult_tlb_and_match_burst_and_exceptions() {
         dev_m.unsupported(),
         Some(longcouch_64::vi::Unsupported::Write { addr: 0x0440_0001 })
     );
+
+    // TLB-mapped virtual address translating to unmapped 4 MiB RDRAM (0x004B_D000):
+    // partial loads read zero and partial stores drop silently, matching KSEG0/KSEG1.
+    let unmapped_rdram_code = vec![
+        mtc0(ZERO, 5), // PageMask = 4 KiB
+        mtc0(ZERO, 0), // Index = 0
+        lui(T0, 0x0010),
+        mtc0(T0, 10), // EntryHi = 0x0010_0000
+        // EntryLo0 -> phys 0x004B_D000 (PFN = 0x4BD): (0x4BD << 6) | 0x1F = 0x12F5F
+        lui(T0, 0x0001),
+        ori(T0, T0, 0x2F5F),
+        mtc0(T0, 2), // EntryLo0
+        mtc0(ZERO, 3), // EntryLo1 invalid
+        tlbwi(),
+        lui(T1, 0x0010),
+        lui(S0, 0xABCD),
+        ori(S0, S0, 0xEF12),
+        swl(S0, 0x0410, T1),
+        swr(S0, 0x0413, T1),
+        lwl(S0, 0x0411, T1), // phys 0x004B_D411, k=1 -> 0x12
+        sdl(S0, 0x0418, T1),
+        sdr(S0, 0x041F, T1),
+        ldl(S0, 0x0419, T1), // phys 0x004B_D419, k=1 -> 0x12
+        beq(ZERO, ZERO, -1),
+        NOP,
+    ];
+    let ur_rom = cart_image(&unmapped_rdram_code);
+    let mut ur_m = cartridge::load(&ur_rom, 4).unwrap();
+    for _ in 0..unmapped_rdram_code.len() - 2 {
+        ur_m.step().unwrap();
+    }
+    assert_eq!(ur_m.cpu().gpr[S0 as usize], 0x12);
 }

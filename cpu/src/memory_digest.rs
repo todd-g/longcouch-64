@@ -18,23 +18,28 @@ pub(super) fn hash(mut h: u64, bytes: &[u8]) -> u64 {
     fnv(h, tail)
 }
 
-pub(super) fn blank(page: &[u8; PAGE]) -> bool {
+/// Return a 64-byte-aligned byte offset `<=` the first non-zero byte in `page[start..PAGE]`,
+/// or `PAGE` if `page[start..PAGE]` is all zero. (`start` must be a multiple of 64.)
+#[inline]
+pub(super) fn first_nonzero_chunk64_from(page: &[u8; PAGE], start: usize) -> usize {
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     {
         use core::arch::wasm32::*;
         let ptr = page.as_ptr();
         unsafe {
-            // Fast early reject on the first 64 bytes (most non-zero pages fail here).
-            let a = v128_load(ptr.cast::<v128>());
-            let b = v128_load(ptr.add(16).cast::<v128>());
-            let c = v128_load(ptr.add(32).cast::<v128>());
-            let d = v128_load(ptr.add(48).cast::<v128>());
-            if v128_any_true(v128_or(v128_or(a, b), v128_or(c, d))) {
-                return false;
+            let mut i = start;
+            if i == 0 {
+                // Fast early reject on the first 64 bytes (most non-zero pages fail here).
+                let a = v128_load(ptr.cast::<v128>());
+                let b = v128_load(ptr.add(16).cast::<v128>());
+                let c = v128_load(ptr.add(32).cast::<v128>());
+                let d = v128_load(ptr.add(48).cast::<v128>());
+                if v128_any_true(v128_or(v128_or(a, b), v128_or(c, d))) {
+                    return 0;
+                }
+                i = 64;
             }
-            // Scan remaining 3968 bytes (64..4096 = 31 * 128 + 64) at 128 bytes/iter.
-            let mut i = 64usize;
-            while i < PAGE - 64 {
+            while i + 128 <= PAGE {
                 let v0 = v128_load(ptr.add(i).cast::<v128>());
                 let v1 = v128_load(ptr.add(i + 16).cast::<v128>());
                 let v2 = v128_load(ptr.add(i + 32).cast::<v128>());
@@ -46,35 +51,61 @@ pub(super) fn blank(page: &[u8; PAGE]) -> bool {
                 let lo = v128_or(v128_or(v0, v1), v128_or(v2, v3));
                 let hi = v128_or(v128_or(v4, v5), v128_or(v6, v7));
                 if v128_any_true(v128_or(lo, hi)) {
-                    return false;
+                    return i;
                 }
                 i += 128;
             }
-            let e0 = v128_load(ptr.add(PAGE - 64).cast::<v128>());
-            let e1 = v128_load(ptr.add(PAGE - 48).cast::<v128>());
-            let e2 = v128_load(ptr.add(PAGE - 32).cast::<v128>());
-            let e3 = v128_load(ptr.add(PAGE - 16).cast::<v128>());
-            !v128_any_true(v128_or(v128_or(e0, e1), v128_or(e2, e3)))
+            if i < PAGE {
+                let e0 = v128_load(ptr.add(PAGE - 64).cast::<v128>());
+                let e1 = v128_load(ptr.add(PAGE - 48).cast::<v128>());
+                let e2 = v128_load(ptr.add(PAGE - 32).cast::<v128>());
+                let e3 = v128_load(ptr.add(PAGE - 16).cast::<v128>());
+                if v128_any_true(v128_or(v128_or(e0, e1), v128_or(e2, e3))) {
+                    return PAGE - 64;
+                }
+            }
+            PAGE
         }
     }
     #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
     {
-        let (blocks, _) = page.as_chunks::<64>();
-        blocks.iter().all(|block| {
+        let (blocks, _) = page[start..].as_chunks::<64>();
+        for (bi, block) in blocks.iter().enumerate() {
             let (words, _) = block.as_chunks::<8>();
             let read = |i: usize| u64::from_ne_bytes(words[i]);
-            (read(0) | read(1) | read(2) | read(3) | read(4) | read(5) | read(6) | read(7)) == 0
-        })
+            if (read(0) | read(1) | read(2) | read(3) | read(4) | read(5) | read(6) | read(7)) != 0
+            {
+                return start + bi * 64;
+            }
+        }
+        PAGE
     }
+}
+
+#[inline(always)]
+pub(super) fn blank(page: &[u8; PAGE]) -> bool {
+    first_nonzero_chunk64_from(page, 0) == PAGE
 }
 
 const MIX_P1: u64 = 0x9E37_79B1_85EB_CA87;
 const MIX_P2: u64 = 0xC2B2_AE3D_27D4_EB4F;
 
 #[inline(always)]
-pub(super) fn mix64(mut h: u64, v: u64) -> u64 {
-    h ^= v.wrapping_mul(MIX_P2).rotate_left(31).wrapping_mul(MIX_P1);
-    h.rotate_left(27).wrapping_mul(MIX_P1).wrapping_add(0x85EB_CA77_C2B2_AE63)
+pub(super) const fn premix64(v: u64) -> u64 {
+    v.wrapping_mul(MIX_P2).rotate_left(31).wrapping_mul(MIX_P1)
+}
+
+#[inline(always)]
+pub(super) fn mix64_premixed(h: u64, premixed: u64) -> u64 {
+    (h ^ premixed)
+        .rotate_left(27)
+        .wrapping_mul(MIX_P1)
+        .wrapping_add(0x85EB_CA77_C2B2_AE63)
+}
+
+#[inline(always)]
+pub(super) fn mix64(h: u64, v: u64) -> u64 {
+    mix64_premixed(h, premix64(v))
 }
 
 #[inline(always)]
@@ -406,6 +437,9 @@ fn multi_page_hash_and_zero_fast_path_match_hash_slice_fast() {
     let zero = [0u8; PAGE];
     assert_eq!(hash_page_fast(&zero), hash_slice_fast(&zero));
     assert_eq!(ZERO_PAGE_HASH, hash_slice_fast(&zero));
+    for v in [0u64, 1, u64::MAX, 0x0123_4567_89AB_CDEF, ZERO_PAGE_HASH] {
+        assert_eq!(mix64_premixed(0x9E37_79B1, premix64(v)), mix64(0x9E37_79B1, v));
+    }
 
     let mut pages = vec![[0u8; PAGE]; 7];
     let mut seed = 0xDEAD_BEEF_CAFE_BABEu64;

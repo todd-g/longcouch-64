@@ -47,6 +47,18 @@ pub struct FrameProfile {
     /// untimed RSP instructions are charged at.
     pub(crate) rsp_batch_steps: u64,
     pub(crate) rsp_batch_ns: u64,
+    /// Non-quiet RSP tick class counters (P2-A diagnostics, transient).
+    pub rsp_class_a: u64,
+    pub rsp_class_b: u64,
+    pub rsp_todram: u64,
+    pub rsp_dpc_end: u64,
+    pub rsp_other_c: u64,
+    /// RSP-ahead window & chunk counters (P2-A diagnostics, transient).
+    pub rsp_pace_windows: u64,
+    pub rsp_pace_aborts: u64,
+    pub rsp_pace_replayed: u64,
+    pub rsp_chunk_steps: u64,
+    pub rsp_chunk_instrs: u64,
 }
 
 impl FrameProfile {
@@ -91,6 +103,16 @@ impl FrameProfile {
         self.rsp_timed_steps += other.rsp_timed_steps;
         self.rsp_batch_steps += other.rsp_batch_steps;
         self.rsp_batch_ns += other.rsp_batch_ns;
+        self.rsp_class_a += other.rsp_class_a;
+        self.rsp_class_b += other.rsp_class_b;
+        self.rsp_todram += other.rsp_todram;
+        self.rsp_dpc_end += other.rsp_dpc_end;
+        self.rsp_other_c += other.rsp_other_c;
+        self.rsp_pace_windows += other.rsp_pace_windows;
+        self.rsp_pace_aborts += other.rsp_pace_aborts;
+        self.rsp_pace_replayed += other.rsp_pace_replayed;
+        self.rsp_chunk_steps += other.rsp_chunk_steps;
+        self.rsp_chunk_instrs += other.rsp_chunk_instrs;
     }
 
     /// Indexed metric lookup for the C/Wasm FFI (`oc_profile_stat`).
@@ -109,6 +131,16 @@ impl FrameProfile {
             10 => self.rsp_ns,
             11 => self.rdp_ns,
             12 => self.vi_ns,
+            13 => self.rsp_class_a,
+            14 => self.rsp_class_b,
+            15 => self.rsp_todram,
+            16 => self.rsp_dpc_end,
+            17 => self.rsp_other_c,
+            18 => self.rsp_pace_windows,
+            19 => self.rsp_pace_aborts,
+            20 => self.rsp_pace_replayed,
+            21 => self.rsp_chunk_steps,
+            22 => self.rsp_chunk_instrs,
             _ => 0,
         }
     }

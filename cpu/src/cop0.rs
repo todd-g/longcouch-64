@@ -113,9 +113,9 @@ impl Cop0 {
         }
     }
 
-    /// MTC0: 32-bit registers take the low word, EPC registers the low word sign-extended.
+    /// MTC0/DMTC0: 32-bit registers take the low word; EPC and ErrorEPC store the
+    /// caller-prepared 64-bit value (sign-extended for MTC0, full 64-bit for DMTC0).
     pub(crate) fn write(&mut self, reg: u32, v: u64) {
-        let sext = v as u32 as i32 as i64 as u64;
         match reg {
             COUNT => self.count = v as u32,
             COMPARE => {
@@ -124,8 +124,8 @@ impl Cop0 {
             }
             STATUS => self.status = v as u32 & STATUS_WRITABLE,
             CAUSE => self.cause = self.cause & !IP_SOFTWARE | v as u32 & IP_SOFTWARE,
-            EPC => self.epc = sext,
-            ERROR_EPC => self.error_epc = sext,
+            EPC => self.epc = v,
+            ERROR_EPC => self.error_epc = v,
             _ => unreachable!("checked by writable()"),
         }
     }

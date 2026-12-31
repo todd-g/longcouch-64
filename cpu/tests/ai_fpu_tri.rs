@@ -278,3 +278,126 @@ fn rdp_fill_triangle_marks_dirty_pages_through_cartridge_bus() {
     assert_eq!(m.digest(), want_digest);
     assert_eq!(m.peek(0x8010_0000 + (8 * 320 + 16) * 4), Some(0xff00_00ff));
 }
+
+#[test]
+fn pal_and_mpal_cartridges_use_region_vi_clock_for_ai_rate() {
+    // PAL ROM (country code 'P') with dacrate = 1551 (49_656_530 / 1552 = 31_995 Hz)
+    // and MPAL ROM (country code 'B') with dacrate = 1519 (48_628_316 / 1520 = 31_992 Hz).
+    // Also verify V14 checkpoint round-trip preserves the region sample rate and DMA timing.
+    for (country, dacrate, expected_clock) in [
+        (b'P', 1551u16, ai::PAL_VI_CLOCK),
+        (b'B', 1519u16, ai::MPAL_VI_CLOCK),
+        (b'E', 1520u16, ai::NTSC_VI_CLOCK),
+    ] {
+        let code = vec![
+            lui(T0, 0xA450),
+            ori(T1, ZERO, 1),
+            sw(T1, 0x08, T0), // AI_CONTROL = 1
+            ori(T1, ZERO, dacrate),
+            sw(T1, 0x10, T0), // AI_DACRATE
+            ori(T1, ZERO, 0x2000),
+            sw(T1, 0x00, T0), // AI_DRAM_ADDR
+            ori(T1, ZERO, 32),
+            sw(T1, 0x04, T0), // AI_LEN = 32 bytes (8 stereo samples)
+            // Short synthetic VI frame (~20,000 steps) so step_frame finishes after emitting PCM.
+            lui(T2, 0xA440),
+            ori(T1, ZERO, 20),
+            sw(T1, 0x18, T2), // VI_V_SYNC
+            ori(T1, ZERO, 2999),
+            sw(T1, 0x1C, T2), // VI_H_SYNC (3000 steps/line -> 24,000+ steps/frame > 8 * 1552)
+            lui(T1, 0x0002),
+            ori(T1, T1, 0x0010),
+            sw(T1, 0x28, T2), // VI_V_VIDEO
+            beq(ZERO, ZERO, -1),
+            0,
+        ];
+        let mut bytes = cart_image(&code);
+        bytes[0x3E] = country;
+        let expected_pcm: [i16; 16] = [
+            100, -100, 200, -200, 300, -300, 400, -400, 500, -500, 600, -600, 700, -700, 800, -800,
+        ];
+        for (i, &s) in expected_pcm.iter().enumerate() {
+            bytes[0x2000 + i * 2..0x2000 + i * 2 + 2].copy_from_slice(&s.to_be_bytes());
+        }
+
+        let mut m = cartridge::load(&bytes, 4).unwrap();
+        m.step_frame_fast(Pad::default(), 50_000).unwrap();
+        let expected_rate = expected_clock / (u32::from(dacrate) + 1);
+        assert_eq!(m.audio_rate(), expected_rate);
+        assert_eq!(m.audio_pcm(), &expected_pcm);
+
+        // V14 checkpoint restores cleanly and preserves the region's audio rate.
+        let mut cp = vec![0u8; m.checkpoint_size()];
+        m.write_checkpoint(&mut cp).unwrap();
+        let mut resumed = cartridge::load(&bytes, 4).unwrap();
+        resumed.restore_checkpoint(&cp).unwrap();
+        assert_eq!(resumed.audio_rate(), expected_rate);
+        assert_eq!(resumed.digest(), m.digest());
+    }
+}
+
+#[test]
+fn ai_non_status_reads_mirror_len_and_back_to_back_fifo_rate_change_checkpoints() {
+    // Guest reads of AI_DRAM_ADDR / AI_CONTROL / AI_DACRATE / AI_BITRATE return AI_LEN,
+    // two back-to-back FIFO entries drain across a mid-stream AI_DACRATE change, and V14
+    // checkpoint round-trips mid-FIFO identically. @ref LLP 0005#d3
+    let code = vec![
+        lui(T0, 0xA450),
+        ori(T1, ZERO, 1),
+        sw(T1, 0x08, T0), // AI_CONTROL = 1
+        ori(T1, ZERO, 31),
+        sw(T1, 0x10, T0), // AI_DACRATE = 31 (period 32)
+        ori(T1, ZERO, 0x2000),
+        sw(T1, 0x00, T0), // AI_DRAM_ADDR = 0x2000
+        ori(T1, ZERO, 16),
+        sw(T1, 0x04, T0), // FIFO[0]: 16 bytes (4 stereo samples)
+        ori(T1, ZERO, 0x2010),
+        sw(T1, 0x00, T0),
+        ori(T1, ZERO, 16),
+        sw(T1, 0x04, T0), // FIFO[1]: 16 bytes (4 stereo samples)
+        // Read AI_DRAM_ADDR, AI_CONTROL, AI_DACRATE, AI_BITRATE -> all mirror active AI_LEN (16).
+        lw(S0, 0x00, T0),
+        lw(S1, 0x08, T0),
+        lw(S2, 0x10, T0),
+        lw(S3, 0x14, T0),
+        // Change AI_DACRATE mid-stream to 15 (period 16).
+        ori(T1, ZERO, 15),
+        sw(T1, 0x10, T0),
+        // Short synthetic VI frame so step_frame finishes after both buffers drain.
+        lui(T2, 0xA440),
+        ori(T1, ZERO, 16),
+        sw(T1, 0x18, T2),
+        ori(T1, ZERO, 63),
+        sw(T1, 0x1C, T2),
+        lui(T1, 0x0002),
+        ori(T1, T1, 0x000C),
+        sw(T1, 0x28, T2),
+        beq(ZERO, ZERO, -1),
+        0,
+    ];
+    let mut bytes = cart_image(&code);
+    let expected_pcm: [i16; 16] = [
+        11, -11, 22, -22, 33, -33, 44, -44, 55, -55, 66, -66, 77, -77, 88, -88,
+    ];
+    for (i, &s) in expected_pcm.iter().enumerate() {
+        bytes[0x2000 + i * 2..0x2000 + i * 2 + 2].copy_from_slice(&s.to_be_bytes());
+    }
+    let mut m = cartridge::load(&bytes, 4).unwrap();
+    // Run through the 4 mirrored register reads + mid-stream rate change (19 steps), checkpoint mid-FIFO.
+    for _ in 0..19 {
+        m.step().unwrap();
+    }
+    assert_eq!(m.cpu().gpr[S0 as usize], 16);
+    assert_eq!(m.cpu().gpr[S1 as usize], 16);
+    assert_eq!(m.cpu().gpr[S2 as usize], 16);
+    assert_eq!(m.cpu().gpr[S3 as usize], 16);
+    let mut cp = vec![0u8; m.checkpoint_size()];
+    m.write_checkpoint(&mut cp).unwrap();
+    let mut resumed = cartridge::load(&bytes, 4).unwrap();
+    resumed.restore_checkpoint(&cp).unwrap();
+    m.step_frame_fast(Pad::default(), 50_000).unwrap();
+    resumed.step_frame_fast(Pad::default(), 50_000).unwrap();
+    assert_eq!(m.digest(), resumed.digest());
+    assert_eq!(m.audio_pcm(), &expected_pcm);
+    assert_eq!(m.audio_rate(), ai::NTSC_VI_CLOCK / 16);
+}

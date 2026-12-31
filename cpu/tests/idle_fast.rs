@@ -1342,3 +1342,479 @@ fn rsp_delay_slot_guaranteed_quiet_steps_matches_single_stepping() {
     assert_eq!(rsp_fast, rsp_slow);
     assert_eq!(mi_f, mi_s);
 }
+
+#[test]
+fn libultra_cache_and_compare_counter_loops_fold_bit_exact() {
+    use longcouch_64::cartridge;
+
+    let cache_op = |base: u32, op_code: u32, off: i16| -> u32 {
+        (47 << 26) | (base << 21) | (op_code << 16) | (off as u16 as u32)
+    };
+    let sltu_op = |rd: u32, rs: u32, rt: u32| -> u32 { (rs << 21) | (rt << 16) | (rd << 11) | 43 };
+    let slt_op = |rd: u32, rs: u32, rt: u32| -> u32 { (rs << 21) | (rt << 16) | (rd << 11) | 42 };
+    let slti_op = |rt: u32, rs: u32, imm: i16| -> u32 {
+        (10 << 26) | (rs << 21) | (rt << 16) | (imm as u16 as u32)
+    };
+    let beql_op = |rs: u32, rt: u32, off: i16| -> u32 {
+        (20 << 26) | (rs << 21) | (rt << 16) | (off as u16 as u32)
+    };
+
+    let make_cart = |body: &[u32]| -> Vec<u8> {
+        let mut c = vec![
+            lui(T0, 0xA440),
+            ori(T1, ZERO, 0x0302),
+            sw(T1, 0x00, T0),
+            lui(T1, 0x0010),
+            sw(T1, 0x04, T0),
+            ori(T1, ZERO, 320),
+            sw(T1, 0x08, T0),
+            ori(T1, ZERO, 0x0200),
+            sw(T1, 0x0C, T0),
+            ori(T1, ZERO, 0x020D),
+            sw(T1, 0x18, T0),
+            ori(T1, ZERO, 60),
+            sw(T1, 0x1C, T0),
+            ori(T1, ZERO, 320),
+            sw(T1, 0x24, T0),
+            ori(T1, ZERO, 0x01E0),
+            sw(T1, 0x28, T0),
+            ori(T1, ZERO, 0x0400),
+            sw(T1, 0x30, T0),
+            sw(T1, 0x34, T0),
+        ];
+        c.extend_from_slice(body);
+        c.extend([addiu(S7, S7, 1), beq(ZERO, ZERO, -1), 0]);
+        let mut rom = vec![0u8; 0x1000 + (1 << 20)];
+        rom[..4].copy_from_slice(&0x8037_1240u32.to_be_bytes());
+        rom[8..12].copy_from_slice(&0x8000_1000u32.to_be_bytes());
+        for (i, w) in c.iter().enumerate() {
+            rom[0x1000 + i * 4..0x1000 + i * 4 + 4].copy_from_slice(&w.to_be_bytes());
+        }
+        rom
+    };
+
+    // 1. Exact libultra osWritebackDCacheAll pattern in KSEG0 (0x8000_0000..0x8000_2000, +16)
+    let kseg0_cache = [
+        lui(T0, 0x8000),
+        lui(T1, 0x8000),
+        ori(T1, T1, 0x2000),
+        cache_op(T0, 1, 0),
+        sltu_op(AT, T0, T1),
+        bne(AT, ZERO, -3),
+        addiu(T0, T0, 16),
+    ];
+    // 2. KUSEG unsigned wrap boundary: 0x7FFF_F800 -> crosses 0x8000_0000!
+    let kuseg_wrap = [
+        lui(T0, 0x7FFF),
+        ori(T0, T0, 0xF800),
+        lui(T1, 0x8000),
+        ori(T1, T1, 0x0400),
+        cache_op(T0, 0x19, 0),
+        sltu_op(AT, T0, T1),
+        bne(AT, ZERO, -3),
+        addiu(T0, T0, 16),
+    ];
+    // 3. KSEG1 wrap past 0xFFFF_FFFF -> 0x0000_0000 with SLTU + BNEL!
+    let kseg1_wrap = [
+        lui(T0, 0xFFFF),
+        ori(T0, T0, 0xF800),
+        lui(T1, 0xFFFF),
+        ori(T1, T1, 0xFFF0),
+        cache_op(T0, 1, 0),
+        sltu_op(AT, T0, T1),
+        bne_likely(AT, ZERO, -3),
+        addiu(T0, T0, 16),
+    ];
+    // 4. Signed countdown: ADDIU before SLT, BEQL (v >= lim, negative delta)
+    let signed_down = [
+        ori(T0, ZERO, 400),
+        ori(T1, ZERO, 12),
+        addiu(T0, T0, -7),
+        slt_op(AT, T0, T1),
+        beql_op(AT, ZERO, -3),
+        0,
+    ];
+    // 5. SLTI immediate upper bound with positive delta (+3)
+    let slti_up = [
+        addiu(T0, ZERO, -300),
+        slti_op(AT, T0, 300),
+        bne(AT, ZERO, -2),
+        addiu(T0, T0, 3),
+    ];
+    // 6. Unsigned <= (SLTU lim, r + BEQ) in KSEG0 with positive delta (+32, osInvalICache)
+    let icache_le = [
+        lui(T0, 0x8001),
+        lui(T1, 0x8001),
+        ori(T1, T1, 0x3FE0),
+        cache_op(T0, 0x10, 0),
+        sltu_op(AT, T1, T0),
+        beq(AT, ZERO, -3),
+        addiu(T0, T0, 32),
+    ];
+
+    for (name, prog) in [
+        ("kseg0_cache", &kseg0_cache[..]),
+        ("kuseg_wrap", &kuseg_wrap[..]),
+        ("kseg1_wrap", &kseg1_wrap[..]),
+        ("signed_down", &signed_down[..]),
+        ("slti_up", &slti_up[..]),
+        ("icache_le", &icache_le[..]),
+    ] {
+        let rom = make_cart(prog);
+        let mut fast = cartridge::load(&rom, 4).unwrap();
+        let mut slow = cartridge::load(&rom, 4).unwrap();
+        // Run frame 0 with tight partial steps AND full frame to test boundary exactness.
+        let rf = fast.step_frame_fast(Pad::default(), 200_000).unwrap();
+        let rs = slow.step_frame(Pad::default(), 200_000).unwrap();
+        assert_eq!(rf, rs, "{name} frame 0 steps");
+        assert_identical(&slow, &fast, &format!("{name} frame 0"));
+        assert_eq!(fast.cpu().gpr[S7 as usize], 1, "{name} did not exit loop");
+        assert!(
+            fast.frame_profile().idle_steps > 200,
+            "{name} expected idle folding, got {}",
+            fast.frame_profile().idle_steps
+        );
+    }
+}
+
+#[test]
+fn branching_polling_mfc0_count_and_status_loops_fold_bit_exact() {
+    use longcouch_64::cartridge;
+
+    let sltu_op = |rd: u32, rs: u32, rt: u32| -> u32 { (rs << 21) | (rt << 16) | (rd << 11) | 43 };
+    let lbu_op = |rt: u32, off: i16, rs: u32| -> u32 {
+        (36 << 26) | (rs << 21) | (rt << 16) | (off as u16 as u32)
+    };
+    let make_cart = |body: &[u32]| -> Vec<u8> {
+        let mut c = vec![
+            lui(T0, 0xA440),
+            ori(T1, ZERO, 0x0302),
+            sw(T1, 0x00, T0),
+            lui(T1, 0x0010),
+            sw(T1, 0x04, T0),
+            ori(T1, ZERO, 320),
+            sw(T1, 0x08, T0),
+            ori(T1, ZERO, 0x0200),
+            sw(T1, 0x0C, T0),
+            ori(T1, ZERO, 0x020D),
+            sw(T1, 0x18, T0),
+            ori(T1, ZERO, 120),
+            sw(T1, 0x1C, T0),
+            ori(T1, ZERO, 320),
+            sw(T1, 0x24, T0),
+            ori(T1, ZERO, 0x01E0),
+            sw(T1, 0x28, T0),
+            ori(T1, ZERO, 0x0400),
+            sw(T1, 0x30, T0),
+            sw(T1, 0x34, T0),
+        ];
+        c.extend_from_slice(body);
+        c.extend([addiu(S7, S7, 1), beq(ZERO, ZERO, -1), 0]);
+        let mut rom = vec![0u8; 0x1000 + (1 << 20)];
+        rom[..4].copy_from_slice(&0x8037_1240u32.to_be_bytes());
+        rom[8..12].copy_from_slice(&0x8000_1000u32.to_be_bytes());
+        for (i, w) in c.iter().enumerate() {
+            rom[0x1000 + i * 4..0x1000 + i * 4 + 4].copy_from_slice(&w.to_be_bytes());
+        }
+        rom
+    };
+
+    // 1. Multi-flag forward-branching polling loop (16 words, 12 dynamic steps skipping 2 JALs).
+    let branching_poll = [
+        lui(S0, 0x8002),
+        sw(ZERO, 0, S0),
+        ori(S1, ZERO, 1),
+        sw(S1, 4, S0),
+        // Loop start (16 words -> back_bytes = 60):
+        lw(A0, 0, S0),
+        beq(A0, ZERO, 3), // taken -> skips JAL
+        NOP,
+        jal(0x8000_1000),
+        NOP,
+        lbu_op(V0, 7, S0), // reads 1
+        bne(V0, ZERO, 3),  // taken -> skips JAL
+        NOP,
+        jal(0x8000_1000),
+        NOP,
+        lw(V0, 0, S0),
+        beq(V0, ZERO, -12),
+        NOP,
+    ];
+
+    // 2. Cartridge `osGetCount()` delta poll: `while ((COUNT - start) < 4000) {}`
+    let count_delta_poll = [
+        ori(S2, ZERO, 4000),
+        mfc0(S1, COUNT),
+        mfc0(T0, COUNT),
+        subu(T1, T0, S1),
+        sltu_op(AT, T1, S2),
+        bne(AT, ZERO, -4),
+        NOP,
+    ];
+
+    // 3. Cartridge `MFC0 COUNT` crossing 0x7FFF_FFFF -> 0x8000_0000 sign half-interval!
+    let count_half_wrap = [
+        lui(T0, 0x7FFF),
+        ori(T0, T0, 0xFC00),
+        mtc0(T0, COUNT),
+        ori(S2, ZERO, 3000),
+        mfc0(S1, COUNT),
+        mfc0(T0, COUNT),
+        subu(T1, T0, S1),
+        sltu_op(AT, T1, S2),
+        bne(AT, ZERO, -4),
+        NOP,
+    ];
+
+    // 4. Balanced `osSetIntMask()` (`MFC0 STATUS` -> mask -> `MTC0 STATUS` -> restore) poll.
+    let status_balanced_poll = [
+        lui(T0, 0x2400),
+        ori(T0, T0, 0xFF01),
+        mtc0(T0, STATUS),
+        lui(S0, 0x8002),
+        sw(ZERO, 0, S0),
+        // Loop: save STATUS, mask IE, load flag, restore STATUS, branch back
+        mfc0(T1, STATUS),
+        addiu(T2, ZERO, -2), // 0xFFFF_FFFE
+        and(T2, T1, T2),
+        mtc0(T2, STATUS),
+        lw(T3, 0, S0),
+        mtc0(T1, STATUS),
+        beq(T3, ZERO, -7),
+        NOP,
+    ];
+
+    for (name, prog, expect_exit) in [
+        ("branching_poll", &branching_poll[..], false),
+        ("count_delta_poll", &count_delta_poll[..], true),
+        ("count_half_wrap", &count_half_wrap[..], true),
+        ("status_balanced_poll", &status_balanced_poll[..], false),
+    ] {
+        let rom = make_cart(prog);
+        let mut fast = cartridge::load(&rom, 4).unwrap();
+        let mut slow = cartridge::load(&rom, 4).unwrap();
+        for f in 0..3 {
+            let rf = fast.step_frame_fast(Pad::default(), 200_000).unwrap();
+            let rs = slow.step_frame(Pad::default(), 200_000).unwrap();
+            assert_eq!(rf, rs, "{name} frame {f} steps");
+            assert_identical(&slow, &fast, &format!("{name} frame {f}"));
+        }
+        if expect_exit {
+            assert_eq!(fast.cpu().gpr[S7 as usize], 1, "{name} did not exit loop");
+        }
+        assert!(
+            fast.frame_profile().idle_steps > 500,
+            "{name} expected idle folding, got {}",
+            fast.frame_profile().idle_steps
+        );
+    }
+}
+
+#[test]
+fn os_get_count_leaf_callee_polling_folds_bit_exact() {
+    use longcouch_64::cartridge;
+
+    let sltu_op = |rd: u32, rs: u32, rt: u32| -> u32 { (rs << 21) | (rt << 16) | (rd << 11) | 43 };
+    let slt_op = |rd: u32, rs: u32, rt: u32| -> u32 { (rs << 21) | (rt << 16) | (rd << 11) | 42 };
+    const JR_RA: u32 = 0x03E0_0008;
+    const ENTRY: u32 = 0x8000_1000;
+    const CALLEE_3W: u32 = 0x8000_1400; // mfc0 $v0, COUNT; jr $ra; nop
+    const CALLEE_2W: u32 = 0x8000_1420; // jr $ra; mfc0 $v0, COUNT
+    const CALLEE_BAD: u32 = 0x8000_1440; // mfc0 $v0, COUNT; jr $ra; addiu $t7, $t7, 1 (impure!)
+    const HANDLER: u32 = 0x8000_0180;
+
+    let build_rom = |body: &[u32], install_timer_irq: bool| -> Vec<u8> {
+        let mut c = vec![
+            lui(T0, 0xA440),
+            ori(T1, ZERO, 0x0302),
+            sw(T1, 0x00, T0),
+            lui(T1, 0x0010),
+            sw(T1, 0x04, T0),
+            ori(T1, ZERO, 320),
+            sw(T1, 0x08, T0),
+            ori(T1, ZERO, 0x0200),
+            sw(T1, 0x0C, T0),
+            ori(T1, ZERO, 0x020D),
+            sw(T1, 0x18, T0),
+            ori(T1, ZERO, 120),
+            sw(T1, 0x1C, T0),
+            ori(T1, ZERO, 320),
+            sw(T1, 0x24, T0),
+            ori(T1, ZERO, 0x01E0),
+            sw(T1, 0x28, T0),
+            ori(T1, ZERO, 0x0400),
+            sw(T1, 0x30, T0),
+            sw(T1, 0x34, T0),
+        ];
+        if install_timer_irq {
+            // Install minimal timer handler at 0x8000_0180 that bumps S6 and moves COMPARE far away.
+            let handler_words = [
+                addiu(S6, S6, 1),
+                mfc0(K0, COMPARE),
+                lui(K1, 0x0010),
+                addu(K0, K0, K1),
+                mtc0(K0, COMPARE),
+                ERET,
+            ];
+            c.push(lui(T8, 0x8000));
+            for (idx, &w) in handler_words.iter().enumerate() {
+                c.push(lui(T9, (w >> 16) as u16));
+                c.push(ori(T9, T9, w as u16));
+                c.push(sw(T9, (HANDLER - 0x8000_0000) as i16 + (idx as i16) * 4, T8));
+            }
+        }
+        c.extend_from_slice(body);
+        c.extend([addiu(S7, S7, 1), beq(ZERO, ZERO, -1), NOP]);
+
+        let mut rom = vec![0u8; 0x1000 + (1 << 20)];
+        rom[..4].copy_from_slice(&0x8037_1240u32.to_be_bytes());
+        rom[8..12].copy_from_slice(&ENTRY.to_be_bytes());
+        let put = |rom: &mut [u8], addr: u32, words: &[u32]| {
+            let base = 0x1000 + (addr - ENTRY) as usize;
+            for (i, &w) in words.iter().enumerate() {
+                rom[base + i * 4..base + i * 4 + 4].copy_from_slice(&w.to_be_bytes());
+            }
+        };
+        put(&mut rom, ENTRY, &c);
+        put(&mut rom, CALLEE_3W, &[mfc0(V0, COUNT), JR_RA, NOP]);
+        put(&mut rom, CALLEE_2W, &[JR_RA, mfc0(V0, COUNT)]);
+        put(&mut rom, CALLEE_BAD, &[mfc0(V0, COUNT), JR_RA, addiu(T7, T7, 1)]);
+        rom
+    };
+
+    // 1. Canonical 3-word LibUltra `osGetCount` (`mfc0 v0, COUNT; jr ra; nop`), delta < 4000.
+    let prog_3w = [
+        ori(S2, ZERO, 4000),
+        jal(CALLEE_3W),
+        NOP,
+        or(S1, V0, ZERO),
+        // Loop (6 caller words + 3 callee steps = 9 steps/iter):
+        jal(CALLEE_3W),
+        NOP,
+        subu(V0, V0, S1), // clobbers V0 in place (common GCC/IDO output)
+        sltu_op(AT, V0, S2),
+        bne(AT, ZERO, -5),
+        NOP,
+    ];
+
+    // 2. Scheduled 2-word `osGetCount` (`jr ra; mfc0 v0, COUNT`), sltu clobbers V0 too.
+    let prog_2w = [
+        ori(S2, ZERO, 3500),
+        jal(CALLEE_2W),
+        NOP,
+        or(S1, V0, ZERO),
+        jal(CALLEE_2W),
+        NOP,
+        subu(V0, V0, S1),
+        sltu_op(V0, V0, S2),
+        bne(V0, ZERO, -5),
+        NOP,
+    ];
+
+    // 3. Direct signed `BLTZ` wait loop: `while ((s32)(osGetCount() - target) < 0) {}`
+    let prog_bltz = [
+        jal(CALLEE_3W),
+        NOP,
+        addiu(S1, V0, 2700),
+        jal(CALLEE_3W),
+        NOP,
+        subu(T0, V0, S1),
+        bltz(T0, -4),
+        NOP,
+    ];
+
+    // 4. Signed `SLT` wait loop crossing 0x7FFF_FFFF -> 0x8000_0000 and u32::MAX -> 0 wrap!
+    let prog_wrap = [
+        lui(T0, 0xFFFF),
+        ori(T0, T0, 0xF800),
+        mtc0(T0, COUNT),
+        ori(S2, ZERO, 5000),
+        jal(CALLEE_2W),
+        NOP,
+        or(S1, V0, ZERO),
+        jal(CALLEE_2W),
+        NOP,
+        subu(T1, V0, S1),
+        slt_op(AT, T1, S2),
+        bne(AT, ZERO, -5),
+        NOP,
+    ];
+
+    // 5. COP0 COMPARE interrupt fires mid-spin -> must wake up at exact cycle, run handler, finish spin!
+    let prog_timer_irq = [
+        mfc0(T0, COUNT),
+        addiu(T0, T0, 1200),
+        mtc0(T0, COMPARE),
+        ori(T0, ZERO, (IP_TIMER | IE) as u16),
+        mtc0(T0, STATUS),
+        ori(S2, ZERO, 4500),
+        jal(CALLEE_3W),
+        NOP,
+        or(S1, V0, ZERO),
+        jal(CALLEE_3W),
+        NOP,
+        subu(T1, V0, S1),
+        sltu_op(AT, T1, S2),
+        bne(AT, ZERO, -5),
+        NOP,
+    ];
+
+    // 6. Negative test: callee with impure delay slot (`addiu t7, t7, 1`) must NOT fold, still bit-exact!
+    let prog_bad_callee = [
+        ori(S2, ZERO, 600),
+        jal(CALLEE_3W),
+        NOP,
+        or(S1, V0, ZERO),
+        jal(CALLEE_BAD),
+        NOP,
+        subu(T1, V0, S1),
+        sltu_op(AT, T1, S2),
+        bne(AT, ZERO, -5),
+        NOP,
+    ];
+
+    for (name, prog, irq, expect_fold) in [
+        ("osGetCount_3w", &prog_3w[..], false, true),
+        ("osGetCount_2w", &prog_2w[..], false, true),
+        ("osGetCount_bltz", &prog_bltz[..], false, true),
+        ("osGetCount_wrap", &prog_wrap[..], false, true),
+        ("osGetCount_timer_irq", &prog_timer_irq[..], true, true),
+        ("osGetCount_impure_reject", &prog_bad_callee[..], false, false),
+    ] {
+        let rom = build_rom(prog, irq);
+        // Test across tight partial budgets AND full frame budgets to verify wakeup at every boundary.
+        for budget in [17u64, 53, 500, 200_000] {
+            let mut fast = cartridge::load(&rom, 4).unwrap();
+            let mut slow = cartridge::load(&rom, 4).unwrap();
+            let frames = if budget < 1000 { 1 } else { 2 };
+            for f in 0..frames {
+                let rf = fast.step_frame_fast(Pad::default(), budget);
+                let rs = slow.step_frame(Pad::default(), budget);
+                assert_eq!(rf, rs, "{name} budget={budget} frame {f} result");
+                assert_identical(&slow, &fast, &format!("{name} budget={budget} frame {f}"));
+            }
+            if budget == 200_000 {
+                assert_eq!(fast.cpu().gpr[S7 as usize], 1, "{name} did not exit spin loop");
+                if irq {
+                    assert_eq!(fast.cpu().gpr[S6 as usize], 1, "{name} timer IRQ did not fire");
+                }
+                if !expect_fold {
+                    assert!(
+                        fast.cpu().gpr[T7 as usize] > 50,
+                        "{name} impure callee side effect missing"
+                    );
+                }
+            }
+        }
+        if expect_fold {
+            // Confirm folding actually happens DURING the spin loop (before the trailing `b .; nop`).
+            let mut fast = cartridge::load(&rom, 4).unwrap();
+            let _ = fast.step_frame_fast(Pad::default(), 2_000);
+            assert!(
+                fast.frame_profile().idle_steps > 800,
+                "{name} expected osGetCount spin to fold, got idle_steps={}",
+                fast.frame_profile().idle_steps
+            );
+        }
+    }
+}

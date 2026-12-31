@@ -434,37 +434,51 @@ fn upload_rgba32_quads(src: &[u8], dst_lo: &mut [u16], dst_hi: &mut [u16], flip:
             while qi + 2 <= qwords {
                 let v0 = v128_load(sp.add(qi * 16).cast::<v128>());
                 let v1 = v128_load(sp.add((qi + 1) * 16).cast::<v128>());
-                let p0 = i8x16_shuffle::<5, 4, 1, 0, 13, 12, 9, 8, 7, 6, 3, 2, 15, 14, 11, 10>(v0, v0);
-                let p1 = i8x16_shuffle::<5, 4, 1, 0, 13, 12, 9, 8, 7, 6, 3, 2, 15, 14, 11, 10>(v1, v1);
-                let lo = i64x2_shuffle::<0, 2>(p0, p1);
-                let hi = i64x2_shuffle::<1, 3>(p0, p1);
+                // Native REV16 + UZP1/UZP2 + REV32 (zero TBL shuffles / .rodata masks).
+                let sw0 = i8x16_shuffle::<1, 0, 3, 2, 5, 4, 7, 6, 9, 8, 11, 10, 13, 12, 15, 14>(v0, v0);
+                let sw1 = i8x16_shuffle::<1, 0, 3, 2, 5, 4, 7, 6, 9, 8, 11, 10, 13, 12, 15, 14>(v1, v1);
+                let even = i16x8_shuffle::<0, 2, 4, 6, 8, 10, 12, 14>(sw0, sw1);
+                let odd = i16x8_shuffle::<1, 3, 5, 7, 9, 11, 13, 15>(sw0, sw1);
+                let lo = i16x8_shuffle::<1, 0, 3, 2, 5, 4, 7, 6>(even, even);
+                let hi = i16x8_shuffle::<1, 0, 3, 2, 5, 4, 7, 6>(odd, odd);
                 v128_store(dlo.add(qi * 4).cast::<v128>(), lo);
                 v128_store(dhi.add(qi * 4).cast::<v128>(), hi);
                 qi += 2;
             }
             if qi < qwords {
                 let v = v128_load(sp.add(qi * 16).cast::<v128>());
-                let p = i8x16_shuffle::<5, 4, 1, 0, 13, 12, 9, 8, 7, 6, 3, 2, 15, 14, 11, 10>(v, v);
-                v128_store64_lane::<0>(p, dlo.add(qi * 4).cast::<u64>());
-                v128_store64_lane::<1>(p, dhi.add(qi * 4).cast::<u64>());
+                let sw = i8x16_shuffle::<1, 0, 3, 2, 5, 4, 7, 6, 9, 8, 11, 10, 13, 12, 15, 14>(v, v);
+                let even = i16x8_shuffle::<0, 2, 4, 6, 8, 10, 12, 14>(sw, sw);
+                let odd = i16x8_shuffle::<1, 3, 5, 7, 9, 11, 13, 15>(sw, sw);
+                let lo = i16x8_shuffle::<1, 0, 3, 2, 5, 4, 7, 6>(even, even);
+                let hi = i16x8_shuffle::<1, 0, 3, 2, 5, 4, 7, 6>(odd, odd);
+                v128_store64_lane::<0>(lo, dlo.add(qi * 4).cast::<u64>());
+                v128_store64_lane::<0>(hi, dhi.add(qi * 4).cast::<u64>());
             }
         } else {
             while qi + 2 <= qwords {
                 let v0 = v128_load(sp.add(qi * 16).cast::<v128>());
                 let v1 = v128_load(sp.add((qi + 1) * 16).cast::<v128>());
-                let p0 = i8x16_shuffle::<13, 12, 9, 8, 5, 4, 1, 0, 15, 14, 11, 10, 7, 6, 3, 2>(v0, v0);
-                let p1 = i8x16_shuffle::<13, 12, 9, 8, 5, 4, 1, 0, 15, 14, 11, 10, 7, 6, 3, 2>(v1, v1);
-                let lo = i64x2_shuffle::<0, 2>(p0, p1);
-                let hi = i64x2_shuffle::<1, 3>(p0, p1);
+                // Native REV16 + UZP1/UZP2 + REV64 (zero TBL shuffles / .rodata masks).
+                let sw0 = i8x16_shuffle::<1, 0, 3, 2, 5, 4, 7, 6, 9, 8, 11, 10, 13, 12, 15, 14>(v0, v0);
+                let sw1 = i8x16_shuffle::<1, 0, 3, 2, 5, 4, 7, 6, 9, 8, 11, 10, 13, 12, 15, 14>(v1, v1);
+                let even = i16x8_shuffle::<0, 2, 4, 6, 8, 10, 12, 14>(sw0, sw1);
+                let odd = i16x8_shuffle::<1, 3, 5, 7, 9, 11, 13, 15>(sw0, sw1);
+                let lo = i16x8_shuffle::<3, 2, 1, 0, 7, 6, 5, 4>(even, even);
+                let hi = i16x8_shuffle::<3, 2, 1, 0, 7, 6, 5, 4>(odd, odd);
                 v128_store(dlo.add(qi * 4).cast::<v128>(), lo);
                 v128_store(dhi.add(qi * 4).cast::<v128>(), hi);
                 qi += 2;
             }
             if qi < qwords {
                 let v = v128_load(sp.add(qi * 16).cast::<v128>());
-                let p = i8x16_shuffle::<13, 12, 9, 8, 5, 4, 1, 0, 15, 14, 11, 10, 7, 6, 3, 2>(v, v);
-                v128_store64_lane::<0>(p, dlo.add(qi * 4).cast::<u64>());
-                v128_store64_lane::<1>(p, dhi.add(qi * 4).cast::<u64>());
+                let sw = i8x16_shuffle::<1, 0, 3, 2, 5, 4, 7, 6, 9, 8, 11, 10, 13, 12, 15, 14>(v, v);
+                let even = i16x8_shuffle::<0, 2, 4, 6, 8, 10, 12, 14>(sw, sw);
+                let odd = i16x8_shuffle::<1, 3, 5, 7, 9, 11, 13, 15>(sw, sw);
+                let lo = i16x8_shuffle::<3, 2, 1, 0, 7, 6, 5, 4>(even, even);
+                let hi = i16x8_shuffle::<3, 2, 1, 0, 7, 6, 5, 4>(odd, odd);
+                v128_store64_lane::<0>(lo, dlo.add(qi * 4).cast::<u64>());
+                v128_store64_lane::<0>(hi, dhi.add(qi * 4).cast::<u64>());
             }
         }
     }
@@ -500,10 +514,14 @@ fn upload_tlut_simd(src: &[u8], dst: &mut [u16]) {
     for i in 0..octs {
         unsafe {
             let v = v128_load(sp.add(i * 16).cast::<v128>());
-            let out0 = i8x16_shuffle::<1, 0, 1, 0, 1, 0, 1, 0, 3, 2, 3, 2, 3, 2, 3, 2>(v, v);
-            let out1 = i8x16_shuffle::<5, 4, 5, 4, 5, 4, 5, 4, 7, 6, 7, 6, 7, 6, 7, 6>(v, v);
-            let out2 = i8x16_shuffle::<9, 8, 9, 8, 9, 8, 9, 8, 11, 10, 11, 10, 11, 10, 11, 10>(v, v);
-            let out3 = i8x16_shuffle::<13, 12, 13, 12, 13, 12, 13, 12, 15, 14, 15, 14, 15, 14, 15, 14>(v, v);
+            // Native REV16 + ZIP1/ZIP2 (zero TBL shuffles / .rodata masks).
+            let sw = i8x16_shuffle::<1, 0, 3, 2, 5, 4, 7, 6, 9, 8, 11, 10, 13, 12, 15, 14>(v, v);
+            let dup_lo = i16x8_shuffle::<0, 0, 1, 1, 2, 2, 3, 3>(sw, sw);
+            let dup_hi = i16x8_shuffle::<4, 4, 5, 5, 6, 6, 7, 7>(sw, sw);
+            let out0 = i32x4_shuffle::<0, 0, 1, 1>(dup_lo, dup_lo);
+            let out1 = i32x4_shuffle::<2, 2, 3, 3>(dup_lo, dup_lo);
+            let out2 = i32x4_shuffle::<0, 0, 1, 1>(dup_hi, dup_hi);
+            let out3 = i32x4_shuffle::<2, 2, 3, 3>(dup_hi, dup_hi);
             let d = dp.add(i * 32);
             v128_store(d.cast::<v128>(), out0);
             v128_store(d.add(8).cast::<v128>(), out1);
@@ -533,15 +551,33 @@ fn upload_tile_2d_16(
     qwords: usize,
     height: usize,
 ) {
-    for y in 0..height {
+    let row_bytes = qwords * 8;
+    let row_words = qwords * 4;
+    let mut y = 0usize;
+    while y + 2 <= height {
+        let lu0 = base_u + y * vram_row_bytes;
+        let row0 = off_u + y * stride_u;
+        let lu1 = lu0 + vram_row_bytes;
+        let row1 = row0 + stride_u;
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        {
+            upload_qwords_tile_simd(&ram[lu0..lu0 + row_bytes], &mut tm[row0..row0 + row_words], false);
+            upload_qwords_tile_simd(&ram[lu1..lu1 + row_bytes], &mut tm[row1..row1 + row_words], true);
+        }
+        #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+        {
+            upload_qwords_tile_scalar(&ram[lu0..lu0 + row_bytes], &mut tm[row0..row0 + row_words], false);
+            upload_qwords_tile_scalar(&ram[lu1..lu1 + row_bytes], &mut tm[row1..row1 + row_words], true);
+        }
+        y += 2;
+    }
+    if y < height {
         let lu = base_u + y * vram_row_bytes;
         let row_u = off_u + y * stride_u;
-        let src = &ram[lu..lu + qwords * 8];
-        let dst = &mut tm[row_u..row_u + qwords * 4];
         #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-        upload_qwords_tile_simd(src, dst, (y & 1) != 0);
+        upload_qwords_tile_simd(&ram[lu..lu + row_bytes], &mut tm[row_u..row_u + row_words], false);
         #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-        upload_qwords_tile_scalar(src, dst, (y & 1) != 0);
+        upload_qwords_tile_scalar(&ram[lu..lu + row_bytes], &mut tm[row_u..row_u + row_words], false);
     }
 }
 
@@ -558,14 +594,34 @@ fn upload_tile_2d_32(
 ) {
     let row_bytes = width_u * 4;
     let (tm_lo, tm_hi) = tm.split_at_mut(1024);
-    for y in 0..height {
+    let mut y = 0usize;
+    while y + 2 <= height {
+        let lu0 = base_u + y * vram_row_bytes;
+        let row0 = off_u + y * stride_u;
+        upload_rgba32_quads(
+            &ram[lu0..lu0 + row_bytes],
+            &mut tm_lo[row0..row0 + width_u],
+            &mut tm_hi[row0..row0 + width_u],
+            false,
+        );
+        let lu1 = lu0 + vram_row_bytes;
+        let row1 = row0 + stride_u;
+        upload_rgba32_quads(
+            &ram[lu1..lu1 + row_bytes],
+            &mut tm_lo[row1..row1 + width_u],
+            &mut tm_hi[row1..row1 + width_u],
+            true,
+        );
+        y += 2;
+    }
+    if y < height {
         let lu = base_u + y * vram_row_bytes;
         let row_u = off_u + y * stride_u;
         upload_rgba32_quads(
             &ram[lu..lu + row_bytes],
             &mut tm_lo[row_u..row_u + width_u],
             &mut tm_hi[row_u..row_u + width_u],
-            (y & 1) != 0,
+            false,
         );
     }
 }
@@ -950,9 +1006,13 @@ impl Vram<'_> {
         let a = if len.is_power_of_two() { a & (len - 1) } else { a % len };
         u32::from(self.ram[a])
     }
+    #[cold]
+    #[inline(never)]
     fn w16(&self, a: i32) -> u32 {
         self.b(a) << 8 | self.b(a + 1)
     }
+    #[cold]
+    #[inline(never)]
     fn w32(&self, a: i32) -> u32 {
         self.b(a) << 24 | self.b(a + 1) << 16 | self.b(a + 2) << 8 | self.b(a + 3)
     }
@@ -964,6 +1024,8 @@ fn div_t(offset: i32, div: i32) -> i32 {
 }
 
 /// tmem_update.comp `update_tmem_32`: 32-bit and YUV loads, split over lower and upper TMEM.
+#[cold]
+#[inline(never)]
 fn update_32(info: &Upload, vram: &Vram, tmem16_index: i32, upper: bool, yuv: bool) -> Option<u32> {
     let off = (info.tmem_offset & 0x7ff) >> 1;
     let stride = info.tmem_stride_words;
@@ -1085,6 +1147,8 @@ fn update_32(info: &Upload, vram: &Vram, tmem16_index: i32, upper: bool, yuv: bo
 }
 
 /// tmem_update.comp `update_tmem_16`.
+#[cold]
+#[inline(never)]
 fn update_16(info: &Upload, vram: &Vram, tmem16_index: i32) -> Option<u32> {
     let off = (info.tmem_offset & 0xfff) >> 1;
     let stride = info.tmem_stride_words;
@@ -1167,6 +1231,8 @@ fn update_16(info: &Upload, vram: &Vram, tmem16_index: i32) -> Option<u32> {
 }
 
 /// tmem_update.comp `update_tmem_lut`.
+#[cold]
+#[inline(never)]
 fn update_lut(info: &Upload, vram: &Vram, tmem16_index: i32) -> Option<u32> {
     let off = (info.tmem_offset & 0xfff) >> 1;
     let pixel_offset = (tmem16_index - off) & 0x7ff;

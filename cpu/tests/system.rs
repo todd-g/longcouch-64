@@ -622,3 +622,38 @@ fn c_abi_for_system_machines() {
         }
     }
 }
+
+#[test]
+fn cop0_count_wraps_to_zero_compare_and_status_masks_reserved_bits() {
+    // 1) Writing COUNT = 0xFFFF_FFFF with COMPARE = 0 fires IP_TIMER on the next Count tick
+    //    (32-bit wraparound 0xFFFF_FFFF -> 0x0000_0000).
+    // 2) Writing COUNT equal to COMPARE does not spuriously fire IP_TIMER immediately.
+    // 3) Writing reserved/read-only Status bits (19, 21/TS, 23) masks them to 0 while keeping
+    //    valid writable bits.
+    let main = [
+        mtc0(ZERO, COMPARE),             // step 1: Compare = 0
+        addiu(T0, ZERO, -1),             // step 2: T0 = 0xFFFF_FFFF (Count ticks to 1)
+        mtc0(T0, COUNT),                 // step 3: Count = 0xFFFF_FFFF
+        NOP,                             // step 4: Count wraps 0xFFFF_FFFF -> 0 == Compare -> IP7!
+        mtc0(ZERO, COMPARE),             // step 5: clears IP7
+        mtc0(ZERO, COUNT),               // step 6: ticks Count to 1, then sets Count = 0 (== Compare, must NOT raise IP7)
+        lui(T1, 0x00AA),                 // step 7: bits 23, 21, 19, 17 set
+        mtc0(T1, STATUS),                // step 8: masks out bits 23, 21, 19 -> leaves bit 17 (0x0002_0000)
+        mfc0(S0, STATUS),                // step 9
+    ];
+    let mut m = system(&[], &main);
+    steps(&mut m, 4);
+    assert_eq!(cop0(&m).count, 0);
+    assert_eq!(cop0(&m).cause & IP_TIMER, IP_TIMER);
+    steps(&mut m, 2);
+    assert_eq!(cop0(&m).count, 0);
+    assert_eq!(cop0(&m).cause & IP_TIMER, 0);
+    steps(&mut m, 3);
+    assert_eq!(reg(&m, S0), 0x0002_0000);
+    // Checkpoint round-trip validates the masked Status register cleanly.
+    let mut cp = vec![0u8; m.checkpoint_size()];
+    m.write_checkpoint(&mut cp).unwrap();
+    let mut restored = system(&[], &main);
+    restored.restore_checkpoint(&cp).unwrap();
+    assert_eq!(restored.digest(), m.digest());
+}

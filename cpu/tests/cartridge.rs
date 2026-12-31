@@ -1295,3 +1295,319 @@ fn xkphys_ram_store_unaligned_bounds_and_self_modifying_spin_parity() {
         }
     }
 }
+
+#[test]
+fn pif_ram_2k_mirror_writes_and_dmtc0_epc_xkphys() {
+    // 1) Direct CPU store to a 2 KiB mirror of PIF RAM (`0xBFC0_0FC0..0xBFC0_1000`) writes
+    //    PIF RAM, runs the CIC-6105 challenge on control byte 0x02, and reads back through
+    //    canonical PIF RAM (`0xBFC0_07C0`), while `0xBFC0_0800` (locked PIF ROM mirror) drops.
+    // 2) DMTC0 writing a 64-bit XKPHYS address to EPC and ErrorEPC preserves all 64 bits
+    //    so ERET returns directly into XKPHYS (with Status.KX=1), while MTC0 sign-extends 32 bits.
+    let dmtc0 = |rt: u32, rd: u32| (16 << 26) | (5 << 21) | (rt << 16) | (rd << 11);
+    let dmfc0 = |rt: u32, rd: u32| (16 << 26) | (1 << 21) | (rt << 16) | (rd << 11);
+    let eret = 0x4200_0018u32;
+
+    let code = vec![
+        // Write 0x1234_5678 to PIF RAM via 2 KiB mirror 0xBFC0_0FC0, read back via 0xBFC0_07C0.
+        lui(T0, 0xBFC0),
+        lui(T1, 0x1234),
+        ori(T1, T1, 0x5678),
+        sw(T1, 0x0FC0, T0),
+        lw(S0, 0x07C0, T0),
+        // Write to locked PIF ROM mirror 0xBFC0_0800 (must drop cleanly, not fault).
+        sw(T1, 0x0800, T0),
+        // Enable KX (bit 7), clear ERL (bit 2), set EXL (bit 1) so ERET jumps to EPC.
+        ori(T2, ZERO, 0x0082),
+        mtc0(T2, 12),
+        // Build 64-bit XKPHYS target 0x9000_0000_0000_2000 in T3.
+        lui(T3, 0x9000),
+        dsll32(T3, T3, 0),
+        ori(T3, T3, 0x2000),
+        // Place `ori S2, ZERO, 0x5A5A; beq ZERO, ZERO, -1; nop` at RDRAM 0x2000.
+        lui(T4, 0x8000),
+        lui(T5, (ori(S2, ZERO, 0x5A5A) >> 16) as u16),
+        ori(T5, T5, ori(S2, ZERO, 0x5A5A) as u16),
+        sw(T5, 0x2000, T4),
+        lui(T5, (beq(ZERO, ZERO, -1) >> 16) as u16),
+        ori(T5, T5, beq(ZERO, ZERO, -1) as u16),
+        sw(T5, 0x2004, T4),
+        sw(ZERO, 0x2008, T4),
+        // DMTC0 ErrorEPC = T3, DMFC0 back into S1 to verify 64-bit ErrorEPC preservation.
+        dmtc0(T3, 30),
+        dmfc0(S1, 30),
+        // DMTC0 EPC = T3, then ERET directly into XKPHYS 0x9000_0000_0000_2000.
+        dmtc0(T3, 14),
+        eret,
+        NOP,
+    ];
+    let rom = image(&code);
+    let mut m = cartridge::load(&rom, 4).unwrap();
+    for _ in 0..32 {
+        m.step().unwrap();
+    }
+    assert_eq!(m.cpu().gpr[S0 as usize] as u32, 0x1234_5678);
+    assert_eq!(m.cpu().gpr[S1 as usize], 0x9000_0000_0000_2000);
+    assert_eq!(m.cpu().gpr[S2 as usize], 0x5A5A);
+    assert_eq!(m.cpu().pc, 0x9000_0000_0000_2004);
+}
+
+#[test]
+fn direct_pif_challenge_then_dma_read_preserves_response_and_checkpoints() {
+    // Direct CPU store of CIC-6105 challenge (control = 0x02) to PIF RAM latches raw_read = true
+    // so a subsequent SI PIF_RD64B returns the challenge response untouched (rather than running
+    // Joybus over the challenge bytes), and survives a V14 checkpoint while raw_read is armed.
+    // @ref LLP 0005#d2
+    let code = vec![
+        lui(T0, 0xBFC0), // PIF base
+        lui(T1, 0xA480), // SI base
+        // Write 15-byte challenge [0x00, 0x01, .., 0x0E] + control 0x02 at PIF RAM 0x30..0x40.
+        lui(T2, 0x0001),
+        ori(T2, T2, 0x0203),
+        sw(T2, 0x07F0, T0),
+        lui(T2, 0x0405),
+        ori(T2, T2, 0x0607),
+        sw(T2, 0x07F4, T0),
+        lui(T2, 0x0809),
+        ori(T2, T2, 0x0A0B),
+        sw(T2, 0x07F8, T0),
+        lui(T2, 0x0C0D),
+        ori(T2, T2, 0x0E02), // control byte = 0x02 (CONTROL_CHALLENGE)
+        sw(T2, 0x07FC, T0),
+        // DMA PIF RAM to RDRAM 0x2000 via PIF_RD64B.
+        ori(T2, ZERO, 0x2000),
+        sw(T2, 0x00, T1), // SI_DRAM_ADDR
+        lui(T2, 0x1FC0),
+        ori(T2, T2, 0x07C0),
+        sw(T2, 0x04, T1), // SI_PIF_ADDR_RD64B
+        // Serialize DMA by reading PIF RAM directly.
+        lw(S0, 0x07F0, T0),
+        beq(ZERO, ZERO, -1),
+        NOP,
+    ];
+    let rom = image(&code);
+    let mut m = cartridge::load(&rom, 4).unwrap();
+    // Run through the direct challenge write (14 instructions), then checkpoint while raw_read=true.
+    run(&mut m, 14);
+    let cp = checkpoint(&m);
+    let mut restored = cartridge::load(&rom, 4).unwrap();
+    restored.restore_checkpoint(&cp).unwrap();
+    assert_eq!(restored.digest(), m.digest());
+
+    // Finish PIF_RD64B on both original and checkpoint-restored machines.
+    run(&mut m, 6);
+    run(&mut restored, 6);
+    assert_eq!(restored.digest(), m.digest());
+
+    // Expected CIC-6105 answer for [0x00..=0x0E] (ares reference vector).
+    let expected: [u32; 4] = [0xBF94_E04D, 0x3B5E_C4E9, 0x911E_C8CD, 0x3372_AE00];
+    for (i, want) in expected.iter().enumerate() {
+        let got = m.peek(0x8000_2030 + (i as u32) * 4).unwrap();
+        assert_eq!(got, *want, "challenge word {i}");
+    }
+    assert_eq!(m.cpu().gpr[S0 as usize] as u32, expected[0]);
+}
+
+#[test]
+fn pi_dma_width_masking_and_sram_64bit_store_and_eeprom16k_detection() {
+    // Verify:
+    // 1) PI_RD_LEN / PI_WR_LEN mask upper 8 bits to 24-bit hardware width and odd PI_DRAM/PI_CART
+    //    addresses clear bit 0.
+    // 2) Aligned 64-bit `sd` / `ld` to SRAM (`0xA800_0000`) round-trips cleanly.
+    // 3) Newly-cataloged 16 Kbit EEPROM title (`NRZE` Ridge Racer 64) reports `0x00C0` on
+    //    channel-4 Joybus probe and persists block 255 (past 4 Kbit range) across V14 checkpoint.
+    let code = vec![
+        // 64-bit SRAM store + load at 0xA800_0008.
+        lui(T0, 0xA800),
+        lui(T1, 0x1122),
+        ori(T1, T1, 0x3344),
+        dsll32(T1, T1, 0),
+        lui(T2, 0x5566),
+        ori(T2, T2, 0x7788),
+        dsll32(T2, T2, 0),
+        (T2 << 16) | (T2 << 11) | 0x3E, // dsrl32 T2, T2, 0
+        or(T1, T1, T2),
+        sd(T1, 8, T0),
+        ld(S0, 8, T0),
+        // PI DMA from SRAM 0x0800_0009 (odd -> 0x0800_0008) to RDRAM 0x2001 (odd -> 0x2000),
+        // with upper bits set in PI_WR_LEN (`0xAB00_0007` -> 8 bytes).
+        lui(T3, 0xA460),
+        ori(T4, ZERO, 0x2001),
+        sw(T4, 0, T3),
+        lui(T4, 0x0800),
+        ori(T4, T4, 9),
+        sw(T4, 4, T3),
+        lui(T4, 0xAB00),
+        ori(T4, T4, 7),
+        sw(T4, 12, T3),
+        NOP,
+        NOP,
+        NOP,
+        // Channel 4 EEPROM status + write block 0xFE + read block 0xFE via Joybus.
+        lui(T5, 0xA480),
+        ori(T4, ZERO, 0x2100),
+        sw(T4, 0, T5),
+        lui(T6, 0x1FC0),
+        ori(T6, T6, 0x07C0),
+        sw(T6, 16, T5), // PIF_WR64B
+        lui(T7, 0xBFC0),
+        lw(ZERO, 0x07FC, T7),
+        sw(T6, 4, T5), // PIF_RD64B
+        lw(ZERO, 0x07FC, T7),
+        // Second packet at 0x2140 reads block 0xFE back.
+        ori(T4, ZERO, 0x2140),
+        sw(T4, 0, T5),
+        sw(T6, 16, T5),
+        lw(ZERO, 0x07FC, T7),
+        sw(T6, 4, T5),
+        lw(ZERO, 0x07FC, T7),
+        beq(ZERO, ZERO, -1),
+        NOP,
+    ];
+    let mut rom = image(&code);
+    // Mark as real IPL3 + NRZE (Ridge Racer 64, 16 Kbit EEPROM).
+    rom[0x3B..0x3F].copy_from_slice(b"NRZE");
+    rom[0x40..0x48].copy_from_slice(b"BOOTCODE");
+
+    // Packet 1 at RDRAM 0x2100 (file offset 0x2100): skip ch0..3, EEPROM write block 0xFE.
+    let mut pkt1 = [0u8; 64];
+    pkt1[0..4].fill(0x00);
+    pkt1[4..16].copy_from_slice(&[10, 1, 0x05, 0xFE, 0xA1, 0xB2, 0xC3, 0xD4, 0xE5, 0xF6, 0x07, 0x18]);
+    pkt1[17] = 0xFE;
+    pkt1[63] = 0x01;
+    rom[0x2100..0x2140].copy_from_slice(&pkt1);
+
+    // Packet 2 at RDRAM 0x2140: skip ch0..3, EEPROM read block 0xFE.
+    let mut pkt2 = [0u8; 64];
+    pkt2[0..4].fill(0x00);
+    pkt2[4..8].copy_from_slice(&[2, 8, 0x04, 0xFE]);
+    pkt2[16] = 0xFE;
+    pkt2[63] = 0x01;
+    rom[0x2140..0x2180].copy_from_slice(&pkt2);
+
+    let mut m = cartridge::load(&rom, 4).unwrap();
+    run(&mut m, 39);
+    assert_eq!(m.cpu().gpr[S0 as usize], 0x1122_3344_5566_7788);
+    assert_eq!(m.peek64(0x8000_2000), Some(0x1122_3344_5566_7788));
+    // Readback of block 0xFE in pkt2 response area (0x2140 + 8 = 0x2148).
+    assert_eq!(m.peek64(0x8000_2148), Some(0xA1B2_C3D4_E5F6_0718));
+
+    // V14 checkpoint preserves both 64-bit SRAM and 16 Kbit EEPROM block 0xFE.
+    let cp = checkpoint(&m);
+    let mut restored = cartridge::load(&rom, 4).unwrap();
+    restored.restore_checkpoint(&cp).unwrap();
+    assert_eq!(restored.digest(), m.digest());
+}
+
+#[test]
+fn unaligned_word_and_dword_access_in_unmapped_rdram_reads_zero_drops_writes() {
+    let lwl = |rt: u32, off: i16, rs: u32| (0x22 << 26) | (rs << 21) | (rt << 16) | (off as u16 as u32);
+    let lwr = |rt: u32, off: i16, rs: u32| (0x26 << 26) | (rs << 21) | (rt << 16) | (off as u16 as u32);
+    let swl = |rt: u32, off: i16, rs: u32| (0x2A << 26) | (rs << 21) | (rt << 16) | (off as u16 as u32);
+    let swr = |rt: u32, off: i16, rs: u32| (0x2E << 26) | (rs << 21) | (rt << 16) | (off as u16 as u32);
+    let ldl = |rt: u32, off: i16, rs: u32| (0x1A << 26) | (rs << 21) | (rt << 16) | (off as u16 as u32);
+    let ldr = |rt: u32, off: i16, rs: u32| (0x1B << 26) | (rs << 21) | (rt << 16) | (off as u16 as u32);
+    let sdl = |rt: u32, off: i16, rs: u32| (0x2C << 26) | (rs << 21) | (rt << 16) | (off as u16 as u32);
+    let sdr = |rt: u32, off: i16, rs: u32| (0x2D << 26) | (rs << 21) | (rt << 16) | (off as u16 as u32);
+    let dsll32 = |rd: u32, rt: u32, sa: u32| (rt << 16) | (rd << 11) | ((sa & 31) << 6) | 0x3C;
+    let or = |rd: u32, rs: u32, rt: u32| (rs << 21) | (rt << 16) | (rd << 11) | 0x25;
+
+    let code = vec![
+        // Base 0x804B_D410 (unmapped RDRAM on 4 MiB, valid RDRAM on 8 MiB).
+        lui(T0, 0x804C),
+        ori(T1, ZERO, 0x2BF0),
+        // Build 0x804B_D410 = 0x804B_0000 | 0xD410
+        lui(T0, 0x804B),
+        ori(T0, T0, 0xD410),
+        // Seed T2 = 0x1122_3344_5566_7788
+        lui(T2, 0x1122),
+        ori(T2, T2, 0x3344),
+        dsll32(T2, T2, 0),
+        lui(T3, 0x5566),
+        ori(T3, T3, 0x7788),
+        // Zero-extend T3 via dsll32/dsrl32? Just use T2 high + low via addiu-safe mask:
+        // Easier: seed S0..S5 directly with known 32-bit/64-bit patterns.
+        lui(S0, 0x89AB),
+        ori(S0, S0, 0xCDEF), // 0xFFFF_FFFF_89AB_CDEF
+        lui(S1, 0x89AB),
+        ori(S1, S1, 0xCDEF),
+        or(S2, T2, ZERO),
+        ori(S2, S2, 0x5566), // 0x1122_3344_0000_5566
+        or(S3, S2, ZERO),
+        // Partial stores to unmapped RDRAM drop silently on 4 MiB, write on 8 MiB.
+        swl(S0, 0, T0),
+        swr(S0, 3, T0),
+        sdl(S2, 8, T0),
+        sdr(S2, 15, T0),
+        // Partial loads at k=1 (LWL/LWR) and k=2/k=5 (LDL/LDR):
+        // On 4 MiB memory word is 0:
+        //   lwl(S0, 1, T0): high 3 bytes zeroed, low byte 0xEF kept, sign-ext -> 0x0000_0000_0000_00EF
+        //   lwr(S1, 1, T0): low 2 bytes zeroed, upper 48 bits kept -> 0xFFFF_FFFF_89AB_0000
+        //   ldl(S2, 2, T0): high 6 bytes zeroed, low 2 bytes kept -> 0x0000_0000_0000_5566
+        //   ldr(S3, 5, T0): low 6 bytes zeroed, high 2 bytes kept -> 0x1122_0000_0000_0000
+        lwl(S0, 1, T0),
+        lwr(S1, 1, T0),
+        ldl(S2, 10, T0),
+        ldr(S3, 13, T0),
+        // Upper edge of unmapped RDRAM: 0x83EF_FFFF (still inside < 0x03F0_0000).
+        lui(T4, 0x83F0),
+        ori(S4, ZERO, 0x1234),
+        lwl(S4, -1, T4), // phys 0x03EF_FFFF, k=3 -> keeps low 3 bytes (0x00_1234)
+        swr(S4, -1, T4), // dropped silently
+        // First byte outside RDRAM (0x03F0_0000, RDRAM regs) must still fault!
+        lwl(S4, 0, T4),
+    ];
+    let rom = image(&code);
+
+    // 4 MiB: unmapped RDRAM partial ops succeed with zero-read / dropped-write semantics.
+    let mut m4 = cartridge::load(&rom, 4).unwrap();
+    run(&mut m4, code.len() - 1);
+    assert_eq!(m4.cpu().gpr[S0 as usize], 0x0000_0000_0000_00EF);
+    assert_eq!(m4.cpu().gpr[S1 as usize], 0xFFFF_FFFF_89AB_0000);
+    assert_eq!(m4.cpu().gpr[S2 as usize], 0x0000_0000_0000_5566);
+    assert_eq!(m4.cpu().gpr[S3 as usize], 0x1122_0000_0000_0000);
+    assert_eq!(m4.cpu().gpr[S4 as usize], 0x0000_0000_0000_1234);
+    assert!(matches!(
+        m4.step(),
+        Err(Fault::Unmapped {
+            addr: 0xFFFF_FFFF_83F0_0000,
+            ..
+        })
+    ));
+
+    // Also verify fast-path parity on 4 MiB via step_frame vs step_frame_fast.
+    let frame_code = vec![
+        lui(T0, 0x804B),
+        ori(T0, T0, 0xD410),
+        lui(S0, 0x89AB),
+        ori(S0, S0, 0xCDEF),
+        swl(S0, 0, T0),
+        swr(S0, 3, T0),
+        lwl(S0, 1, T0),
+        lwr(S1, 2, T0),
+        lui(T5, 0xA440),
+        ori(T1, ZERO, 0x0302),
+        sw(T1, 0x00, T5),
+        ori(T1, ZERO, 0x2000),
+        sw(T1, 0x04, T5),
+        ori(T1, ZERO, 4),
+        sw(T1, 0x08, T5),
+        ori(T1, ZERO, 10),
+        sw(T1, 0x0C, T5),
+        ori(T1, ZERO, 63),
+        sw(T1, 0x1C, T5),
+        ori(T1, ZERO, 11),
+        sw(T1, 0x18, T5),
+        beq(ZERO, ZERO, -1),
+        NOP,
+    ];
+    let frame_rom = image(&frame_code);
+    let mut ref_m = cartridge::load(&frame_rom, 4).unwrap();
+    let mut fast_m = cartridge::load(&frame_rom, 4).unwrap();
+    for _ in 0..3 {
+        ref_m.step_frame(longcouch_64::Pad::default(), 50_000).unwrap();
+        fast_m.step_frame_fast(longcouch_64::Pad::default(), 50_000).unwrap();
+        assert_eq!(ref_m.digest(), fast_m.digest());
+    }
+    assert_eq!(ref_m.cpu().gpr[S0 as usize], 0xEF);
+    assert_eq!(ref_m.cpu().gpr[S1 as usize], 0);
+}

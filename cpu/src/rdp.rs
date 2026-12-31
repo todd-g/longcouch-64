@@ -47,7 +47,7 @@ fn zero_tmem() -> &'static Arc<[u16; 2048]> {
     ZERO.get_or_init(|| Arc::new([0u16; 2048]))
 }
 
-#[inline]
+#[inline(never)]
 fn all_ff(slice: &[u8]) -> bool {
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     {
@@ -478,15 +478,46 @@ impl Hidden {
     }
 }
 
-#[inline]
+#[inline(never)]
 fn all_threes(slice: &[u8]) -> bool {
-    let mut chunks = slice.chunks_exact(8);
-    for c in &mut chunks {
-        if u64::from_ne_bytes(c.try_into().unwrap()) != 0x0303_0303_0303_0303 {
-            return false;
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        use core::arch::wasm32::*;
+        let p3 = u8x16_splat(3);
+        let (chunks, rem) = slice.as_chunks::<64>();
+        for c in chunks {
+            let p = c.as_ptr();
+            // SAFETY: `c` is 64 contiguous readable bytes; Wasm `v128.load` accepts any alignment.
+            unsafe {
+                let d0 = v128_xor(v128_load(p.cast::<v128>()), p3);
+                let d1 = v128_xor(v128_load(p.add(16).cast::<v128>()), p3);
+                let d2 = v128_xor(v128_load(p.add(32).cast::<v128>()), p3);
+                let d3 = v128_xor(v128_load(p.add(48).cast::<v128>()), p3);
+                if v128_any_true(v128_or(v128_or(d0, d1), v128_or(d2, d3))) {
+                    return false;
+                }
+            }
         }
+        let (chunks16, tail) = rem.as_chunks::<16>();
+        for c in chunks16 {
+            unsafe {
+                if v128_any_true(v128_xor(v128_load(c.as_ptr().cast::<v128>()), p3)) {
+                    return false;
+                }
+            }
+        }
+        tail.iter().all(|&b| b == 3)
     }
-    chunks.remainder().iter().all(|&b| b == 3)
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    {
+        let mut chunks = slice.chunks_exact(8);
+        for c in &mut chunks {
+            if u64::from_ne_bytes(c.try_into().unwrap()) != 0x0303_0303_0303_0303 {
+                return false;
+            }
+        }
+        chunks.remainder().iter().all(|&b| b == 3)
+    }
 }
 
 impl PartialEq for Hidden {
@@ -511,7 +542,9 @@ pub(crate) struct RdpScratch {
     span: Option<Box<raster::SpanScratch>>,
     pub(crate) ctx_cache: Option<Box<raster::CtxCache>>,
     cmd_buf: Vec<u8>,
-    /// Scanline-band partitioning for parallel `RdpWorker` (`<= 1` = full screen).
+    /// Scanline-band partitioning for parallel `RdpWorker`:
+    /// `0` = Host single-threaded (no strip tracking), `1` = 1-worker full-screen with strip tracking,
+    /// `> 1` = interleaved 8-row scanline bands with strip tracking.
     pub(crate) band_workers: u32,
     pub(crate) band_index: u32,
     /// Bitmasks of 8-row strips touched by a parallel `RdpWorker` since the last sync.
@@ -810,6 +843,92 @@ impl RdpState {
         Ok(out)
     }
 
+    /// Apply a pure 1-word register-setting RDP command (`0x2a..=0x2f`, `0x32`, `0x35`,
+    /// `0x37..=0x3c`, `0x3e`, `0x3f`). Returns the corresponding `RdpHostQueue::dirty_regs`
+    /// bit index (`0..=28`) if any field changed (`29` for `0x3f`), or `-1` if unchanged.
+    #[inline(never)]
+    pub(super) fn apply_reg_word(&mut self, op: u8, word: u64) -> i32 {
+        let w1 = word as u32;
+        match op {
+            0x2a => if self.key_gb != word { self.key_gb = word; self.scratch.invalidate_ctx(); 26 } else { -1 },
+            0x2b => if self.key_r != word { self.key_r = word; self.scratch.invalidate_ctx(); 27 } else { -1 },
+            0x2c => if self.convert != word { self.convert = word; self.scratch.invalidate_ctx(); 25 } else { -1 },
+            0x2d => if self.scissor != word {
+                if (self.scissor ^ word) & (1 << 25) != 0 {
+                    self.scratch.invalidate_ctx();
+                }
+                self.scissor = word;
+                18
+            } else {
+                -1
+            },
+            0x2e => if self.prim_depth != w1 { self.prim_depth = w1; self.scratch.invalidate_ctx(); 24 } else { -1 },
+            0x2f => if self.other_modes != word { self.other_modes = word; self.scratch.invalidate_ctx(); 16 } else { -1 },
+            0x32 => {
+                let w0 = (word >> 32) as u32;
+                let tile = ((w1 >> 24) & 7) as usize;
+                let sz = sizes_of(w0, w1);
+                if self.tile_sizes[tile] != sz {
+                    self.tile_sizes[tile] = sz;
+                    self.scratch.invalidate_tile(tile);
+                    8 + tile as i32
+                } else {
+                    -1
+                }
+            }
+            0x35 => {
+                let tile = ((w1 >> 24) & 7) as usize;
+                if self.tiles[tile] != word {
+                    self.tiles[tile] = word;
+                    self.scratch.invalidate_tile(tile);
+                    tile as i32
+                } else {
+                    -1
+                }
+            }
+            0x37 => if self.fill != w1 { self.fill = w1; self.scratch.invalidate_ctx(); 23 } else { -1 },
+            0x38 => if self.fog != w1 { self.fog = w1; self.scratch.invalidate_ctx(); 21 } else { -1 },
+            0x39 => if self.blend != w1 { self.blend = w1; self.scratch.invalidate_ctx(); 22 } else { -1 },
+            0x3a => if self.prim != word { self.prim = word; self.scratch.invalidate_ctx(); 19 } else { -1 },
+            0x3b => if self.env != w1 { self.env = w1; self.scratch.invalidate_ctx(); 20 } else { -1 },
+            0x3c => if self.combine != word { self.combine = word; self.scratch.invalidate_ctx(); 17 } else { -1 },
+            0x3e => {
+                let m = w1 & 0x00ff_ffff;
+                if self.mask_image != m {
+                    self.mask_image = m;
+                    self.scratch.invalidate_ctx();
+                    28
+                } else {
+                    -1
+                }
+            }
+            0x3f => if self.color_image != word { self.color_image = word; self.scratch.invalidate_ctx(); 29 } else { -1 },
+            _ => -1,
+        }
+    }
+
+    #[inline(never)]
+    pub(super) fn state_regs_array(&self) -> [u64; 29] {
+        let mut dst = [0u64; 29];
+        dst[0] = self.other_modes;
+        dst[1] = self.combine;
+        dst[2] = self.scissor;
+        dst[3] = self.prim;
+        dst[4] = (u64::from(self.env) << 32) | u64::from(self.fog);
+        dst[5] = (u64::from(self.blend) << 32) | u64::from(self.fill);
+        dst[6] = (u64::from(self.prim_depth) << 32) | u64::from(self.mask_image);
+        dst[7] = self.convert;
+        dst[8] = self.key_gb;
+        dst[9] = self.key_r;
+        dst[10] = self.tex_image;
+        dst[11] = self.color_image;
+        dst[12..20].copy_from_slice(&self.tiles);
+        dst[20..28].copy_from_slice(&self.tile_sizes);
+        dst[28] = u64::from(self.prims);
+        dst
+    }
+
+    #[inline]
     pub(in crate::rdp) fn execute(
         &mut self,
         ram: &mut [u8],
@@ -833,18 +952,13 @@ impl RdpState {
                 raster::texture_rectangle(self, ram, [w0, w1, w2, w3], op == 0x25, &mut out.dirty, scratch)?;
             }
             0x29 => out.sync_full = true,
-            0x2a => if self.key_gb != cmd[0] { self.key_gb = cmd[0]; self.scratch.invalidate_ctx(); },
-            0x2b => if self.key_r != cmd[0] { self.key_r = cmd[0]; self.scratch.invalidate_ctx(); },
-            0x2c => if self.convert != cmd[0] { self.convert = cmd[0]; self.scratch.invalidate_ctx(); },
-            0x2d => {
-                if (self.scissor ^ cmd[0]) & (1 << 25) != 0 {
-                    self.scratch.invalidate_ctx();
+            0x35 => {
+                let tile = ((w1 >> 24) & 7) as usize;
+                if self.tiles[tile] != cmd[0] {
+                    self.tiles[tile] = cmd[0];
+                    self.scratch.invalidate_tile(tile);
                 }
-                self.scissor = cmd[0];
             }
-            0x2e => if self.prim_depth != w1 { self.prim_depth = w1; self.scratch.invalidate_ctx(); },
-            0x2f => if self.other_modes != cmd[0] { self.other_modes = cmd[0]; self.scratch.invalidate_ctx(); },
-            0x30 => tmem::load(self, ram, tmem::Mode::Tlut, w0, w1)?,
             0x32 => {
                 let tile = ((w1 >> 24) & 7) as usize;
                 let sz = sizes_of(w0, w1);
@@ -853,31 +967,14 @@ impl RdpState {
                     self.scratch.invalidate_tile(tile);
                 }
             }
+            0x2a..=0x2f | 0x37..=0x3c | 0x3e | 0x3f => {
+                self.apply_reg_word(op, cmd[0]);
+            }
+            0x30 => tmem::load(self, ram, tmem::Mode::Tlut, w0, w1)?,
             0x33 => tmem::load(self, ram, tmem::Mode::Block, w0, w1)?,
             0x34 => tmem::load(self, ram, tmem::Mode::Tile, w0, w1)?,
-            0x35 => {
-                let tile = ((w1 >> 24) & 7) as usize;
-                if self.tiles[tile] != cmd[0] {
-                    self.tiles[tile] = cmd[0];
-                    self.scratch.invalidate_tile(tile);
-                }
-            }
             0x36 => raster::fill_rectangle(self, ram, w0, w1, &mut out.dirty, scratch)?,
-            0x37 => if self.fill != w1 { self.fill = w1; self.scratch.invalidate_ctx(); },
-            0x38 => if self.fog != w1 { self.fog = w1; self.scratch.invalidate_ctx(); },
-            0x39 => if self.blend != w1 { self.blend = w1; self.scratch.invalidate_ctx(); },
-            0x3a => if self.prim != cmd[0] { self.prim = cmd[0]; self.scratch.invalidate_ctx(); },
-            0x3b => if self.env != w1 { self.env = w1; self.scratch.invalidate_ctx(); },
-            0x3c => if self.combine != cmd[0] { self.combine = cmd[0]; self.scratch.invalidate_ctx(); },
             0x3d => self.tex_image = cmd[0],
-            0x3e => {
-                let m = w1 & 0x00ff_ffff;
-                if self.mask_image != m {
-                    self.mask_image = m;
-                    self.scratch.invalidate_ctx();
-                }
-            }
-            0x3f => if self.color_image != cmd[0] { self.color_image = cmd[0]; self.scratch.invalidate_ctx(); },
             _ => return Err(()),
         }
         Ok(())
@@ -912,22 +1009,9 @@ impl RdpState {
         debug_assert_eq!(out.len(), FIXED_BYTES);
         out[0] = VERSION;
         out[1..8].fill(0);
-        crate::checkpoint::write_be_u64s(
-            &mut out[8..40],
-            &[self.other_modes, self.combine, self.scissor, self.prim],
-        );
-        crate::checkpoint::write_be_u32s(
-            &mut out[40..64],
-            &[self.env, self.fog, self.blend, self.fill, self.prim_depth, self.mask_image],
-        );
-        crate::checkpoint::write_be_u64s(
-            &mut out[64..104],
-            &[self.convert, self.key_gb, self.key_r, self.tex_image, self.color_image],
-        );
-        crate::checkpoint::write_be_u64s(&mut out[104..168], &self.tiles);
-        crate::checkpoint::write_be_u64s(&mut out[168..232], &self.tile_sizes);
-        out[232..236].copy_from_slice(&self.prims.to_be_bytes());
-        out[236..240].fill(0);
+        let mut q = self.state_regs_array();
+        q[28] = u64::from(self.prims) << 32;
+        crate::checkpoint::write_be_u64s(&mut out[8..240], &q);
         crate::checkpoint::write_be_u16s(&mut out[240..FIXED_BYTES], &self.tmem[..]);
     }
 
@@ -937,28 +1021,21 @@ impl RdpState {
         if bytes.len() != STATE_BYTES || bytes[0] != VERSION || bytes[1..8] != [0; 7] || ram_len > crate::EXPANDED_RDRAM_SIZE {
             return None;
         }
-        let u64_at = |at: usize| u64::from_be_bytes(bytes[at..at + 8].try_into().unwrap());
-        let u32_at = |at: usize| u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap());
+        let mut q = [0u64; 29];
+        crate::checkpoint::read_be_u64s(&bytes[8..240], &mut q);
         let mut s = Self::new();
-        s.other_modes = u64_at(8);
-        s.combine = u64_at(16);
-        s.scissor = u64_at(24);
-        s.prim = u64_at(32);
-        s.env = u32_at(40);
-        s.fog = u32_at(44);
-        s.blend = u32_at(48);
-        s.fill = u32_at(52);
-        s.prim_depth = u32_at(56);
-        s.mask_image = u32_at(60);
-        s.convert = u64_at(64);
-        s.key_gb = u64_at(72);
-        s.key_r = u64_at(80);
-        s.tex_image = u64_at(88);
-        s.color_image = u64_at(96);
-        crate::checkpoint::read_be_u64s(&bytes[104..168], &mut s.tiles);
-        crate::checkpoint::read_be_u64s(&bytes[168..232], &mut s.tile_sizes);
-        s.prims = u32_at(232);
-        if u32_at(236) != 0 || s.mask_image >> 24 != 0 || s.tile_sizes.iter().any(|&v| v >> 48 != 0) {
+        [s.other_modes, s.combine, s.scissor, s.prim] = [q[0], q[1], q[2], q[3]];
+        s.env = (q[4] >> 32) as u32;
+        s.fog = q[4] as u32;
+        s.blend = (q[5] >> 32) as u32;
+        s.fill = q[5] as u32;
+        s.prim_depth = (q[6] >> 32) as u32;
+        s.mask_image = q[6] as u32;
+        [s.convert, s.key_gb, s.key_r, s.tex_image, s.color_image] = [q[7], q[8], q[9], q[10], q[11]];
+        s.tiles.copy_from_slice(&q[12..20]);
+        s.tile_sizes.copy_from_slice(&q[20..28]);
+        s.prims = (q[28] >> 32) as u32;
+        if (q[28] as u32) != 0 || s.mask_image >> 24 != 0 || s.tile_sizes.iter().any(|&v| v >> 48 != 0) {
             return None;
         }
         let tmem_bytes = &bytes[240..FIXED_BYTES];
@@ -973,8 +1050,7 @@ impl RdpState {
             return None;
         }
         const PACKED_PAGE: usize = HPAGE / 4;
-        let mut chunks = hidden[..active_bytes].chunks_exact(PACKED_PAGE);
-        for (page, chunk) in (&mut chunks).enumerate() {
+        for (page, chunk) in hidden[..active_bytes].chunks(PACKED_PAGE).enumerate() {
             if !all_ff(chunk) {
                 let dst = s.hidden.page_mut(page);
                 for (k, &p) in chunk.iter().enumerate() {
@@ -985,20 +1061,6 @@ impl RdpState {
                         dst[base + 2] = (p >> 2) & 3;
                         dst[base + 3] = p & 3;
                     }
-                }
-            }
-        }
-        let rem = chunks.remainder();
-        if !rem.is_empty() && !all_ff(rem) {
-            let page = active_bytes / PACKED_PAGE;
-            let dst = s.hidden.page_mut(page);
-            for (k, &p) in rem.iter().enumerate() {
-                if p != 0xff {
-                    let base = k * 4;
-                    dst[base] = (p >> 6) & 3;
-                    dst[base + 1] = (p >> 4) & 3;
-                    dst[base + 2] = (p >> 2) & 3;
-                    dst[base + 3] = p & 3;
                 }
             }
         }
@@ -1021,27 +1083,12 @@ impl RdpState {
     }
 
     /// Allocation-free, 4-lane word-hashed state digest for `Machine::sync_digest`.
+    #[inline(never)]
     pub fn sync_hash_into(&self, mut h: u64) -> u64 {
         use crate::memory_digest::mix64;
-        h = mix64(h, self.other_modes);
-        h = mix64(h, self.combine);
-        h = mix64(h, self.scissor);
-        h = mix64(h, self.prim);
-        h = mix64(h, (u64::from(self.env) << 32) | u64::from(self.fog));
-        h = mix64(h, (u64::from(self.blend) << 32) | u64::from(self.fill));
-        h = mix64(h, (u64::from(self.prim_depth) << 32) | u64::from(self.mask_image));
-        h = mix64(h, self.convert);
-        h = mix64(h, self.key_gb);
-        h = mix64(h, self.key_r);
-        h = mix64(h, self.tex_image);
-        h = mix64(h, self.color_image);
-        for &t in &self.tiles {
-            h = mix64(h, t);
+        for w in self.state_regs_array() {
+            h = mix64(h, w);
         }
-        for &sz in &self.tile_sizes {
-            h = mix64(h, sz);
-        }
-        h = mix64(h, u64::from(self.prims));
         // 4-lane parallel word hash of TMEM (endian-independent).
         let mut h0 = 0x243F_6A88_85A3_08D3u64;
         let mut h1 = 0x1319_8A2E_0370_7344u64;

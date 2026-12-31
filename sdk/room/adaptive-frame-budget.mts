@@ -234,6 +234,16 @@ function round2(v: number): number {
   return Math.round(v * 100) / 100;
 }
 
+const HOLD_DECISIONS: readonly [
+  AdaptiveFrameDecision,
+  AdaptiveFrameDecision,
+  AdaptiveFrameDecision,
+] = [
+  Object.freeze({ tier: 0, previousTier: 0, changed: false, reason: 'hold' }),
+  Object.freeze({ tier: 1, previousTier: 1, changed: false, reason: 'hold' }),
+  Object.freeze({ tier: 2, previousTier: 2, changed: false, reason: 'hold' }),
+];
+
 /**
  * Stateless-per-output adapter helper that converts monotonic `(stepStartMs, stepEndMs)`
  * timestamps and cumulative renderer counters into clean `AdaptiveFrameSample` records.
@@ -710,6 +720,7 @@ export class AdaptiveFrameBudgetGovernor {
   }
 
   private hold(reason: AdaptiveDecisionReason): AdaptiveFrameDecision {
+    if (reason === 'hold') return HOLD_DECISIONS[this.appliedTier];
     return {
       tier: this.appliedTier,
       previousTier: this.appliedTier,

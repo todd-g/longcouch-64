@@ -235,6 +235,11 @@ struct FastTlbCache {
     /// Bit `i` = 1 iff entry `i` has non-zero `entry_hi` or `page_mask` (can match `vpn2 != 0`).
     /// Maintained in O(1) on `tlbwi`/`tlbwr`.
     nonzero_mask: u32,
+    /// Bit `i` = 1 iff entry `i` has `V = 1` on either `entry_lo0` or `entry_lo1`.
+    valid_mask: u32,
+    /// Performance hint (never serialized): true once a mapped TLB translation has succeeded
+    /// while `valid_mask != 0`, routing KSEG0 bursts to `ram_burst_tlb` only for TLB-using games.
+    mapped_used: Cell<bool>,
     /// Bit `i` = 1 iff entry `i` has a non-32-bit-canonical `entry_hi` (falls back to 64-bit compare).
     noncanon32_mask: u32,
     /// Precomputed 32-bit `(mask, key)` tables for 8-wide SIMD128 canonical TLB matching.
@@ -251,6 +256,8 @@ impl FastTlbCache {
             vals: std::array::from_fn(|_| Cell::new(0)),
             burst: BurstTlbRegs::empty(),
             nonzero_mask: 0,
+            valid_mask: 0,
+            mapped_used: Cell::new(false),
             noncanon32_mask: 0,
             mask32: [0xFFFF_E0FF; ENTRIES],
             key32: [0; ENTRIES],
@@ -263,6 +270,11 @@ impl FastTlbCache {
             self.nonzero_mask |= 1u32 << i;
         } else {
             self.nonzero_mask &= !(1u32 << i);
+        }
+        if ((e.entry_lo0 | e.entry_lo1) & LO_V) != 0 {
+            self.valid_mask |= 1u32 << i;
+        } else {
+            self.valid_mask &= !(1u32 << i);
         }
         let canon_hi = ((e.entry_hi as i32 as i64) as u64) & ENTRY_HI_MASK;
         if e.entry_hi == canon_hi {
@@ -280,6 +292,7 @@ impl FastTlbCache {
 
     fn rebuild_nonzero(&mut self, entries: &[TlbEntry; ENTRIES]) {
         self.nonzero_mask = 0;
+        self.valid_mask = 0;
         self.noncanon32_mask = 0;
         for (i, e) in entries.iter().enumerate() {
             self.update_nonzero(i, e);
@@ -360,6 +373,8 @@ impl Clone for FastTlbCache {
     fn clone(&self) -> Self {
         let mut c = Self::new();
         c.nonzero_mask = self.nonzero_mask;
+        c.valid_mask = self.valid_mask;
+        c.mapped_used.set(self.mapped_used.get());
         c.noncanon32_mask = self.noncanon32_mask;
         c.mask32 = self.mask32;
         c.key32 = self.key32;
@@ -599,6 +614,12 @@ impl Tlb {
         };
     }
 
+    /// True if at least one TLB entry is valid (`V = 1`) and mapped translation has been used.
+    #[inline(always)]
+    pub fn has_active_mappings(&self) -> bool {
+        self.fast.valid_mask != 0 && self.fast.mapped_used.get()
+    }
+
     /// Read the cached 4-entry burst TLB page registers (automatically cleared on any TLB mutation).
     #[inline(always)]
     pub fn burst_regs(&self) -> BurstTlbRegs {
@@ -754,6 +775,7 @@ impl Tlb {
         if is_write && dirty_bit == 0 {
             return Err(TlbError::Modified);
         }
+        self.fast.mapped_used.set(true);
         Ok(phys)
     }
 

@@ -221,35 +221,67 @@ pub fn tv_type(rom: &[u8]) -> u32 {
     }
 }
 
-/// Games whose save chip is the 16 Kbit EEPROM, by the header game code
-/// (bytes 0x3C..0x3E). Every other real cartridge gets the 4 Kbit chip.
-const EEPROM_16K: [[u8; 2]; 9] = [
-    *b"B7", // Banjo-Tooie
-    *b"FU", // Conker's Bad Fur Day
-    *b"DO", // Donkey Kong 64
-    *b"EP", // Star Wars Episode I: Racer
-    *b"MX", // Excitebike 64
-    *b"MV", // Mario Party 3
-    *b"M8", // Mario Tennis
-    *b"PD", // Perfect Dark
-    *b"YS", // Yoshi's Story
+/// Commercial cartridges known to use the 16 Kbit EEPROM, by 3-byte header
+/// game ID (`rom[0x3B..0x3E]`, verified against public N64 save databases).
+const EEPROM_16K: [[u8; 3]; 23] = [
+    *b"N3D", // Doraemon 3: Nobita no Machi SOS! (Japan)
+    *b"NB7", // Banjo-Tooie
+    *b"NCW", // Cruis'n World
+    *b"NCZ", // Custom Robo V2 (Japan)
+    *b"ND2", // Doraemon 2: Nobita to Hikari no Shinden (Japan)
+    *b"ND6", // Densha de Go! 64 (Japan)
+    *b"NDO", // Donkey Kong 64
+    *b"NEP", // Star Wars Episode I: Racer
+    *b"NEV", // Neon Genesis Evangelion (Japan)
+    *b"NFU", // Conker's Bad Fur Day
+    *b"NGC", // GT 64: Championship Edition / City-Tour GP
+    *b"NGT", // City-Tour GP: Zen-Nihon GT Senshuken (Japan)
+    *b"NIM", // Ide Yosuke no Mahjong Juku (Japan)
+    *b"NM8", // Mario Tennis
+    *b"NMV", // Mario Party 3
+    *b"NMX", // Excitebike 64
+    *b"NNB", // Kobe Bryant in NBA Courtside
+    *b"NPD", // Perfect Dark
+    *b"NPP", // Parlor! Pro 64: Pachinko Jikki Simulation Game (Japan)
+    *b"NR7", // Robot Poncots 64: 7tsu no Umi no Caramel (Japan)
+    *b"NRZ", // Ridge Racer 64
+    *b"NUB", // PD Ultraman Battle Collection 64 (Japan)
+    *b"NYS", // Yoshi's Story
 ];
 
+/// Detect the Joybus channel-4 EEPROM chip from the ROM header:
+/// - N64brew Advanced Homebrew ROM Header (`rom[0x3C..0x3E] == b"ED"`, nibble `rom[0x3F] >> 4`:
+///   1 = 4 Kbit, 2 = 16 Kbit, other save types = None)
+/// - Known commercial 16 Kbit 3-byte game IDs at `rom[0x3B..0x3E]` and 4-byte region IDs (`ND3J`, `ND4J`)
+/// - Default 4 Kbit EEPROM for other non-FlashRAM real cartridges.
 pub fn eeprom_kind(rom: &[u8]) -> EepromKind {
-    match rom.get(0x3C..0x3E) {
+    if rom.get(0x3C..0x3E) == Some(b"ED") {
+        if let Some(&cfg) = rom.get(0x3F) {
+            return match cfg >> 4 {
+                1 => EepromKind::Eeprom4K,
+                2 => EepromKind::Eeprom16K,
+                _ => EepromKind::None,
+            };
+        }
+    }
+    if matches!(rom.get(0x3B..0x3F), Some(b"ND3J" | b"ND4J")) {
+        return EepromKind::Eeprom16K;
+    }
+    match rom.get(0x3B..0x3E) {
         Some(code) if EEPROM_16K.iter().any(|c| c == code) => EepromKind::Eeprom16K,
         _ => EepromKind::Eeprom4K,
     }
 }
 
 /// The fewest steps a frame of drawing takes, by header game code: 0 (at once) but for the games
-/// here. They divide by the screen refreshes their last frame took and trap on zero, which no
-/// console could draw fast enough to reach, so give them one whole refresh. @ref LLP 0005#d6
+/// here. They rely on a frame of drawing taking at least one vertical refresh (dividing by elapsed
+/// refreshes or tagging per-frame sub-DLs by `vi_count`), which instantaneous `SYNC_FULL` breaks,
+/// so give them one whole refresh. @ref LLP 0005#d6
 fn min_draw_steps(rom: &[u8]) -> u32 {
     match rom.get(0x3C..0x3E) {
-        // Donkey Kong 64. A refresh is 263 lines of 3094 steps, or 313 of 3178 (PAL).
-        Some(b"DO") if tv_type(rom) == 0 => 1_000_000,
-        Some(b"DO") => 820_000,
+        // Donkey Kong 64, Rayman 2. A refresh is 263 lines of 3094 steps, or 313 of 3178 (PAL).
+        Some(b"DO" | b"Y2") if tv_type(rom) == 0 => 1_000_000,
+        Some(b"DO" | b"Y2") => 820_000,
         _ => 0,
     }
 }
@@ -338,7 +370,7 @@ pub fn load(bytes: &[u8], ram_mib: u32) -> Result<Machine, LoadError> {
         state: CartState::default(),
         rsp: Box::new(rsp::Rsp::new()),
         fpu: fpu::Fpu::new(),
-        audio: Box::new(ai::Audio::default()),
+        audio: Box::new(ai::Audio::new(ai::vi_clock_for_tv(tv))),
         tlb: Box::new(tlb::Tlb::new()),
         rdp: Box::new(rdp::RdpState::new()),
         rdp_queue: Box::new(rdp::RdpHostQueue::new()),
@@ -1177,7 +1209,9 @@ impl Cartridge {
             return Some(self.flash.write_cpu(p, size, value));
         }
         if !self.flash.is_present() && (SRAM..SRAM_END).contains(&p) {
-            if !matches!(size, 1 | 2 | 4) || p + size > SRAM_END {
+            if !matches!(size, 1 | 2 | 4 | 8)
+                || p.checked_add(size).is_none_or(|end| end > SRAM_END)
+            {
                 return Some(Err(()));
             }
             let at = (p - SRAM) as usize;
@@ -1302,9 +1336,11 @@ impl Cartridge {
                 }
                 self.state.cart = cart;
             }
-            PI_READ | PI_WRITE if value < 0x100_0000 => {
+            PI_READ | PI_WRITE => {
+                // Hardware PI_RD_LEN / PI_WR_LEN are 24-bit registers (`(value & 0x00FF_FFFF) + 1`).
+                // @ref LLP 0005#d1
                 let (old_len, old_dir) = (self.state.len, self.state.to_cart);
-                self.state.len = value + 1;
+                self.state.len = (value & 0x00FF_FFFF) + 1;
                 self.state.to_cart = p == PI_READ;
                 if !self.state.in_range(ram, self.flash.is_present()) {
                     self.state.len = old_len;
@@ -1789,6 +1825,41 @@ mod tests {
             Some(0x0000_3F3F)
         );
         assert_eq!(eeprom_kind(&real_rom(b"NPDE")), EepromKind::Eeprom16K);
+        assert_eq!(eeprom_kind(&real_rom(b"NCWE")), EepromKind::Eeprom16K);
+        assert_eq!(eeprom_kind(&real_rom(b"NNBE")), EepromKind::Eeprom16K);
+        assert_eq!(eeprom_kind(&real_rom(b"NEVJ")), EepromKind::Eeprom16K);
+        assert_eq!(eeprom_kind(&real_rom(b"NRZE")), EepromKind::Eeprom16K);
+        assert_eq!(eeprom_kind(&real_rom(b"NRZP")), EepromKind::Eeprom16K);
+        assert_eq!(eeprom_kind(&real_rom(b"NCZJ")), EepromKind::Eeprom16K);
+        assert_eq!(eeprom_kind(&real_rom(b"N3DJ")), EepromKind::Eeprom16K);
+        assert_eq!(eeprom_kind(&real_rom(b"NUBJ")), EepromKind::Eeprom16K);
+        assert_eq!(eeprom_kind(&real_rom(b"ND2J")), EepromKind::Eeprom16K);
+        assert_eq!(eeprom_kind(&real_rom(b"ND6J")), EepromKind::Eeprom16K);
+        assert_eq!(eeprom_kind(&real_rom(b"NGCE")), EepromKind::Eeprom16K);
+        assert_eq!(eeprom_kind(&real_rom(b"NGTJ")), EepromKind::Eeprom16K);
+        assert_eq!(eeprom_kind(&real_rom(b"NIMJ")), EepromKind::Eeprom16K);
+        assert_eq!(eeprom_kind(&real_rom(b"NPPJ")), EepromKind::Eeprom16K);
+        assert_eq!(eeprom_kind(&real_rom(b"NR7J")), EepromKind::Eeprom16K);
+        assert_eq!(eeprom_kind(&real_rom(b"ND3J")), EepromKind::Eeprom16K);
+        assert_eq!(eeprom_kind(&real_rom(b"ND4J")), EepromKind::Eeprom16K);
+        // 4 Kbit EEPROM titles must not be misclassified as 16 Kbit.
+        assert_eq!(eeprom_kind(&real_rom(b"NNAE")), EepromKind::Eeprom4K);
+        assert_eq!(eeprom_kind(&real_rom(b"NPGE")), EepromKind::Eeprom4K);
+        assert_eq!(eeprom_kind(&real_rom(b"NYKJ")), EepromKind::Eeprom4K);
+        assert_eq!(eeprom_kind(&real_rom(b"ND3E")), EepromKind::Eeprom4K);
+        assert_eq!(eeprom_kind(&real_rom(b"ND4E")), EepromKind::Eeprom4K);
+        // N64brew Advanced Homebrew ROM Header ("ED" + save nibble at 0x3F).
+        for (cfg, want) in [
+            (0x00u8, EepromKind::None),
+            (0x10u8, EepromKind::Eeprom4K),
+            (0x20u8, EepromKind::Eeprom16K),
+            (0x30u8, EepromKind::None),
+            (0x50u8, EepromKind::None),
+        ] {
+            let mut hb = real_rom(b"NEDE");
+            hb[0x3F] = cfg;
+            assert_eq!(eeprom_kind(&hb), want, "homebrew cfg {cfg:#x}");
+        }
         assert_eq!(tv_type(&real_rom(b"NXXE")), 1);
         assert_eq!(tv_type(&real_rom(b"NXXB")), 2);
     }
@@ -1801,7 +1872,10 @@ mod tests {
         assert_eq!(cart.write_mem(SRAM + 2, 2, 0xBEEF), Some(Ok(())));
         assert_eq!(cart.read(SRAM, 4, &mi), Some(0x0000_BEEF));
         assert_eq!(cart.read(SRAM + 3, 1, &mi), Some(0xEF));
+        assert_eq!(cart.write_mem(SRAM + 8, 8, 0x0123_4567_89AB_CDEF), Some(Ok(())));
+        assert_eq!(cart.read(SRAM + 8, 8, &mi), Some(0x0123_4567_89AB_CDEF));
         assert_eq!(cart.write_mem(SRAM_END - 2, 4, 0), Some(Err(())));
+        assert_eq!(cart.write_mem(SRAM_END - 4, 8, 0), Some(Err(())));
         let past = ROM + cart.rom.len() as u32;
         assert_eq!(
             cart.read(past, 4, &mi),
@@ -1907,6 +1981,26 @@ mod tests {
         );
         assert_eq!((cart.state.remaining, cart.state.len), (0, 0));
         assert!(cart.state.valid(ram.len(), cart.rom.len(), false));
+        // Odd PI_DRAM/PI_CART addresses mask bit 0, and PI_READ/PI_WRITE mask to 24 bits.
+        assert_eq!(
+            write(cart, &mut ram, &mut mi, &dirty, PI_DRAM, 0x0300_2001),
+            Some(Ok(()))
+        );
+        assert_eq!(cart.state.dram, 0x2000);
+        assert_eq!(
+            write(cart, &mut ram, &mut mi, &dirty, PI_CART, SRAM + 0x11),
+            Some(Ok(()))
+        );
+        assert_eq!(cart.state.cart, SRAM + 0x10);
+        assert_eq!(
+            write(cart, &mut ram, &mut mi, &dirty, PI_WRITE, 0xFF00_0003),
+            Some(Ok(()))
+        );
+        assert_eq!(cart.state.len, 4);
+        assert_eq!(
+            write(cart, &mut ram, &mut mi, &dirty, PI_STATUS, 3),
+            Some(Ok(()))
+        );
         // Unmapped cartridge addresses still fault.
         assert_eq!(
             write(cart, &mut ram, &mut mi, &dirty, PI_CART, 0x0000_1000),

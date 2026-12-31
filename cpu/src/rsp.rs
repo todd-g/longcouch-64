@@ -315,12 +315,14 @@ mod simd {
             0 | 1 => {
                 let p_lo4 = i32x4_extmul_low_i16x8(vs, vt);
                 let p_hi4 = i32x4_extmul_high_i16x8(vs, vt);
+                let a_hi = u16x8_shr(alo, 1);
+                let t_lo4 = i32x4_add(p_lo4, u32x4_extend_low_u16x8(a_hi));
+                let t_hi4 = i32x4_add(p_hi4, u32x4_extend_high_u16x8(a_hi));
                 let p_lo = i16x8_shl(pack_lo16(p_lo4, p_hi4), 1);
                 let lo = i16x8_add(alo, p_lo);
-                let c1 = u16x8_lt(lo, alo);
                 (
-                    i32x4_sub(i32x4_add(a_lo4, i32x4_shr(p_lo4, 15)), i32x4_extend_low_i16x8(c1)),
-                    i32x4_sub(i32x4_add(a_hi4, i32x4_shr(p_hi4, 15)), i32x4_extend_high_i16x8(c1)),
+                    i32x4_add(a_lo4, i32x4_shr(t_lo4, 15)),
+                    i32x4_add(a_hi4, i32x4_shr(t_hi4, 15)),
                     lo,
                 )
             }
@@ -338,23 +340,23 @@ mod simd {
             5 => {
                 let p_lo4 = i32x4_mul(i32x4_extend_low_i16x8(vs), u32x4_extend_low_u16x8(vt));
                 let p_hi4 = i32x4_mul(i32x4_extend_high_i16x8(vs), u32x4_extend_high_u16x8(vt));
-                let lo = i16x8_add(alo, pack_lo16(p_lo4, p_hi4));
-                let c1 = u16x8_lt(lo, alo);
+                let t_lo4 = i32x4_add(p_lo4, u32x4_extend_low_u16x8(alo));
+                let t_hi4 = i32x4_add(p_hi4, u32x4_extend_high_u16x8(alo));
                 (
-                    i32x4_sub(i32x4_add(a_lo4, i32x4_shr(p_lo4, 16)), i32x4_extend_low_i16x8(c1)),
-                    i32x4_sub(i32x4_add(a_hi4, i32x4_shr(p_hi4, 16)), i32x4_extend_high_i16x8(c1)),
-                    lo,
+                    i32x4_add(a_lo4, i32x4_shr(t_lo4, 16)),
+                    i32x4_add(a_hi4, i32x4_shr(t_hi4, 16)),
+                    pack_lo16(t_lo4, t_hi4),
                 )
             }
             _ => {
                 let p_lo4 = i32x4_mul(u32x4_extend_low_u16x8(vs), i32x4_extend_low_i16x8(vt));
                 let p_hi4 = i32x4_mul(u32x4_extend_high_u16x8(vs), i32x4_extend_high_i16x8(vt));
-                let lo = i16x8_add(alo, pack_lo16(p_lo4, p_hi4));
-                let c1 = u16x8_lt(lo, alo);
+                let t_lo4 = i32x4_add(p_lo4, u32x4_extend_low_u16x8(alo));
+                let t_hi4 = i32x4_add(p_hi4, u32x4_extend_high_u16x8(alo));
                 (
-                    i32x4_sub(i32x4_add(a_lo4, i32x4_shr(p_lo4, 16)), i32x4_extend_low_i16x8(c1)),
-                    i32x4_sub(i32x4_add(a_hi4, i32x4_shr(p_hi4, 16)), i32x4_extend_high_i16x8(c1)),
-                    lo,
+                    i32x4_add(a_lo4, i32x4_shr(t_lo4, 16)),
+                    i32x4_add(a_hi4, i32x4_shr(t_hi4, 16)),
+                    pack_lo16(t_lo4, t_hi4),
                 )
             }
         };
@@ -397,19 +399,18 @@ mod simd {
             }
         }
         let carry_mask = mask_from_u8(vco as u8);
-        let c_lo = i32x4_extend_low_i16x8(carry_mask);
-        let c_hi = i32x4_extend_high_i16x8(carry_mask);
-        let s_lo = i32x4_extend_low_i16x8(vs);
-        let s_hi = i32x4_extend_high_i16x8(vs);
-        let t_lo = i32x4_extend_low_i16x8(vt);
-        let t_hi = i32x4_extend_high_i16x8(vt);
-        let (r_lo, r_hi) = if is_add {
-            (i32x4_sub(i32x4_add(s_lo, t_lo), c_lo), i32x4_sub(i32x4_add(s_hi, t_hi), c_hi))
+        if is_add {
+            store_to(acc_lo, i16x8_sub(i16x8_add(vs, vt), carry_mask));
+            let lo = i16x8_min(vs, vt);
+            let hi = i16x8_max(vs, vt);
+            i16x8_add_sat(i16x8_sub_sat(lo, carry_mask), hi)
         } else {
-            (i32x4_add(i32x4_sub(s_lo, t_lo), c_lo), i32x4_add(i32x4_sub(s_hi, t_hi), c_hi))
-        };
-        store_to(acc_lo, pack_lo16(r_lo, r_hi));
-        i16x8_narrow_i32x4(r_lo, r_hi)
+            store_to(acc_lo, i16x8_add(i16x8_sub(vs, vt), carry_mask));
+            let is_min = i16x8_eq(vs, i16x8_splat(i16::MIN));
+            let vs1 = i16x8_add(vs, v128_andnot(carry_mask, is_min));
+            let vt1 = i16x8_sub_sat(vt, v128_and(carry_mask, is_min));
+            i16x8_sub_sat(vs1, vt1)
+        }
     }
 
     #[inline(always)]
@@ -752,12 +753,32 @@ pub(crate) struct ImemCache {
     base_leaders: [u64; 16],
     /// Dynamic `JR`/`JALR` leaders already baked into `jit_lut` / `jit_blen` / `jit_fn`.
     baked_leaders: [u64; 16],
-    /// Newly observed safe non-leader PCs jumped to dynamically during warmup before JIT compile.
+    /// Newly observed safe non-leader PCs jumped to dynamically before/after JIT compile.
     extra_leaders: [std::sync::atomic::AtomicU64; 16],
+    /// Count of post-JIT unmapped dynamic `JR` exits (triggers bounded recompile at threshold).
+    extra_misses: std::sync::atomic::AtomicU16,
+    /// Number of post-JIT leader recompiles performed for this microcode (capped at 2).
+    recompiles: std::sync::atomic::AtomicU8,
+    /// `1` when enough post-JIT dynamic leaders have been collected to request one recompile.
+    recompile_ready: std::sync::atomic::AtomicU8,
     /// Per-PC adaptive cooldown skipping speculative RSP-lead when recent lead chunks gained
-    /// fewer than 48 extra steps beyond `safe_steps` (purely transient heuristic, zero guest impact).
-    #[allow(dead_code)]
+    /// fewer than 48 extra steps beyond `safe_steps` or rolled back early (purely transient
+    /// deterministic heuristic, zero guest impact, cleared on IMEM reload / checkpoint restore).
     lead_skip: Box<[std::sync::atomic::AtomicU8; 1024]>,
+    /// `1` while a speculative `run_quiet_lead` chunk is in flight; cleared on rollback.
+    lead_pending: std::sync::atomic::AtomicU8,
+    /// Leaky-bucket rollback-pressure counter (`0..=32`: `+2` on rollback, `-1` on commit).
+    /// Backoff only engages when `>= 20` (sustained rollback storm), leaving normal real-game
+    /// interrupts at full 768-step speculative horizons.
+    lead_rb_credit: std::sync::atomic::AtomicU8,
+    /// Global cooldown across arbitrary PCs under sustained early-exit rollbacks.
+    lead_global_skip: std::sync::atomic::AtomicU8,
+    /// `1` if any `lead_*` heuristic field has been mutated since creation/reset, allowing
+    /// `reset_lead_heuristics` to return in O(1) on `restore_from` when untouched.
+    lead_dirty: std::sync::atomic::AtomicU8,
+    /// Adaptive speculative lead horizon (`192..=768`), shrunk under sustained rollback storms
+    /// and regrown on committed leads.
+    lead_cap: std::sync::atomic::AtomicU16,
 }
 
 impl Clone for ImemCache {
@@ -784,7 +805,15 @@ impl Clone for ImemCache {
             extra_leaders: std::array::from_fn(|i| {
                 std::sync::atomic::AtomicU64::new(self.extra_leaders[i].load(Relaxed))
             }),
+            extra_misses: std::sync::atomic::AtomicU16::new(self.extra_misses.load(Relaxed)),
+            recompiles: std::sync::atomic::AtomicU8::new(self.recompiles.load(Relaxed)),
+            recompile_ready: std::sync::atomic::AtomicU8::new(self.recompile_ready.load(Relaxed)),
             lead_skip: Box::new(std::array::from_fn(|_| std::sync::atomic::AtomicU8::new(0))),
+            lead_pending: std::sync::atomic::AtomicU8::new(0),
+            lead_rb_credit: std::sync::atomic::AtomicU8::new(0),
+            lead_global_skip: std::sync::atomic::AtomicU8::new(0),
+            lead_dirty: std::sync::atomic::AtomicU8::new(0),
+            lead_cap: std::sync::atomic::AtomicU16::new(768),
         }
     }
 }
@@ -1575,7 +1604,15 @@ impl ImemCache {
             base_leaders,
             baked_leaders: [0u64; 16],
             extra_leaders: std::array::from_fn(|_| std::sync::atomic::AtomicU64::new(0)),
+            extra_misses: std::sync::atomic::AtomicU16::new(0),
+            recompiles: std::sync::atomic::AtomicU8::new(0),
+            recompile_ready: std::sync::atomic::AtomicU8::new(0),
             lead_skip: Box::new(std::array::from_fn(|_| std::sync::atomic::AtomicU8::new(0))),
+            lead_pending: std::sync::atomic::AtomicU8::new(0),
+            lead_rb_credit: std::sync::atomic::AtomicU8::new(0),
+            lead_global_skip: std::sync::atomic::AtomicU8::new(0),
+            lead_dirty: std::sync::atomic::AtomicU8::new(0),
+            lead_cap: std::sync::atomic::AtomicU16::new(768),
         }
     }
 
@@ -1742,10 +1779,29 @@ impl ImemCache {
     }
 
     #[allow(dead_code)]
+    #[cold]
+    #[inline(never)]
+    fn record_post_jit_leader(&self, pc_i: usize) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let rc = self.recompiles.load(Relaxed);
+        if rc >= 2 {
+            return;
+        }
+        self.record_extra_leader(pc_i);
+        let m = self.extra_misses.load(Relaxed).saturating_add(1);
+        self.extra_misses.store(m, Relaxed);
+        let thresh = if rc == 0 { 8 } else { 32 };
+        if m >= thresh && self.has_unbaked_leaders() {
+            self.recompile_ready.store(1, Relaxed);
+        }
+    }
+
+    #[allow(dead_code)]
     #[inline]
     fn needs_jit_compile(&self) -> bool {
         use std::sync::atomic::Ordering::Relaxed;
-        self.jit_fn.load(Relaxed) == 0 && self.jit_hits.load(Relaxed) >= Rsp::JIT_HOT_THRESHOLD
+        (self.jit_fn.load(Relaxed) == 0 && self.jit_hits.load(Relaxed) >= Rsp::JIT_HOT_THRESHOLD)
+            || self.recompile_ready.load(Relaxed) != 0
     }
 
     #[allow(dead_code)]
@@ -1790,8 +1846,46 @@ impl ImemCache {
             base_leaders: self.base_leaders,
             baked_leaders: merged,
             extra_leaders: std::array::from_fn(|i| std::sync::atomic::AtomicU64::new(merged[i])),
+            extra_misses: std::sync::atomic::AtomicU16::new(0),
+            recompiles: std::sync::atomic::AtomicU8::new(
+                self.recompiles
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                    .saturating_add(u8::from(
+                        self.jit_fn.load(std::sync::atomic::Ordering::Relaxed) != 0,
+                    )),
+            ),
+            recompile_ready: std::sync::atomic::AtomicU8::new(0),
             lead_skip: Box::new(std::array::from_fn(|_| std::sync::atomic::AtomicU8::new(0))),
+            lead_pending: std::sync::atomic::AtomicU8::new(0),
+            lead_rb_credit: std::sync::atomic::AtomicU8::new(0),
+            lead_global_skip: std::sync::atomic::AtomicU8::new(0),
+            lead_dirty: std::sync::atomic::AtomicU8::new(0),
+            lead_cap: std::sync::atomic::AtomicU16::new(768),
         }
+    }
+
+    /// Clear transient speculative-lead backoff heuristics (called on checkpoint/rollback restore).
+    #[inline]
+    pub(crate) fn reset_lead_heuristics(&self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.lead_pending.store(0, Relaxed);
+        if self.lead_dirty.swap(0, Relaxed) == 0 {
+            return;
+        }
+        self.lead_rb_credit.store(0, Relaxed);
+        self.lead_global_skip.store(0, Relaxed);
+        self.lead_cap.store(768, Relaxed);
+        for slot in self.lead_skip.iter() {
+            if slot.load(Relaxed) != 0 {
+                slot.store(0, Relaxed);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn lead_diag(&self) -> (u8, u8) {
+        use std::sync::atomic::Ordering::Relaxed;
+        (self.lead_rb_credit.load(Relaxed), self.lead_dirty.load(Relaxed))
     }
 
     /// Exact equality of all executable instructions & base layout (independent of dynamic
@@ -1932,6 +2026,7 @@ impl ImemCache {
         }
     }
 
+    #[allow(dead_code)]
     #[cfg(any(test, all(target_arch = "wasm32", target_feature = "simd128")))]
     #[inline(always)]
     pub(crate) fn is_exact_safe(&self, pc: u16, next_pc: u16) -> bool {
@@ -1960,7 +2055,7 @@ impl ImemCache {
 
 pub(crate) struct ImemCacheSlot {
     active: Option<std::sync::Arc<ImemCache>>,
-    lru: [Option<(u64, std::sync::Arc<ImemCache>)>; 64],
+    lru: Option<Box<[Option<(u64, std::sync::Arc<ImemCache>)>; 64]>>,
     staged_jit: Option<std::sync::Arc<ImemCache>>,
 }
 
@@ -1972,10 +2067,11 @@ impl Clone for ImemCacheSlot {
 }
 
 impl Default for ImemCacheSlot {
+    #[inline]
     fn default() -> Self {
         Self {
             active: None,
-            lru: std::array::from_fn(|_| None),
+            lru: None,
             staged_jit: None,
         }
     }
@@ -1989,45 +2085,48 @@ impl ImemCacheSlot {
 
     #[inline(never)]
     fn populate(&mut self, imem: &[u8; 4096]) -> &std::sync::Arc<ImemCache> {
+        let lru = self
+            .lru
+            .get_or_insert_with(|| Box::new(std::array::from_fn(|_| None)));
         let h = ImemCache::hash_imem(imem);
-        if let Some((eh, ref c)) = self.lru[0] {
+        if let Some((eh, ref c)) = lru[0] {
             if eh == h && ImemCache::eq_imem(&c.raw, imem) {
                 self.active = Some(c.clone());
                 return self.active.as_ref().unwrap();
             }
         }
-        for i in 1..self.lru.len() {
-            let Some((eh, ref c)) = self.lru[i] else {
+        for i in 1..lru.len() {
+            let Some((eh, ref c)) = lru[i] else {
                 break;
             };
             if eh == h && ImemCache::eq_imem(&c.raw, imem) {
-                let hit = self.lru[i].take().unwrap();
+                let hit = lru[i].take().unwrap();
                 for j in (1..=i).rev() {
-                    self.lru[j] = self.lru[j - 1].take();
+                    lru[j] = lru[j - 1].take();
                 }
                 self.active = Some(hit.1.clone());
-                self.lru[0] = Some(hit);
+                lru[0] = Some(hit);
                 return self.active.as_ref().unwrap();
             }
         }
         // Fast prefix match for `<4 KiB` microcodes whose trailing non-code bytes changed in RDRAM.
-        for i in 0..self.lru.len() {
-            let Some((_, ref c)) = self.lru[i] else {
+        for i in 0..lru.len() {
+            let Some((_, ref c)) = lru[i] else {
                 break;
             };
             if c.jit_end < 1024 && ImemCache::eq_imem_prefix(&c.raw, imem, c.jit_end * 4) {
-                let hit = self.lru[i].take().unwrap();
+                let hit = lru[i].take().unwrap();
                 for j in (1..=i).rev() {
-                    self.lru[j] = self.lru[j - 1].take();
+                    lru[j] = lru[j - 1].take();
                 }
                 self.active = Some(hit.1.clone());
-                self.lru[0] = Some(hit);
+                lru[0] = Some(hit);
                 return self.active.as_ref().unwrap();
             }
         }
         let mut built_raw = ImemCache::build(imem);
         let mut replace_slot = None;
-        for (i, slot) in self.lru.iter().enumerate() {
+        for (i, slot) in lru.iter().enumerate() {
             if let Some((_, ref existing)) = slot {
                 if built_raw.base_code_eq(existing) {
                     if existing.baked_leaders != [0u64; 16] {
@@ -2061,11 +2160,11 @@ impl ImemCacheSlot {
             }
         }
         let built = std::sync::Arc::new(built_raw);
-        let shift_end = replace_slot.unwrap_or(self.lru.len() - 1);
+        let shift_end = replace_slot.unwrap_or(lru.len() - 1);
         for j in (1..=shift_end).rev() {
-            self.lru[j] = self.lru[j - 1].take();
+            lru[j] = lru[j - 1].take();
         }
-        self.lru[0] = Some((h, built.clone()));
+        lru[0] = Some((h, built.clone()));
         self.active = Some(built);
         self.active.as_ref().unwrap()
     }
@@ -2152,10 +2251,340 @@ impl Default for RspQuietSnap {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+impl RspQuietSnap {
+    #[inline(always)]
+    pub(crate) fn pc(&self) -> u16 {
+        self.pc
+    }
+}
+
+/// Full RSP state snapshot for an RSP-ahead window (quiet state + active DMA registers).
+/// `pending_*` always remain `Idle` while a window is open (`LLP 0003#d4`).
+#[allow(dead_code)]
+#[derive(Clone, Default)]
+pub(crate) struct RspAheadSnap {
+    pub(crate) quiet: RspQuietSnap,
+    pub(crate) mem_addr: u32,
+    pub(crate) dram_addr: u32,
+    pub(crate) dma_len: u32,
+    pub(crate) dma_dir: DmaDir,
+    pub(crate) dma_remaining: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AheadStop {
+    Cap,
+    Barrier,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct AheadRun {
+    pub ticks: u32,
+    pub landings: u32,
+    pub stop: AheadStop,
+}
+
+/// Transient DMA-snapshot + landing metadata for the interpreter's in-burst ahead window.
+/// Never serialized, hashed, or compared by `PartialEq`.
+#[derive(Default)]
+pub(crate) struct BurstAheadMeta {
+    pub(crate) mem_addr: u32,
+    pub(crate) dram_addr: u32,
+    pub(crate) dma_len: u32,
+    pub(crate) dma_dir: DmaDir,
+    pub(crate) dma_remaining: u32,
+    pub(crate) landings: u32,
+}
+
+impl Clone for BurstAheadMeta {
+    #[inline(always)]
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+impl PartialEq for BurstAheadMeta {
+    #[inline(always)]
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+impl Eq for BurstAheadMeta {}
+impl std::fmt::Debug for BurstAheadMeta {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("BurstAheadMeta")
+    }
+}
+
+const MAX_RSP_MEM_POOL: usize = 32;
+
+struct ImemBuf {
+    bytes: [u8; 4096],
+    sync_hash: std::cell::Cell<Option<u64>>,
+}
+
+thread_local! {
+    static DMEM_POOL: std::cell::RefCell<Vec<Box<[u8; 4096]>>> = const { std::cell::RefCell::new(Vec::new()) };
+    static IMEM_POOL: std::cell::RefCell<Vec<std::rc::Rc<ImemBuf>>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Uniquely-owned 4 KiB RSP DMEM buffer recycled through a bounded thread-local pool
+/// to eliminate per-snapshot heap malloc/free churn during rollback ring saves.
+pub struct RspDmem(core::mem::ManuallyDrop<Box<[u8; 4096]>>);
+
+impl RspDmem {
+    #[inline(never)]
+    fn new_zeroed() -> Self {
+        let mut buf = DMEM_POOL
+            .try_with(|p| p.borrow_mut().pop())
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| vec![0u8; 4096].into_boxed_slice().try_into().unwrap());
+        buf.fill(0);
+        Self(core::mem::ManuallyDrop::new(buf))
+    }
+
+    #[inline(never)]
+    fn from_slice(src: &[u8]) -> Self {
+        let mut buf = DMEM_POOL
+            .try_with(|p| p.borrow_mut().pop())
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| vec![0u8; 4096].into_boxed_slice().try_into().unwrap());
+        buf.copy_from_slice(src);
+        Self(core::mem::ManuallyDrop::new(buf))
+    }
+}
+
+impl Clone for RspDmem {
+    #[inline(never)]
+    fn clone(&self) -> Self {
+        let recycled = DMEM_POOL
+            .try_with(|p| p.borrow_mut().pop())
+            .ok()
+            .flatten();
+        let buf = if let Some(mut b) = recycled {
+            b.copy_from_slice(&self.0[..]);
+            b
+        } else {
+            (*self.0).clone()
+        };
+        Self(core::mem::ManuallyDrop::new(buf))
+    }
+}
+
+impl Drop for RspDmem {
+    #[inline(never)]
+    fn drop(&mut self) {
+        // SAFETY: `drop` runs exactly once and `self.0` is never read again.
+        let b = unsafe { core::mem::ManuallyDrop::take(&mut self.0) };
+        let _ = DMEM_POOL.try_with(|pool| {
+            if let Ok(mut p) = pool.try_borrow_mut() {
+                if p.len() < MAX_RSP_MEM_POOL {
+                    p.push(b);
+                }
+            }
+        });
+    }
+}
+
+impl core::ops::Deref for RspDmem {
+    type Target = [u8; 4096];
+    #[inline(always)]
+    fn deref(&self) -> &[u8; 4096] {
+        &self.0
+    }
+}
+
+impl core::ops::DerefMut for RspDmem {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut [u8; 4096] {
+        &mut self.0
+    }
+}
+
+impl PartialEq for RspDmem {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        ImemCache::eq_imem(&self.0, &other.0)
+    }
+}
+impl Eq for RspDmem {}
+impl std::fmt::Debug for RspDmem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+/// Copy-on-write, pooled 4 KiB RSP IMEM buffer with a lazily cached 4 KiB sync digest.
+/// Clones in O(1) across rollback snapshots and restores in O(1) via pointer equality
+/// whenever IMEM has not changed since the target snapshot.
+pub struct RspImem(core::mem::ManuallyDrop<std::rc::Rc<ImemBuf>>);
+
+impl RspImem {
+    #[inline(never)]
+    fn new_zeroed() -> Self {
+        let recycled = IMEM_POOL
+            .try_with(|p| p.borrow_mut().pop())
+            .ok()
+            .flatten();
+        let rc = if let Some(mut r) = recycled {
+            if let Some(inner) = std::rc::Rc::get_mut(&mut r) {
+                inner.bytes.fill(0);
+                inner.sync_hash.set(None);
+                r
+            } else {
+                std::rc::Rc::new(ImemBuf {
+                    bytes: [0u8; 4096],
+                    sync_hash: std::cell::Cell::new(None),
+                })
+            }
+        } else {
+            std::rc::Rc::new(ImemBuf {
+                bytes: [0u8; 4096],
+                sync_hash: std::cell::Cell::new(None),
+            })
+        };
+        Self(core::mem::ManuallyDrop::new(rc))
+    }
+
+    #[inline(never)]
+    fn from_slice(src: &[u8]) -> Self {
+        let recycled = IMEM_POOL
+            .try_with(|p| p.borrow_mut().pop())
+            .ok()
+            .flatten();
+        let rc = if let Some(mut r) = recycled {
+            if let Some(inner) = std::rc::Rc::get_mut(&mut r) {
+                inner.bytes.copy_from_slice(src);
+                inner.sync_hash.set(None);
+                r
+            } else {
+                let mut bytes = [0u8; 4096];
+                bytes.copy_from_slice(src);
+                std::rc::Rc::new(ImemBuf {
+                    bytes,
+                    sync_hash: std::cell::Cell::new(None),
+                })
+            }
+        } else {
+            let mut bytes = [0u8; 4096];
+            bytes.copy_from_slice(src);
+            std::rc::Rc::new(ImemBuf {
+                bytes,
+                sync_hash: std::cell::Cell::new(None),
+            })
+        };
+        Self(core::mem::ManuallyDrop::new(rc))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn detach_mut(&mut self) -> &mut [u8; 4096] {
+        let recycled = IMEM_POOL
+            .try_with(|p| p.borrow_mut().pop())
+            .ok()
+            .flatten();
+        let mut next = if let Some(mut r) = recycled {
+            if let Some(inner) = std::rc::Rc::get_mut(&mut r) {
+                inner.bytes.copy_from_slice(&self.0.bytes);
+                inner.sync_hash.set(None);
+                r
+            } else {
+                std::rc::Rc::new(ImemBuf {
+                    bytes: self.0.bytes,
+                    sync_hash: std::cell::Cell::new(None),
+                })
+            }
+        } else {
+            std::rc::Rc::new(ImemBuf {
+                bytes: self.0.bytes,
+                sync_hash: std::cell::Cell::new(None),
+            })
+        };
+        core::mem::swap(&mut *self.0, &mut next);
+        drop(next);
+        let inner = std::rc::Rc::get_mut(&mut self.0).expect("unique imem");
+        inner.sync_hash.set(None);
+        &mut inner.bytes
+    }
+
+    #[inline(always)]
+    fn ptr_eq(&self, other: &Self) -> bool {
+        std::rc::Rc::ptr_eq(&self.0, &other.0)
+    }
+
+    #[inline(always)]
+    fn cached_sync_hash(&self) -> Option<u64> {
+        self.0.sync_hash.get()
+    }
+
+    #[inline(always)]
+    fn set_cached_sync_hash(&self, h: u64) {
+        self.0.sync_hash.set(Some(h));
+    }
+}
+
+impl Clone for RspImem {
+    #[inline(always)]
+    fn clone(&self) -> Self {
+        Self(core::mem::ManuallyDrop::new(std::rc::Rc::clone(&self.0)))
+    }
+}
+
+impl Drop for RspImem {
+    #[inline(never)]
+    fn drop(&mut self) {
+        // SAFETY: `drop` runs exactly once and `self.0` is never read again.
+        let rc = unsafe { core::mem::ManuallyDrop::take(&mut self.0) };
+        if std::rc::Rc::strong_count(&rc) == 1 && std::rc::Rc::weak_count(&rc) == 0 {
+            let _ = IMEM_POOL.try_with(|pool| {
+                if let Ok(mut p) = pool.try_borrow_mut() {
+                    if p.len() < MAX_RSP_MEM_POOL {
+                        p.push(rc);
+                    }
+                }
+            });
+        }
+    }
+}
+
+impl core::ops::Deref for RspImem {
+    type Target = [u8; 4096];
+    #[inline(always)]
+    fn deref(&self) -> &[u8; 4096] {
+        &self.0.bytes
+    }
+}
+
+impl core::ops::DerefMut for RspImem {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut [u8; 4096] {
+        if std::rc::Rc::strong_count(&self.0) > 1 || std::rc::Rc::weak_count(&self.0) > 0 {
+            return self.detach_mut();
+        }
+        let inner = std::rc::Rc::get_mut(&mut self.0).expect("unique imem");
+        inner.sync_hash.set(None);
+        &mut inner.bytes
+    }
+}
+
+impl PartialEq for RspImem {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.ptr_eq(other) || ImemCache::eq_imem(&self.0.bytes, &other.0.bytes)
+    }
+}
+impl Eq for RspImem {}
+impl std::fmt::Debug for RspImem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.bytes.fmt(f)
+    }
+}
+
+#[derive(Clone, Debug)]
 pub struct Rsp {
-    pub dmem: Box<[u8; 4096]>,
-    pub imem: Box<[u8; 4096]>,
+    pub dmem: RspDmem,
+    pub imem: RspImem,
     imem_cache: ImemCacheSlot,
     dpc_regs: DpcRegsCache,
     pub gpr: [u32; 32],
@@ -2191,7 +2620,80 @@ pub struct Rsp {
     pub div_in: i32,
     pub div_out: i32,
     pub div_dp: bool,
+    /// Transient RDRAM store-guard ranges `(dram_lo, byte_len)` for active RSP-ahead windows.
+    /// Never serialized, hashed, or compared by `PartialEq`; cleared on commit, abort, and `restore_from`.
+    pub(crate) pace_guards: [(u32, u32); 4],
+    pub(crate) pace_guard_n: u8,
+    pub(crate) burst_ahead: BurstAheadMeta,
 }
+
+impl PartialEq for Rsp {
+    fn eq(&self, other: &Self) -> bool {
+        let Self {
+            pc,
+            next_pc,
+            status,
+            semaphore,
+            vco,
+            vcc,
+            vce,
+            mem_addr,
+            dram_addr,
+            dma_len,
+            dma_dir,
+            dma_remaining,
+            latch_mem_addr,
+            latch_dram_addr,
+            pending_mem_addr,
+            pending_dram_addr,
+            pending_len,
+            pending_dir,
+            div_in,
+            div_out,
+            div_dp,
+            gpr,
+            acc_hi_md,
+            acc_lo,
+            vpr,
+            dmem,
+            imem,
+            // Transient host-only caches and RSP-ahead pacing state; never serialized or compared.
+            imem_cache: _,
+            dpc_regs: _,
+            pace_guards: _,
+            pace_guard_n: _,
+            burst_ahead: _,
+        } = self;
+        *pc == other.pc
+            && *next_pc == other.next_pc
+            && *status == other.status
+            && *semaphore == other.semaphore
+            && *vco == other.vco
+            && *vcc == other.vcc
+            && *vce == other.vce
+            && *mem_addr == other.mem_addr
+            && *dram_addr == other.dram_addr
+            && *dma_len == other.dma_len
+            && *dma_dir == other.dma_dir
+            && *dma_remaining == other.dma_remaining
+            && *latch_mem_addr == other.latch_mem_addr
+            && *latch_dram_addr == other.latch_dram_addr
+            && *pending_mem_addr == other.pending_mem_addr
+            && *pending_dram_addr == other.pending_dram_addr
+            && *pending_len == other.pending_len
+            && *pending_dir == other.pending_dir
+            && *div_in == other.div_in
+            && *div_out == other.div_out
+            && *div_dp == other.div_dp
+            && *gpr == other.gpr
+            && *acc_hi_md == other.acc_hi_md
+            && *acc_lo == other.acc_lo
+            && *vpr == other.vpr
+            && *dmem == other.dmem
+            && *imem == other.imem
+    }
+}
+impl Eq for Rsp {}
 
 impl Default for Rsp {
     fn default() -> Self {
@@ -2682,10 +3184,12 @@ impl Rsp {
                 return Some(c);
             }
         }
-        for slot in &self.imem_cache.lru {
-            if let Some((_, ref c)) = slot {
-                if c.needs_jit_compile() {
-                    return Some(c);
+        if let Some(ref lru) = self.imem_cache.lru {
+            for slot in lru.iter() {
+                if let Some((_, ref c)) = slot {
+                    if c.needs_jit_compile() {
+                        return Some(c);
+                    }
                 }
             }
         }
@@ -2741,10 +3245,12 @@ impl Rsp {
                     *a = rebuilt.clone();
                 }
             }
-            for slot in &mut self.imem_cache.lru {
-                if let Some((_, ref mut c)) = slot {
-                    if std::sync::Arc::ptr_eq(c, &target) || c.jit_code_eq(&target) {
-                        *c = rebuilt.clone();
+            if let Some(ref mut lru) = self.imem_cache.lru {
+                for slot in lru.iter_mut() {
+                    if let Some((_, ref mut c)) = slot {
+                        if std::sync::Arc::ptr_eq(c, &target) || c.jit_code_eq(&target) {
+                            *c = rebuilt.clone();
+                        }
                     }
                 }
             }
@@ -2757,10 +3263,12 @@ impl Rsp {
                 c.jit_fn.store(table_idx, Relaxed);
             }
         }
-        for slot in &self.imem_cache.lru {
-            if let Some((_, ref c)) = slot {
-                if c.jit_fn.load(Relaxed) == 0 && c.jit_code_eq(&target) {
-                    c.jit_fn.store(table_idx, Relaxed);
+        if let Some(ref lru) = self.imem_cache.lru {
+            for slot in lru.iter() {
+                if let Some((_, ref c)) = slot {
+                    if c.jit_fn.load(Relaxed) == 0 && c.jit_code_eq(&target) {
+                        c.jit_fn.store(table_idx, Relaxed);
+                    }
                 }
             }
         }
@@ -2768,8 +3276,8 @@ impl Rsp {
 
     pub fn new() -> Self {
         Self {
-            dmem: Box::new([0; 4096]),
-            imem: Box::new([0; 4096]),
+            dmem: RspDmem::new_zeroed(),
+            imem: RspImem::new_zeroed(),
             imem_cache: ImemCacheSlot::default(),
             dpc_regs: DpcRegsCache::default(),
             gpr: [0; 32],
@@ -2797,6 +3305,9 @@ impl Rsp {
             div_in: 0,
             div_out: 0,
             div_dp: false,
+            pace_guards: [(0, 0); 4],
+            pace_guard_n: 0,
+            burst_ahead: BurstAheadMeta::default(),
         }
     }
 
@@ -2854,7 +3365,7 @@ impl Rsp {
         if !matches!(size, 4 | 8) || phys % size != 0 {
             return Err(());
         }
-        let (mem, at, is_imem) = match phys {
+        let (mem, at, is_imem): (&mut [u8; 4096], usize, bool) = match phys {
             DMEM_BASE..IMEM_BASE => (&mut self.dmem, (phys - DMEM_BASE) as usize, false),
             IMEM_BASE..MEM_END => (&mut self.imem, (phys - IMEM_BASE) as usize, true),
             _ => return Err(()),
@@ -3045,11 +3556,6 @@ impl Rsp {
                 self.pending_len,
             )),
         };
-        let mem = if plan.bank != 0 {
-            &mut self.imem
-        } else {
-            &mut self.dmem
-        };
         let mut off = plan.off;
         let mut imem_changed = false;
         let ram_len = ram.len();
@@ -3059,7 +3565,6 @@ impl Rsp {
         match dir {
             DmaDir::ToRsp => {
                 if plan.count == 1 && off + plan.len <= 4096 && in_bounds {
-                    let dst_slice = &mut mem[off..off + plan.len];
                     let src_slice = &ram[plan.dram..plan.dram + plan.len];
                     if plan.bank != 0 {
                         let code_bytes = self
@@ -3069,20 +3574,27 @@ impl Rsp {
                             .map_or(4096, |c| c.jit_end * 4);
                         let check_end = (off + plan.len).min(code_bytes);
                         let prefix_n = check_end.saturating_sub(off);
-                        if prefix_n > 0 && dst_slice[..prefix_n] != src_slice[..prefix_n] {
+                        let cur_slice = &self.imem[off..off + plan.len];
+                        if prefix_n > 0 && cur_slice[..prefix_n] != src_slice[..prefix_n] {
                             imem_changed = true;
-                            dst_slice.copy_from_slice(src_slice);
+                            self.imem[off..off + plan.len].copy_from_slice(src_slice);
                         } else if prefix_n < plan.len
-                            && dst_slice[prefix_n..] != src_slice[prefix_n..]
+                            && cur_slice[prefix_n..] != src_slice[prefix_n..]
                         {
-                            dst_slice[prefix_n..].copy_from_slice(&src_slice[prefix_n..]);
+                            self.imem[off + prefix_n..off + plan.len]
+                                .copy_from_slice(&src_slice[prefix_n..]);
                         }
                     } else {
-                        dst_slice.copy_from_slice(src_slice);
+                        self.dmem[off..off + plan.len].copy_from_slice(src_slice);
                     }
                     off = (off + plan.len) & 0xFFF;
                 } else {
                     imem_changed = plan.bank != 0;
+                    let mem: &mut [u8; 4096] = if plan.bank != 0 {
+                        &mut self.imem
+                    } else {
+                        &mut self.dmem
+                    };
                     for row in 0..plan.count {
                         let mut src = (plan.dram + row * (plan.len + plan.skip)) & (DRAM_SPACE - 1);
                         let mut rem = plan.len;
@@ -3107,6 +3619,11 @@ impl Rsp {
                 }
             }
             DmaDir::ToDram => {
+                let mem: &[u8; 4096] = if plan.bank != 0 {
+                    &self.imem
+                } else {
+                    &self.dmem
+                };
                 if plan.count == 1 && off + plan.len <= 4096 && in_bounds {
                     ram[plan.dram..plan.dram + plan.len].copy_from_slice(&mem[off..off + plan.len]);
                     write_lo = plan.dram;
@@ -3199,16 +3716,99 @@ impl Rsp {
         Ok(out)
     }
 
-    /// Zero-`sret`, zero-`CartDpc` fast path for the two dominant non-quiet RSP ticks inside
-    /// `ram_burst` and `fold_trivial_spin`:
-    /// - `MTC0 c2/c3` (`SP_RD_LEN`/`SP_WR_LEN`) starting or queuing a single-row DMA -> executes
-    ///   the `MTC0` tick and returns `1`.
-    /// - `dma_remaining == 1` completing a single-row non-wrapping DMEM DMA on a guaranteed-quiet
-    ///   instruction (`safe_steps_from > 0`) -> completes ONLY the DMA (leaving the quiet RSP
-    ///   instruction to coalesce into the next RSP JIT chunk so the RSP stays on its JIT block
-    ///   leader instead of stepping 1 tick off-leader!) and returns `2` (`ToRsp`) or `3` (`ToDram`,
-    ///   after marking `dirty`).
-    /// Returns `0` (leaving all state untouched) to fall back to `Cartridge::tick_rsp_only`.
+    /// Shared Class B check: if `dma_remaining == 1` is a single-row non-wrapping DMEM `ToRsp`
+    /// landing on a quiet instruction with in-bounds RDRAM source, returns `Some((off, dram, len))`.
+    #[inline(never)]
+    fn class_b_params(&self, ram_len: usize, cache: &ImemCache) -> Option<(usize, usize, usize)> {
+        if self.dma_dir != DmaDir::ToRsp
+            || (self.dma_len & 0x000F_F000) != 0
+            || (self.mem_addr & 0x1000) != 0
+            || cache.safe_steps_from(self.pc, self.next_pc) == 0
+        {
+            return None;
+        }
+        let off = (self.mem_addr & 0xFF8) as usize;
+        let len = ((self.dma_len & 0xFFF) | 7) as usize + 1;
+        let dram = (self.dram_addr & DRAM_ADDR_BITS) as usize;
+        if off + len <= 4096 && dram + len <= ram_len {
+            Some((off, dram, len))
+        } else {
+            None
+        }
+    }
+
+    /// Shared Class A check: if `dma_remaining == 0` and the current instruction is a single-row
+    /// `MTC0 c2/c3` with in-bounds RDRAM address, returns `Some((dir, reg, len))`.
+    #[inline(never)]
+    fn class_a_params(&self, ram_len: usize, cache: &ImemCache) -> Option<(DmaDir, u32, usize)> {
+        if self.dma_remaining != 0 {
+            return None;
+        }
+        let pc_i = (self.pc as usize >> 2) & 1023;
+        if pc_i >= cache.jit_end {
+            return None;
+        }
+        let instr = cache.words[pc_i];
+        if (instr >> 21) != 0x204 {
+            return None;
+        }
+        let rd = (instr >> 11) & 31;
+        if rd != 2 && rd != 3 {
+            return None;
+        }
+        let rt = ((instr >> 16) & 31) as usize;
+        let reg = self.gpr[rt] & LEN_BITS;
+        if (reg & 0x000F_F000) != 0 {
+            return None;
+        }
+        let len = ((reg & 0xFFF) | 7) as usize + 1;
+        let dram = (self.latch_dram_addr & DRAM_ADDR_BITS) as usize;
+        if dram + len <= ram_len {
+            let dir = if rd == 2 { DmaDir::ToRsp } else { DmaDir::ToDram };
+            Some((dir, reg, len))
+        } else {
+            None
+        }
+    }
+
+    /// Classify the upcoming non-quiet RSP tick for profiling/diagnostics:
+    /// 0 = Class A (idle single-row DMA start MTC0 c2/c3),
+    /// 1 = Class B (single-row non-wrapping DMEM ToRsp landing with quiet instr),
+    /// 2 = ToDram landing,
+    /// 3 = DPC_END (MTC0 c9),
+    /// 4 = Other Class C (DPC_START, SP_STATUS, BREAK, busy-DMA queue, multi-row/IMEM DMA, etc.).
+    #[inline(never)]
+    pub(crate) fn classify_nonquiet(&self, ram_len: usize, cache: &ImemCache) -> u8 {
+        if self.dma_remaining == 1 {
+            if self.dma_dir == DmaDir::ToDram {
+                return 2;
+            }
+            if !self.halted()
+                && !self.single_step()
+                && self.pending_dir == DmaDir::Idle
+                && self.class_b_params(ram_len, cache).is_some()
+            {
+                return 1;
+            }
+            return 4;
+        }
+        if !self.halted() && !self.single_step() {
+            if self.pending_dir == DmaDir::Idle && self.class_a_params(ram_len, cache).is_some() {
+                return 0;
+            }
+            let pc_i = (self.pc as usize >> 2) & 1023;
+            let instr = if pc_i < cache.jit_end {
+                cache.words[pc_i]
+            } else {
+                self.fetch()
+            };
+            if (instr >> 21) == 0x204 && ((instr >> 11) & 31) == 9 {
+                return 3;
+            }
+        }
+        4
+    }
+
     #[inline]
     pub(crate) fn tick_nonquiet_fast(
         &mut self,
@@ -3236,10 +3836,10 @@ impl Rsp {
             let dir = self.dma_dir;
             match dir {
                 DmaDir::ToRsp => {
-                    self.dmem[off..off + len].copy_from_slice(&ram[dram..dram + len]);
+                    Self::copy_aligned8(&mut self.dmem[off..off + len], &ram[dram..dram + len]);
                 }
                 DmaDir::ToDram => {
-                    ram[dram..dram + len].copy_from_slice(&self.dmem[off..off + len]);
+                    Self::copy_aligned8(&mut ram[dram..dram + len], &self.dmem[off..off + len]);
                     dirty.mark_range(dram, len);
                 }
                 DmaDir::Idle => return 0,
@@ -3430,7 +4030,210 @@ impl Rsp {
         let lut_ptr = cache.jit_lut.as_ptr() as usize as u32;
         let jit_fn: extern "C" fn(u32, u32, u32, u32, u32) -> u32 =
             unsafe { core::mem::transmute(jit_fn_idx as usize) };
-        jit_fn(rsp_ptr, dmem_ptr, run_cap, lut_ptr, start_blk as u32)
+        let new_rem = jit_fn(rsp_ptr, dmem_ptr, run_cap, lut_ptr, start_blk as u32);
+        if new_rem >= 16 && self.next_pc == (self.pc.wrapping_add(4) & 0xFFC) {
+            let exit_i = (self.pc as usize >> 2) & 1023;
+            if cache.jit_blen[exit_i] == 0 && cache.safe_steps[exit_i] > 0 {
+                cache.record_post_jit_leader(exit_i);
+            }
+        }
+        new_rem
+    }
+
+    /// Execute one already-proven-safe scalar/memory/branch op from `cache.ops[pc_i]`.
+    /// Caller must guarantee `cache.safe_steps_from(self.pc, self.next_pc) > 0` (so `pc_i` is
+    /// proven safe quiet and not a branch in a delay slot). Returns `true` if handled (updating
+    /// `self.pc`/`self.next_pc`), else `false` so the caller falls through to `run_quiet_core`.
+    #[cfg(any(test, all(target_arch = "wasm32", target_feature = "simd128")))]
+    #[inline(always)]
+    fn try_step_one_fast_op(&mut self, cache: &ImemCache, pc_i: usize, next_i: usize) -> bool {
+        let raw = cache.ops[pc_i & 1023];
+        let lo = raw as u32;
+        let tag = lo & 0xFF;
+        let mut after = (next_i + 1) & 1023;
+        if tag != 0 {
+            let a = ((lo >> 8) & 31) as usize;
+            let b = ((lo >> 16) & 31) as usize;
+            let c = ((lo >> 24) & 31) as usize;
+            let imm = (raw >> 32) as u32;
+            match tag {
+                12 => {
+                    if a != 0 {
+                        self.gpr[a] = self.gpr[b].wrapping_add(imm);
+                    }
+                }
+                13 => {
+                    if a != 0 {
+                        self.gpr[a] = self.gpr[b].wrapping_add(self.gpr[c]);
+                    }
+                }
+                14 => {
+                    if a != 0 {
+                        self.gpr[a] = self.gpr[b].wrapping_sub(self.gpr[c]);
+                    }
+                }
+                15 => {
+                    if a != 0 {
+                        self.gpr[a] = self.gpr[b] << c;
+                    }
+                }
+                16 => {
+                    if a != 0 {
+                        self.gpr[a] = self.gpr[b] >> c;
+                    }
+                }
+                17 => {
+                    if a != 0 {
+                        self.gpr[a] = ((self.gpr[b] as i32) >> c) as u32;
+                    }
+                }
+                21 => {
+                    if a != 0 {
+                        self.gpr[a] = self.gpr[b] & self.gpr[c];
+                    }
+                }
+                22 => {
+                    if a != 0 {
+                        self.gpr[a] = self.gpr[b] | self.gpr[c];
+                    }
+                }
+                23 => {
+                    if a != 0 {
+                        self.gpr[a] = self.gpr[b] ^ self.gpr[c];
+                    }
+                }
+                27 => {
+                    if a != 0 {
+                        self.gpr[a] = self.gpr[b] & imm;
+                    }
+                }
+                28 => {
+                    if a != 0 {
+                        self.gpr[a] = self.gpr[b] | imm;
+                    }
+                }
+                30 => {
+                    if a != 0 {
+                        self.gpr[a] = imm;
+                    }
+                }
+                34 => {
+                    let addr = self.gpr[b].wrapping_add(imm);
+                    if a != 0 {
+                        self.gpr[a] = u32::from(self.dmem[(addr & 0xFFF) as usize]);
+                    }
+                }
+                35 => {
+                    let addr = self.gpr[b].wrapping_add(imm);
+                    if a != 0 {
+                        self.gpr[a] = self.dm_read(addr, 2) as u16 as i16 as i32 as u32;
+                    }
+                }
+                36 => {
+                    let addr = self.gpr[b].wrapping_add(imm);
+                    if a != 0 {
+                        self.gpr[a] = self.dm_read(addr, 2);
+                    }
+                }
+                37 => {
+                    let addr = self.gpr[b].wrapping_add(imm);
+                    if a != 0 {
+                        self.gpr[a] = self.dm_read(addr, 4);
+                    }
+                }
+                38 => {
+                    let addr = self.gpr[b].wrapping_add(imm);
+                    self.dmem[(addr & 0xFFF) as usize] = self.gpr[a] as u8;
+                }
+                39 => {
+                    let addr = self.gpr[b].wrapping_add(imm);
+                    self.dm_write(addr, 2, self.gpr[a]);
+                }
+                40 => {
+                    let addr = self.gpr[b].wrapping_add(imm);
+                    self.dm_write(addr, 4, self.gpr[a]);
+                }
+                41 => {
+                    if self.gpr[a] == self.gpr[b] {
+                        after = imm as usize;
+                    }
+                }
+                42 => {
+                    if self.gpr[a] != self.gpr[b] {
+                        after = imm as usize;
+                    }
+                }
+                48 => after = imm as usize,
+                49 => {
+                    self.gpr[31] = imm >> 16;
+                    after = (imm & 1023) as usize;
+                }
+                50 => after = (self.gpr[b] as usize >> 2) & 1023,
+                52 => {
+                    if b == 0 {
+                        let v = match c {
+                            0..=6 => self.reg(c as u32),
+                            7 => {
+                                let old = u32::from(self.semaphore);
+                                self.semaphore = true;
+                                old
+                            }
+                            8..=11 => self.dpc_regs.0[c - 8],
+                            _ => 0,
+                        };
+                        if a != 0 {
+                            self.gpr[a] = v;
+                        }
+                    } else {
+                        match c {
+                            0 => self.latch_mem_addr = self.gpr[a] & MEM_ADDR_BITS,
+                            1 => self.latch_dram_addr = self.gpr[a] & DRAM_ADDR_BITS,
+                            7 => self.semaphore = false,
+                            _ => {}
+                        }
+                    }
+                }
+                _ => return false,
+            }
+        }
+        self.pc = (next_i << 2) as u16;
+        self.next_pc = (after << 2) as u16;
+        true
+    }
+
+    /// Step up to 3 fast scalar/memory/branch ops to reach an executable JIT block leader
+    /// (e.g. `JR`/`BNE` + delay slot, or a 1..3-tick tail) without entering `run_quiet_core`.
+    /// Kept out-of-line with `try_step_one_fast_op` inlined inside so only one copy of the
+    /// fast-op switch exists in the binary and the direct JIT-leader path pays zero overhead.
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    #[inline(never)]
+    fn step_fast_to_jit(
+        &mut self,
+        cache: &ImemCache,
+        cap: u32,
+        check_safe: bool,
+        stop_at_any_leader: bool,
+    ) -> u32 {
+        let mut stepped = 0u32;
+        let max_fast = cap.min(3);
+        while stepped < max_fast {
+            let pc_i = (self.pc as usize >> 2) & 1023;
+            let next_i = (self.next_pc as usize >> 2) & 1023;
+            if next_i == ((pc_i + 1) & 1023) {
+                let bl = u32::from(cache.jit_blen[pc_i]);
+                if bl != 0 && (stop_at_any_leader || bl <= cap - stepped) {
+                    break;
+                }
+            }
+            if check_safe && cache.safe_steps_from(self.pc, self.next_pc) == 0 {
+                break;
+            }
+            if !self.try_step_one_fast_op(cache, pc_i, next_i) {
+                break;
+            }
+            stepped += 1;
+        }
+        stepped
     }
 
     /// Execute `steps` ticks already proven safe & quiet by [`Rsp::safe_steps_with`].
@@ -3439,34 +4242,133 @@ impl Rsp {
         #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
         {
             let jit_fn_idx = cache.jit_fn.load(std::sync::atomic::Ordering::Relaxed);
-            if jit_fn_idx != 0 && steps >= 2 {
+            if jit_fn_idx != 0 && steps > 0 {
+                let run_cap = steps.min(u64::from(u32::MAX)) as u32;
                 let pc_i = (self.pc as usize >> 2) & 1023;
                 let next_i = (self.next_pc as usize >> 2) & 1023;
-                let run_cap = steps.min(u64::from(u32::MAX)) as u32;
+                let mut ran;
+                // Direct JIT-leader fast path (zero helper call on the ~90% common case).
                 if next_i == ((pc_i + 1) & 1023)
                     && u32::from(cache.jit_blen[pc_i]).wrapping_sub(1) < run_cap
                 {
                     let new_rem = self.run_jit_inner(jit_fn_idx, run_cap, cache);
-                    let rem_total = steps - u64::from(run_cap - new_rem);
-                    if rem_total == 0 {
-                        return;
+                    ran = run_cap - new_rem;
+                    if ran < run_cap && run_cap - ran <= 3 {
+                        ran += self.step_fast_to_jit(cache, run_cap - ran, false, false);
                     }
-                    self.run_quiet_core(rem_total, cache, false, false);
+                } else {
+                    ran = self.step_fast_to_jit(cache, run_cap, false, false);
+                    if ran < run_cap {
+                        let rem = run_cap - ran;
+                        let p2 = (self.pc as usize >> 2) & 1023;
+                        let n2 = (self.next_pc as usize >> 2) & 1023;
+                        if n2 == ((p2 + 1) & 1023)
+                            && u32::from(cache.jit_blen[p2]).wrapping_sub(1) < rem
+                        {
+                            let new_rem = self.run_jit_inner(jit_fn_idx, rem, cache);
+                            ran += rem - new_rem;
+                            if ran < run_cap && run_cap - ran <= 3 {
+                                ran += self.step_fast_to_jit(cache, run_cap - ran, false, false);
+                            }
+                        }
+                    }
+                }
+                let rem_total = steps - u64::from(ran);
+                if rem_total == 0 {
                     return;
                 }
+                self.run_quiet_core(rem_total, cache, false, false);
+                return;
             }
         }
         self.run_quiet_core(steps, cache, false, false);
     }
 
+    /// Fast inline Wasm SIMD128 non-overlapping copy for 8-byte-multiple slices (`dmem`, `gpr`,
+    /// `vpr`, SP DMA). Uses 128-byte (8x `v128`) unrolled batches to maximize ARM64/x86 SIMD
+    /// load/store pipelining while avoiding V8's out-of-line `WasmMemoryCopy` C++ runtime call.
+    #[inline(never)]
+    fn copy_aligned8(dst: &mut [u8], src: &[u8]) {
+        debug_assert_eq!(dst.len(), src.len());
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        unsafe {
+            use core::arch::wasm32::{v128, v128_load, v128_store};
+            let mut d = dst.as_mut_ptr();
+            let mut s = src.as_ptr();
+            let mut rem = dst.len();
+            while rem >= 128 {
+                let v0 = v128_load(s as *const v128);
+                let v1 = v128_load(s.add(16) as *const v128);
+                let v2 = v128_load(s.add(32) as *const v128);
+                let v3 = v128_load(s.add(48) as *const v128);
+                let v4 = v128_load(s.add(64) as *const v128);
+                let v5 = v128_load(s.add(80) as *const v128);
+                let v6 = v128_load(s.add(96) as *const v128);
+                let v7 = v128_load(s.add(112) as *const v128);
+                v128_store(d as *mut v128, v0);
+                v128_store(d.add(16) as *mut v128, v1);
+                v128_store(d.add(32) as *mut v128, v2);
+                v128_store(d.add(48) as *mut v128, v3);
+                v128_store(d.add(64) as *mut v128, v4);
+                v128_store(d.add(80) as *mut v128, v5);
+                v128_store(d.add(96) as *mut v128, v6);
+                v128_store(d.add(112) as *mut v128, v7);
+                // Prevent LLVM LoopIdiomRecognize from folding back into Wasm `memory.copy`.
+                core::hint::black_box(());
+                s = s.add(128);
+                d = d.add(128);
+                rem -= 128;
+            }
+            if rem >= 64 {
+                let v0 = v128_load(s as *const v128);
+                let v1 = v128_load(s.add(16) as *const v128);
+                let v2 = v128_load(s.add(32) as *const v128);
+                let v3 = v128_load(s.add(48) as *const v128);
+                v128_store(d as *mut v128, v0);
+                v128_store(d.add(16) as *mut v128, v1);
+                v128_store(d.add(32) as *mut v128, v2);
+                v128_store(d.add(48) as *mut v128, v3);
+                s = s.add(64);
+                d = d.add(64);
+                rem -= 64;
+            }
+            while rem >= 16 {
+                v128_store(d as *mut v128, v128_load(s as *const v128));
+                s = s.add(16);
+                d = d.add(16);
+                rem -= 16;
+            }
+            if rem >= 8 {
+                (d as *mut u64).write_unaligned((s as *const u64).read_unaligned());
+            }
+            return;
+        }
+        #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+        dst.copy_from_slice(src);
+    }
+
     /// Snapshot all RSP state that quiet instructions (`rsp_jit`) can modify.
     /// @ref LLP 0003#d4
     #[allow(dead_code)]
-    #[inline]
+    #[inline(never)]
     pub(crate) fn save_quiet_snap(&self, snap: &mut RspQuietSnap) {
-        snap.dmem.copy_from_slice(&*self.dmem);
-        snap.gpr = self.gpr;
-        snap.vpr = self.vpr;
+        Self::copy_aligned8(&mut snap.dmem, &*self.dmem);
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        unsafe {
+            Self::copy_aligned8(
+                core::slice::from_raw_parts_mut(snap.gpr.as_mut_ptr() as *mut u8, 128),
+                core::slice::from_raw_parts(self.gpr.as_ptr() as *const u8, 128),
+            );
+            Self::copy_aligned8(
+                core::slice::from_raw_parts_mut(snap.vpr.as_mut_ptr() as *mut u8, 512),
+                core::slice::from_raw_parts(self.vpr.as_ptr() as *const u8, 512),
+            );
+        }
+        #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+        {
+            snap.gpr = self.gpr;
+            snap.vpr = self.vpr;
+        }
         snap.acc_hi_md = self.acc_hi_md;
         snap.acc_lo = self.acc_lo;
         snap.pc = self.pc;
@@ -3483,11 +4385,25 @@ impl Rsp {
     }
 
     /// Restore RSP state saved by [`Rsp::save_quiet_snap`].
-    #[inline]
+    #[inline(never)]
     pub(crate) fn restore_quiet_snap(&mut self, snap: &RspQuietSnap) {
-        self.dmem.copy_from_slice(&snap.dmem);
-        self.gpr = snap.gpr;
-        self.vpr = snap.vpr;
+        Self::copy_aligned8(&mut *self.dmem, &snap.dmem);
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        unsafe {
+            Self::copy_aligned8(
+                core::slice::from_raw_parts_mut(self.gpr.as_mut_ptr() as *mut u8, 128),
+                core::slice::from_raw_parts(snap.gpr.as_ptr() as *const u8, 128),
+            );
+            Self::copy_aligned8(
+                core::slice::from_raw_parts_mut(self.vpr.as_mut_ptr() as *mut u8, 512),
+                core::slice::from_raw_parts(snap.vpr.as_ptr() as *const u8, 512),
+            );
+        }
+        #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+        {
+            self.gpr = snap.gpr;
+            self.vpr = snap.vpr;
+        }
         self.acc_hi_md = snap.acc_hi_md;
         self.acc_lo = snap.acc_lo;
         self.pc = snap.pc;
@@ -3503,51 +4419,8 @@ impl Rsp {
         self.div_dp = snap.div_dp;
     }
 
-    /// Run `rsp_jit` ahead for up to `max_steps` quiet ticks after snapshotting quiet RSP state.
-    /// Returns the exact number of quiet RSP ticks executed (`0` if JIT cannot advance or skipped).
-    /// Caller guarantees `!halted`, `!single_step`, `!dma_full`, `max_steps < dma_remaining` (when active),
-    /// and fresh `dpc_regs`.
-    #[inline(never)]
-    pub(crate) fn run_quiet_lead(
-        &mut self,
-        max_steps: u32,
-        safe: u32,
-        cache: &ImemCache,
-        snap: &mut RspQuietSnap,
-    ) -> u32 {
-        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-        {
-            use std::sync::atomic::Ordering::Relaxed;
-            if cache.is_exact_safe(self.pc, self.next_pc) {
-                return 0;
-            }
-            let jit_fn_idx = cache.jit_fn.load(Relaxed);
-            if jit_fn_idx != 0 && max_steps >= 2 {
-                let pc_i = (self.pc as usize >> 2) & 1023;
-                let skip = cache.lead_skip[pc_i].load(Relaxed);
-                if skip > 0 {
-                    cache.lead_skip[pc_i].store(skip - 1, Relaxed);
-                    return 0;
-                }
-                let next_i = (self.next_pc as usize >> 2) & 1023;
-                if next_i == ((pc_i + 1) & 1023)
-                    && u32::from(cache.jit_blen[pc_i]).wrapping_sub(1) < max_steps
-                {
-                    self.save_quiet_snap(snap);
-                    let new_rem = self.run_jit_inner(jit_fn_idx, max_steps, cache);
-                    let ran = max_steps - new_rem;
-                    if ran < 36 || ran < safe.saturating_add(16) {
-                        cache.lead_skip[pc_i].store(32, Relaxed);
-                    }
-                    return ran;
-                }
-            }
-        }
-        let _ = (max_steps, safe, cache, snap);
-        0
-    }
-
     /// Roll back a speculative quiet RSP lead chunk and replay the exact `actual_steps` retired by CPU.
+    #[cfg(test)]
     #[inline(never)]
     pub(crate) fn rollback_quiet_lead(
         &mut self,
@@ -3555,6 +4428,7 @@ impl Rsp {
         cache: &ImemCache,
         snap: &RspQuietSnap,
     ) {
+        self.note_ahead_abort(cache, snap.pc, actual_steps);
         self.restore_quiet_snap(snap);
         if actual_steps > 0 {
             self.run_quiet_unchecked_with_cache(u64::from(actual_steps), cache);
@@ -3562,27 +4436,594 @@ impl Rsp {
         }
     }
 
+    // ---- RSP-ahead window engine (LLP 0003#d4) ----
+
+    #[inline(always)]
+    pub(crate) fn clear_pace_guards(&mut self) {
+        if self.pace_guard_n != 0 {
+            self.pace_guard_n = 0;
+            self.pace_guards = [(0, 0); 4];
+        }
+    }
+
+    /// True if physical address `p` falls inside any active RSP-ahead RDRAM store guard.
+    /// Guards are 8-byte aligned and CPU stores are size-aligned, so checking `p` is exact.
+    #[inline(always)]
+    pub(crate) fn pace_guard_hits(&self, p: usize) -> bool {
+        let n = self.pace_guard_n as usize;
+        if n == 0 {
+            return false;
+        }
+        self.pace_guard_hits_cold(p, n)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn pace_guard_hits_cold(&self, p: usize, n: usize) -> bool {
+        for &(lo, len) in &self.pace_guards[..n] {
+            if p.wrapping_sub(lo as usize) < len as usize {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// True if 4 KiB physical page `pg` overlaps any active RSP-ahead RDRAM store guard.
+    #[inline(always)]
+    pub(crate) fn pace_guard_overlaps_page(&self, pg: usize) -> bool {
+        let n = self.pace_guard_n as usize;
+        if n == 0 {
+            return false;
+        }
+        self.pace_guard_overlaps_page_cold(pg, n)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn pace_guard_overlaps_page_cold(&self, pg: usize, n: usize) -> bool {
+        let pp = pg << 12;
+        for &(lo, len) in &self.pace_guards[..n] {
+            let lo = lo as usize;
+            let len = len as usize;
+            if pp < lo + len && lo < pp + 4096 {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Snapshot all RSP state modified by an RSP-ahead window (`Q`/`A`/`B` ticks).
+    /// @ref LLP 0003#d4 [implements]
+    #[allow(dead_code)]
+    #[inline]
+    pub(crate) fn save_ahead_snap(&self, s: &mut RspAheadSnap) {
+        debug_assert_eq!(self.pending_dir, DmaDir::Idle);
+        self.save_quiet_snap(&mut s.quiet);
+        s.mem_addr = self.mem_addr;
+        s.dram_addr = self.dram_addr;
+        s.dma_len = self.dma_len;
+        s.dma_dir = self.dma_dir;
+        s.dma_remaining = self.dma_remaining;
+    }
+
+    #[allow(dead_code)]
+    #[inline]
+    pub(crate) fn restore_ahead_snap(&mut self, s: &RspAheadSnap) {
+        self.restore_quiet_snap(&s.quiet);
+        self.mem_addr = s.mem_addr;
+        self.dram_addr = s.dram_addr;
+        self.dma_len = s.dma_len;
+        self.dma_dir = s.dma_dir;
+        self.dma_remaining = s.dma_remaining;
+    }
+
+    #[inline]
+    pub(crate) fn save_burst_ahead_meta(&mut self) {
+        debug_assert_eq!(self.pending_dir, DmaDir::Idle);
+        self.burst_ahead.mem_addr = self.mem_addr;
+        self.burst_ahead.dram_addr = self.dram_addr;
+        self.burst_ahead.dma_len = self.dma_len;
+        self.burst_ahead.dma_dir = self.dma_dir;
+        self.burst_ahead.dma_remaining = self.dma_remaining;
+        self.burst_ahead.landings = 0;
+    }
+
+    #[inline]
+    pub(crate) fn restore_burst_ahead_meta(&mut self) {
+        self.mem_addr = self.burst_ahead.mem_addr;
+        self.dram_addr = self.burst_ahead.dram_addr;
+        self.dma_len = self.burst_ahead.dma_len;
+        self.dma_dir = self.burst_ahead.dma_dir;
+        self.dma_remaining = self.burst_ahead.dma_remaining;
+        self.burst_ahead.landings = 0;
+    }
+
+    /// Cheap pre-check before taking a snapshot: true iff the very next RSP tick is class Q, A, or B
+    /// (so `run_ahead` will retire at least 1 tick without immediately stopping at a Class C barrier).
+    #[inline]
+    pub(crate) fn can_start_ahead_tick(
+        &self,
+        ram_len: usize,
+        cache: &ImemCache,
+        landing_ok: impl Fn(usize, usize) -> bool,
+    ) -> bool {
+        if self.halted() || self.single_step() || self.pending_dir != DmaDir::Idle {
+            return false;
+        }
+        if self.dma_remaining == 1 {
+            if self.pace_guard_n as usize >= self.pace_guards.len() {
+                return false;
+            }
+            return self
+                .class_b_params(ram_len, cache)
+                .is_some_and(|(_, dram, len)| landing_ok(dram, len));
+        }
+        cache.safe_steps_from(self.pc, self.next_pc) > 0
+            || self.class_a_params(ram_len, cache).is_some()
+    }
+
+    /// Cache-free barrier check used by `Machine::pace_at_barrier` when in step.
+    #[allow(dead_code)]
+    #[inline]
+    pub(crate) fn next_tick_is_barrier(
+        &self,
+        ram_len: usize,
+        landing_ok: impl Fn(usize, usize) -> bool,
+    ) -> bool {
+        if self.halted() || self.single_step() || self.pending_dir != DmaDir::Idle {
+            return true;
+        }
+        let instr = self.fetch();
+        let instr_quiet = ImemCache::is_safe_quiet_instr(instr)
+            && (self.next_pc == (self.pc.wrapping_add(4) & 0xFFC)
+                || !ImemCache::is_branch_or_jump(instr));
+        if self.dma_remaining == 1 {
+            if !instr_quiet
+                || self.dma_dir != DmaDir::ToRsp
+                || (self.dma_len & 0x000F_F000) != 0
+                || (self.mem_addr & 0x1000) != 0
+                || self.pace_guard_n as usize >= self.pace_guards.len()
+            {
+                return true;
+            }
+            let off = (self.mem_addr & 0xFF8) as usize;
+            let len = ((self.dma_len & 0xFFF) | 7) as usize + 1;
+            let dram = (self.dram_addr & DRAM_ADDR_BITS) as usize;
+            return !(off + len <= 4096 && dram + len <= ram_len && landing_ok(dram, len));
+        }
+        if instr_quiet {
+            return false;
+        }
+        if self.dma_remaining == 0 && (instr >> 21) == 0x204 {
+            let rd = (instr >> 11) & 31;
+            if rd == 2 || rd == 3 {
+                let rt = ((instr >> 16) & 31) as usize;
+                let reg = self.gpr[rt] & LEN_BITS;
+                if (reg & 0x000F_F000) == 0 {
+                    let len = ((reg & 0xFFF) | 7) as usize + 1;
+                    let dram = (self.latch_dram_addr & DRAM_ADDR_BITS) as usize;
+                    if dram + len <= ram_len {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    /// Run up to `max` ticks of class Q/A/B from the current state with exact per-tick
+    /// DMA countdown. Stops cleanly before any Class C tick or when `max` ticks are reached.
+    /// Callers must zero `safe_store_map` for any new entries pushed to `self.pace_guards`.
+    /// @ref LLP 0003#d4 [implements]
+    #[inline]
+    pub(crate) fn run_ahead(
+        &mut self,
+        max: u32,
+        ram: &[u8],
+        cache: &ImemCache,
+        landing_ok: impl Fn(usize, usize) -> bool,
+    ) -> AheadRun {
+        self.run_ahead_dyn(max, ram, cache, &landing_ok, false)
+    }
+
+    #[inline(never)]
+    fn run_ahead_dyn(
+        &mut self,
+        max: u32,
+        ram: &[u8],
+        cache: &ImemCache,
+        landing_ok: &dyn Fn(usize, usize) -> bool,
+        exact_cap: bool,
+    ) -> AheadRun {
+        let _ = exact_cap;
+        if max == 0 {
+            return AheadRun {
+                ticks: 0,
+                landings: 0,
+                stop: AheadStop::Cap,
+            };
+        }
+        if self.halted() || self.single_step() || self.pending_dir != DmaDir::Idle {
+            return AheadRun {
+                ticks: 0,
+                landings: 0,
+                stop: AheadStop::Barrier,
+            };
+        }
+        let mut ticks = 0u32;
+        let mut landings = 0u32;
+        while ticks < max {
+            let mut landed_this_iter = false;
+            // Step 1: Class B guarded landing when `dma_remaining == 1`.
+            if self.dma_remaining == 1 {
+                // If a soft-cap stop would immediately decline the JIT block at `self.pc`,
+                // stop BEFORE landing the DMA so the landing and its paired instruction remain
+                // strictly atomic (never committing a DMA one tick early).
+                #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+                if !exact_cap && ticks >= 32 {
+                    let jit_fn_idx = cache.jit_fn.load(std::sync::atomic::Ordering::Relaxed);
+                    if jit_fn_idx != 0 {
+                        let pc_i = (self.pc as usize >> 2) & 1023;
+                        let next_i = (self.next_pc as usize >> 2) & 1023;
+                        if next_i == ((pc_i + 1) & 1023)
+                            && u32::from(cache.jit_blen[pc_i]) > max - ticks
+                        {
+                            return AheadRun {
+                                ticks,
+                                landings,
+                                stop: AheadStop::Cap,
+                            };
+                        }
+                    }
+                }
+                let Some((off, dram, len)) = self.class_b_params(ram.len(), cache) else {
+                    return AheadRun {
+                        ticks,
+                        landings,
+                        stop: AheadStop::Barrier,
+                    };
+                };
+                if !landing_ok(dram, len) {
+                    return AheadRun {
+                        ticks,
+                        landings,
+                        stop: AheadStop::Barrier,
+                    };
+                }
+                let lo_u32 = dram as u32;
+                let len_u32 = len as u32;
+                let cur_n = self.pace_guard_n as usize;
+                let mut dup = false;
+                for &(glo, glen) in &self.pace_guards[..cur_n] {
+                    if glo == lo_u32 && glen == len_u32 {
+                        dup = true;
+                        break;
+                    }
+                }
+                if !dup && cur_n >= self.pace_guards.len() {
+                    return AheadRun {
+                        ticks,
+                        landings,
+                        stop: AheadStop::Barrier,
+                    };
+                }
+                Self::copy_aligned8(&mut self.dmem[off..off + len], &ram[dram..dram + len]);
+                let skip = ((self.dma_len >> 20) & 0xFF8) as usize;
+                self.mem_addr = ((off + len) & 0xFFF) as u32;
+                self.dram_addr = (dram + len + skip) as u32 & DRAM_ADDR_BITS;
+                self.dma_len = (self.dma_len & 0xFF80_0000) | 0xFF8;
+                self.dma_dir = DmaDir::Idle;
+                self.dma_remaining = 0;
+                if !dup {
+                    self.pace_guards[cur_n] = (lo_u32, len_u32);
+                    self.pace_guard_n = (cur_n + 1) as u8;
+                }
+                landings += 1;
+                landed_this_iter = true;
+                // The landing tick's own quiet instruction MUST execute immediately in Step 2;
+                // no soft-cap exit may return with `n == 0` while `landed_this_iter` is true.
+            }
+
+            // Step 2: Quiet stretch up to remaining budget or `dma_remaining - 1`.
+            let rem = max - ticks;
+            let q = if self.dma_remaining > 1 {
+                rem.min(self.dma_remaining - 1)
+            } else {
+                rem
+            };
+            let mut n = 0u32;
+            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+            let jit_fn_idx = cache.jit_fn.load(std::sync::atomic::Ordering::Relaxed);
+            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+            if jit_fn_idx != 0 {
+                let pc_i = (self.pc as usize >> 2) & 1023;
+                let next_i = (self.next_pc as usize >> 2) & 1023;
+                if next_i == ((pc_i + 1) & 1023) {
+                    let bl = u32::from(cache.jit_blen[pc_i]);
+                    if bl != 0 {
+                        if bl <= q {
+                            let new_rem = self.run_jit_inner(jit_fn_idx, q, cache);
+                            n = q - new_rem;
+                        } else if !landed_this_iter && !exact_cap && q == rem && ticks >= 32 {
+                            return AheadRun {
+                                ticks,
+                                landings,
+                                stop: AheadStop::Cap,
+                            };
+                        }
+                    }
+                }
+                if n == 0 {
+                    let soft_stop = !landed_this_iter && !exact_cap && q == rem && ticks >= 32;
+                    n = self.step_fast_to_jit(cache, q, true, soft_stop);
+                    if n < q {
+                        let tail = q - n;
+                        let p2 = (self.pc as usize >> 2) & 1023;
+                        let n2 = (self.next_pc as usize >> 2) & 1023;
+                        if n2 == ((p2 + 1) & 1023) {
+                            let bl = u32::from(cache.jit_blen[p2]);
+                            if bl != 0 {
+                                if bl <= tail {
+                                    let new_rem = self.run_jit_inner(jit_fn_idx, tail, cache);
+                                    n += tail - new_rem;
+                                } else if (!landed_this_iter || n > 0)
+                                    && !exact_cap
+                                    && q == rem
+                                    && ticks + n >= 32
+                                {
+                                    if n > 0 {
+                                        self.advance_dma_countdown(n);
+                                        ticks += n;
+                                    }
+                                    return AheadRun {
+                                        ticks,
+                                        landings,
+                                        stop: AheadStop::Cap,
+                                    };
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if n < q && cache.safe_steps_from(self.pc, self.next_pc) > 0 {
+                #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+                if jit_fn_idx != 0 {
+                    let pc_i = (self.pc as usize >> 2) & 1023;
+                    let next_i = (self.next_pc as usize >> 2) & 1023;
+                    let tail = q - n;
+                    if (!landed_this_iter || n > 0)
+                        && !exact_cap
+                        && q == rem
+                        && ticks + n >= 32
+                        && next_i == ((pc_i + 1) & 1023)
+                        && u32::from(cache.jit_blen[pc_i]) > tail
+                    {
+                        if n > 0 {
+                            self.advance_dma_countdown(n);
+                            ticks += n;
+                        }
+                        return AheadRun {
+                            ticks,
+                            landings,
+                            stop: AheadStop::Cap,
+                        };
+                    } else if tail <= 3 {
+                        n += self.step_fast_to_jit(cache, tail, true, false);
+                    }
+                }
+                if n < q && cache.safe_steps_from(self.pc, self.next_pc) > 0 {
+                    n += self.run_quiet_core(u64::from(q - n), cache, true, false) as u32;
+                }
+            }
+            debug_assert!(!landed_this_iter || n > 0, "Class B DMA landing must charge at least 1 tick");
+            if n > 0 {
+                self.advance_dma_countdown(n);
+                ticks += n;
+                if ticks >= max {
+                    return AheadRun {
+                        ticks,
+                        landings,
+                        stop: AheadStop::Cap,
+                    };
+                }
+                if n == q {
+                    // Reached `dma_remaining == 1`; loop to Step 1.
+                    continue;
+                }
+            }
+
+            // Step 3: Quiet stretch stopped early at a statically unsafe instruction.
+            // Execute Class A (idle single-row DMA start `MTC0 c2/c3`), else stop at Barrier.
+            if let Some((dir, reg, len)) = self.class_a_params(ram.len(), cache) {
+                self.mem_addr = self.latch_mem_addr;
+                self.dram_addr = self.latch_dram_addr;
+                self.dma_len = reg;
+                self.dma_dir = dir;
+                self.dma_remaining = 1 + (len >> 3) as u32;
+                let delay = self.next_pc;
+                self.pc = delay;
+                self.next_pc = (delay + 4) & 0xFFC;
+                ticks += 1;
+                continue;
+            }
+            return AheadRun {
+                ticks,
+                landings,
+                stop: AheadStop::Barrier,
+            };
+        }
+        AheadRun {
+            ticks,
+            landings,
+            stop: AheadStop::Cap,
+        }
+    }
+
+    /// Restore `s`, clear guards, and replay exactly `consumed` ticks via `run_ahead`.
+    /// Returns the number of Class B landings replayed so the caller can update `profile.sp_dmas`.
+    /// Leaves `pace_guards` empty on return (`W4`/`W5`).
+    /// @ref LLP 0003#d4 [implements]
+    #[allow(dead_code)]
+    #[inline(never)]
+    pub(crate) fn rollback_ahead(
+        &mut self,
+        consumed: u32,
+        ram: &[u8],
+        cache: &ImemCache,
+        s: &RspAheadSnap,
+    ) -> u32 {
+        self.restore_ahead_snap(s);
+        self.clear_pace_guards();
+        if consumed == 0 {
+            return 0;
+        }
+        let r = self.run_ahead_dyn(consumed, ram, cache, &|_, _| true, true);
+        debug_assert_eq!(r.ticks, consumed);
+        self.clear_pace_guards();
+        r.landings
+    }
+
+    /// Rollback for the interpreter's in-burst ahead window (quiet snap + `burst_ahead` DMA meta).
+    #[inline(never)]
+    pub(crate) fn rollback_burst_ahead(
+        &mut self,
+        consumed: u32,
+        ram: &[u8],
+        cache: &ImemCache,
+        snap: &RspQuietSnap,
+    ) -> u32 {
+        self.note_ahead_abort(cache, snap.pc, consumed);
+        self.restore_quiet_snap(snap);
+        self.restore_burst_ahead_meta();
+        self.clear_pace_guards();
+        if consumed == 0 {
+            return 0;
+        }
+        let r = self.run_ahead_dyn(consumed, ram, cache, &|_, _| true, true);
+        debug_assert_eq!(r.ticks, consumed);
+        self.clear_pace_guards();
+        r.landings
+    }
+
+    // ---- Deterministic leaky-bucket ahead heuristics (W6) ----
+
+    #[inline(always)]
+    pub(crate) fn lead_cap(&self, cache: &ImemCache) -> u16 {
+        cache.lead_cap.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Check and decrement per-PC and global backoff skip counters. Returns `true` if skipped.
+    #[inline]
+    pub(crate) fn check_ahead_skip(&self, cache: &ImemCache) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        let gskip = cache.lead_global_skip.load(Relaxed);
+        if gskip > 0 {
+            cache.lead_global_skip.store(gskip - 1, Relaxed);
+            return true;
+        }
+        let pc_i = (self.pc as usize >> 2) & 1023;
+        let skip = cache.lead_skip[pc_i].load(Relaxed);
+        if skip > 0 {
+            cache.lead_skip[pc_i].store(skip - 1, Relaxed);
+            return true;
+        }
+        false
+    }
+
+    #[inline]
+    pub(crate) fn note_short_ahead(&self, cache: &ImemCache, start_pc: u16) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let pc_i = (start_pc as usize >> 2) & 1023;
+        cache.lead_skip[pc_i].store(32, Relaxed);
+        cache.lead_dirty.store(1, Relaxed);
+    }
+
+    #[inline]
+    pub(crate) fn note_ahead_commit(&self, cache: &ImemCache) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let credit = cache.lead_rb_credit.load(Relaxed);
+        if credit > 0 {
+            cache.lead_rb_credit.store(credit - 1, Relaxed);
+        }
+        let cur_cap = cache.lead_cap.load(Relaxed);
+        if cur_cap < 768 {
+            cache
+                .lead_cap
+                .store(cur_cap.saturating_add(48).min(768), Relaxed);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn note_ahead_abort(&self, cache: &ImemCache, start_pc: u16, actual_steps: u32) {
+        use std::sync::atomic::Ordering::Relaxed;
+        cache.lead_pending.store(0, Relaxed);
+        let credit = cache.lead_rb_credit.load(Relaxed).saturating_add(2).min(32);
+        cache.lead_rb_credit.store(credit, Relaxed);
+        cache.lead_dirty.store(1, Relaxed);
+        let cur_cap = cache.lead_cap.load(Relaxed);
+        let target_cap = actual_steps.clamp(192, 768) as u16;
+        if target_cap < cur_cap {
+            let next_cap = ((u32::from(cur_cap) + u32::from(target_cap)) / 2) as u16;
+            cache.lead_cap.store(next_cap.max(192), Relaxed);
+        }
+        if credit >= 20 {
+            let pc_i = (start_pc as usize >> 2) & 1023;
+            let cur_skip = cache.lead_skip[pc_i].load(Relaxed);
+            cache.lead_skip[pc_i].store(cur_skip.saturating_add(16).min(64), Relaxed);
+            let cur_gskip = cache.lead_global_skip.load(Relaxed);
+            let gskip_add = if credit >= 28 { 16 } else { 4 };
+            cache
+                .lead_global_skip
+                .store(cur_gskip.saturating_add(gskip_add).min(24), Relaxed);
+        }
+    }
+
     /// Execute up to `max_steps` quiet ticks, preferring to stop cleanly at a JIT block leader
     /// rather than interpreting a trailing `rem < blen` tail in Rust when the caller intends
-    /// to continue stepping. Always executes at least 1 step (falls back to `run_quiet_core`
-    /// if the JIT cannot advance at least one block).
+    /// to continue stepping. Returns `0` when already positioned at a compiled JIT block leader
+    /// whose length exceeds `max_steps`, allowing the caller to accumulate debt until the full
+    /// block can run in `rsp_jit` without stepping mid-block into `run_quiet_core`.
     #[inline(never)]
     pub(crate) fn run_quiet_jit_prefer(&mut self, max_steps: u64, cache: &ImemCache) -> u64 {
         #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
         {
             let jit_fn_idx = cache.jit_fn.load(std::sync::atomic::Ordering::Relaxed);
-            if jit_fn_idx != 0 && max_steps >= 2 {
+            if jit_fn_idx != 0 && max_steps >= 1 {
+                let run_cap = max_steps.min(u64::from(u32::MAX)) as u32;
                 let pc_i = (self.pc as usize >> 2) & 1023;
                 let next_i = (self.next_pc as usize >> 2) & 1023;
-                let run_cap = max_steps.min(u64::from(u32::MAX)) as u32;
-                if next_i == ((pc_i + 1) & 1023)
-                    && u32::from(cache.jit_blen[pc_i]).wrapping_sub(1) < run_cap
-                {
-                    let new_rem = self.run_jit_inner(jit_fn_idx, run_cap, cache);
-                    let ran = u64::from(run_cap - new_rem);
-                    if ran > 0 {
-                        return ran;
+                let bl = u32::from(cache.jit_blen[pc_i]);
+                if next_i == ((pc_i + 1) & 1023) && bl != 0 {
+                    if bl <= run_cap {
+                        let new_rem = self.run_jit_inner(jit_fn_idx, run_cap, cache);
+                        let ran = u64::from(run_cap - new_rem);
+                        if ran > 0 {
+                            return ran;
+                        }
+                    } else {
+                        return 0;
                     }
+                }
+                let stepped = self.step_fast_to_jit(cache, run_cap, false, true);
+                let rem = run_cap - stepped;
+                if rem == 0 {
+                    return u64::from(stepped);
+                }
+                if stepped > 0 {
+                    let p2 = (self.pc as usize >> 2) & 1023;
+                    let n2 = (self.next_pc as usize >> 2) & 1023;
+                    let bl2 = u32::from(cache.jit_blen[p2]);
+                    if n2 == ((p2 + 1) & 1023) && bl2 != 0 {
+                        if bl2 <= rem {
+                            let new_rem = self.run_jit_inner(jit_fn_idx, rem, cache);
+                            return u64::from(stepped + (rem - new_rem));
+                        } else {
+                            return u64::from(stepped);
+                        }
+                    }
+                    return u64::from(stepped)
+                        + self.run_quiet_core(max_steps - u64::from(stepped), cache, false, true);
                 }
             }
         }
@@ -3664,19 +5105,6 @@ impl Rsp {
         let mut done = 0u64;
         #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
         let jit_fn_idx = cache.jit_fn.load(std::sync::atomic::Ordering::Relaxed);
-        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-        if jit_fn_idx != 0 && max_steps >= 2 && next_i == ((pc_i + 1) & 1023) {
-            let run_cap = max_steps.min(u64::from(u32::MAX)) as u32;
-            if u32::from(cache.jit_blen[pc_i]).wrapping_sub(1) < run_cap {
-                let new_rem = self.run_jit_inner(jit_fn_idx, run_cap, cache);
-                done = u64::from(run_cap - new_rem);
-                if done >= max_steps {
-                    return done;
-                }
-                pc_i = (self.pc as usize >> 2) & 1023;
-                next_i = (self.next_pc as usize >> 2) & 1023;
-            }
-        }
         let mut target = if until_unsafe {
             let s = cache.safe_steps_from((pc_i << 2) as u16, (next_i << 2) as u16);
             if s == 0 {
@@ -3702,7 +5130,7 @@ impl Rsp {
             }
             while rem != 0 {
                 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-                if jit_fn_idx != 0 && next_i == ((pc_i + 1) & 1023) {
+                if jit_fn_idx != 0 && (until_unsafe || rem > 1) && next_i == ((pc_i + 1) & 1023) {
                     let bl = u32::from(cache.jit_blen[pc_i & 1023]);
                     if bl != 0 {
                         if until_unsafe {
@@ -3718,8 +5146,18 @@ impl Rsp {
                                 next_i = (self.next_pc as usize >> 2) & 1023;
                                 if ran > 0 {
                                     done = cur_done + u64::from(ran);
+                                    if prefer_jit_stop
+                                        && (new_rem < 32
+                                            || cache.safe_steps_from(self.pc, self.next_pc) == 0)
+                                    {
+                                        return done;
+                                    }
                                     break;
                                 }
+                            } else if prefer_jit_stop && cur_done > 0 {
+                                self.pc = (pc_i << 2) as u16;
+                                self.next_pc = (next_i << 2) as u16;
+                                return cur_done;
                             }
                         } else if bl <= rem {
                             self.pc = (pc_i << 2) as u16;
@@ -4410,16 +5848,37 @@ impl Rsp {
         #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
         {
             let jit_fn_idx = c.jit_fn.load(std::sync::atomic::Ordering::Relaxed);
-            if jit_fn_idx != 0 && limit >= 2 {
+            if jit_fn_idx != 0 && limit > 0 {
+                let run_cap = limit.min(u64::from(u32::MAX)) as u32;
                 let pc_i = (self.pc as usize >> 2) & 1023;
                 let next_i = (self.next_pc as usize >> 2) & 1023;
-                let run_cap = limit.min(u64::from(u32::MAX)) as u32;
+                let mut ran;
                 if next_i == ((pc_i + 1) & 1023)
                     && u32::from(c.jit_blen[pc_i]).wrapping_sub(1) < run_cap
                 {
                     let new_rem = self.run_jit_inner(jit_fn_idx, run_cap, c);
-                    ticks = u64::from(run_cap - new_rem);
+                    ran = run_cap - new_rem;
+                    if ran < run_cap && run_cap - ran <= 3 {
+                        ran += self.step_fast_to_jit(c, run_cap - ran, true, false);
+                    }
+                } else {
+                    ran = self.step_fast_to_jit(c, run_cap, true, false);
+                    if ran < run_cap {
+                        let rem = run_cap - ran;
+                        let p2 = (self.pc as usize >> 2) & 1023;
+                        let n2 = (self.next_pc as usize >> 2) & 1023;
+                        if n2 == ((p2 + 1) & 1023)
+                            && u32::from(c.jit_blen[p2]).wrapping_sub(1) < rem
+                        {
+                            let new_rem = self.run_jit_inner(jit_fn_idx, rem, c);
+                            ran += rem - new_rem;
+                            if ran < run_cap && run_cap - ran <= 3 {
+                                ran += self.step_fast_to_jit(c, run_cap - ran, true, false);
+                            }
+                        }
+                    }
                 }
+                ticks = u64::from(ran);
             }
         }
         if ticks < limit && c.safe_steps_from(self.pc, self.next_pc) > 0 {
@@ -5729,9 +7188,14 @@ impl Rsp {
     /// heap buffers and preserving `self.imem_cache` across rollback restores.
     pub(crate) fn restore_from(&mut self, src: &Rsp) {
         self.dmem.copy_from_slice(&src.dmem[..]);
-        if !ImemCache::eq_imem(&self.imem, &src.imem) {
-            self.imem.copy_from_slice(&src.imem[..]);
-            self.imem_cache.invalidate();
+        if !self.imem.ptr_eq(&src.imem) {
+            if !ImemCache::eq_imem(&self.imem, &src.imem) {
+                self.imem_cache.invalidate();
+            }
+            self.imem = src.imem.clone();
+        }
+        if let Some(ref c) = self.imem_cache.active {
+            c.reset_lead_heuristics();
         }
         self.dpc_regs = src.dpc_regs.clone();
         self.gpr = src.gpr;
@@ -5759,6 +7223,8 @@ impl Rsp {
         self.div_in = src.div_in;
         self.div_out = src.div_out;
         self.div_dp = src.div_dp;
+        self.clear_pace_guards();
+        self.burst_ahead = BurstAheadMeta::default();
     }
 
     /// Write [`STATE_BYTES`] directly into `out` without temporary heap allocations.
@@ -5903,8 +7369,8 @@ impl Rsp {
             _ => return None,
         };
         Some(Self {
-            dmem: Box::new(bytes[mem_at..mem_at + 4096].try_into().unwrap()),
-            imem: Box::new(bytes[mem_at + 4096..div_at].try_into().unwrap()),
+            dmem: RspDmem::from_slice(&bytes[mem_at..mem_at + 4096]),
+            imem: RspImem::from_slice(&bytes[mem_at + 4096..div_at]),
             imem_cache: ImemCacheSlot::default(),
             dpc_regs: DpcRegsCache::default(),
             gpr,
@@ -5939,6 +7405,9 @@ impl Rsp {
             div_in,
             div_out,
             div_dp: div_dp_raw == 1,
+            pace_guards: [(0, 0); 4],
+            pace_guard_n: 0,
+            burst_ahead: BurstAheadMeta::default(),
         })
     }
 
@@ -6087,7 +7556,15 @@ impl Rsp {
         h = mix(h, al);
         h = mix(h, ah);
         h = mix(h, hash4k(&self.dmem));
-        mix(h, hash4k(&self.imem))
+        let imem_h = match self.imem.cached_sync_hash() {
+            Some(v) => v,
+            None => {
+                let v = hash4k(&self.imem);
+                self.imem.set_cached_sync_hash(v);
+                v
+            }
+        };
+        mix(h, imem_h)
     }
 }
 
@@ -8711,5 +10188,453 @@ mod tests {
         let cb = slot.get_or_build(&imem_b).clone();
         assert_eq!(cb.jit_end, 82);
         assert!(std::sync::Arc::ptr_eq(&ca, &cb));
+    }
+
+    #[test]
+    fn rsp_dmem_imem_cow_and_sync_hash_cache_invalidation() {
+        let mut a = Rsp::new();
+        for idx in 0..4096 {
+            a.dmem[idx] = (idx.wrapping_mul(37) ^ 0xA5) as u8;
+            a.imem[idx] = (idx.wrapping_mul(53) ^ 0x5A) as u8;
+        }
+        let h_a1 = a.sync_hash_into(0x1234_5678);
+        assert!(a.imem.cached_sync_hash().is_some(), "sync_hash_into must cache IMEM hash");
+        assert_eq!(a.sync_hash_into(0x1234_5678), h_a1);
+
+        // Clone shares IMEM (O(1) CoW) and keeps DMEM independent.
+        let snap = a.clone();
+        assert!(a.imem.ptr_eq(&snap.imem));
+        assert_eq!(snap.sync_hash_into(0x1234_5678), h_a1);
+
+        // Mutating live IMEM detaches CoW and invalidates cached IMEM sync hash.
+        a.imem[128] ^= 0xFF;
+        assert!(!a.imem.ptr_eq(&snap.imem));
+        assert!(a.imem.cached_sync_hash().is_none());
+        let h_a2 = a.sync_hash_into(0x1234_5678);
+        assert_ne!(h_a2, h_a1);
+        assert_eq!(snap.sync_hash_into(0x1234_5678), h_a1);
+
+        // restore_from restores DMEM/IMEM and re-shares snapshot IMEM via ptr_eq.
+        a.dmem[0] ^= 0xFF;
+        a.restore_from(&snap);
+        assert!(a.imem.ptr_eq(&snap.imem));
+        assert_eq!(a.sync_hash_into(0x1234_5678), h_a1);
+        assert_eq!(a, snap);
+    }
+
+    #[test]
+    fn carry_free_mac_and_16bit_vadd_vsub_match_reference_extremes() {
+        // Exhaustively verify extreme lane combinations for VMADM/VMADN/VMACF/VMACU and
+        // VADD/VSUB (with carry/borrow in {0, 1}) across all 8 lanes against exact 48-bit arithmetic.
+        let vals: [i16; 8] = [-32768, 32767, -1, 0, 1, -32767, 32766, 16384];
+        let acc_lo_seeds: [u16; 6] = [0x0000, 0x0001, 0x7FFF, 0x8000, 0xFFFE, 0xFFFF];
+        let mut ram = [0u8; 64];
+        let mut mi = 0u32;
+
+        // Reference 48-bit multiply-accumulate oracle.
+        let ref_mac = |funct: u32, vs: i16, vt: i16, hi: u16, md: u16, lo: u16| -> (u16, u16, u16, u16) {
+            let acc: i64 = ((hi as i16 as i64) << 32) | ((md as i64) << 16) | (lo as i64);
+            let res: i64 = match funct {
+                0x08 | 0x09 => acc + (i64::from(vs) * i64::from(vt) * 2),
+                0x0D => acc + (i64::from(vs) * i64::from(vt as u16)),
+                0x0E => acc + (i64::from(vs as u16) * i64::from(vt)),
+                _ => unreachable!(),
+            };
+            let n_hi = ((res >> 32) & 0xFFFF) as u16;
+            let n_md = ((res >> 16) & 0xFFFF) as u16;
+            let n_lo = (res & 0xFFFF) as u16;
+            let acc_s32 = ((n_hi as i16 as i32) << 16) | (n_md as i32);
+            let vd: u16 = match funct {
+                0x08 | 0x0D => acc_s32.clamp(-32768, 32767) as i16 as u16,
+                0x09 => {
+                    if acc_s32 < 0 {
+                        0
+                    } else if acc_s32 >= 0x8000 {
+                        0xFFFF
+                    } else {
+                        acc_s32 as u16
+                    }
+                }
+                0x0E => {
+                    if acc_s32 > 32767 {
+                        0xFFFF
+                    } else if acc_s32 < -32768 {
+                        0x0000
+                    } else {
+                        n_lo
+                    }
+                }
+                _ => unreachable!(),
+            };
+            (vd, n_hi, n_md, n_lo)
+        };
+
+        for funct in [0x08u32, 0x09, 0x0D, 0x0E] {
+            for &alo in &acc_lo_seeds {
+                for &amd in &[0x0000u16, 0x7FFF, 0x8000, 0xFFFF] {
+                    for &ahi in &[0x0000u16, 0x7FFF, 0x8000, 0xFFFF] {
+                        for rot in 0..8 {
+                            let mut rsp = Rsp::new();
+                            let vop = (0x12 << 26) | (1 << 25) | (2 << 16) | (1 << 11) | (3 << 6) | funct;
+                            rsp.imem[0..4].copy_from_slice(&vop.to_be_bytes());
+                            rsp.imem[4..8].copy_from_slice(&BREAK.to_be_bytes());
+                            rsp.status &= !HALT;
+                            rsp.pc = 0;
+                            rsp.next_pc = 4;
+                            for lane in 0..8 {
+                                rsp.vpr[1][lane] = vals[lane] as u16;
+                                rsp.vpr[2][lane] = vals[(lane + rot) & 7] as u16;
+                                rsp.acc_lo[lane] = alo;
+                                let hm = ((ahi as i16 as i32) << 16) | (amd as i32);
+                                rsp.acc_hi_md[lane >> 2][lane & 3] = hm;
+                            }
+                            rsp.tick(&mut ram, &mut mi).unwrap();
+                            let got_hi = rsp.acc_hi();
+                            let got_md = rsp.acc_md();
+                            for lane in 0..8 {
+                                let (evd, ehi, emd, elo) = ref_mac(
+                                    funct,
+                                    vals[lane],
+                                    vals[(lane + rot) & 7],
+                                    ahi,
+                                    amd,
+                                    alo,
+                                );
+                                assert_eq!(
+                                    (rsp.vpr[3][lane], got_hi[lane], got_md[lane], rsp.acc_lo[lane]),
+                                    (evd, ehi, emd, elo),
+                                    "funct={funct:#x} lane={lane} rot={rot}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // VADD / VSUB with carry/borrow in {0, 1} across all extreme pairs.
+        for funct in [0x10u32, 0x11] {
+            for carry_mask in [0x00u16, 0x55, 0xAA, 0xFF] {
+                for rot in 0..8 {
+                    let mut rsp = Rsp::new();
+                    let vop = (0x12 << 26) | (1 << 25) | (2 << 16) | (1 << 11) | (3 << 6) | funct;
+                    rsp.imem[0..4].copy_from_slice(&vop.to_be_bytes());
+                    rsp.imem[4..8].copy_from_slice(&BREAK.to_be_bytes());
+                    rsp.status &= !HALT;
+                    rsp.pc = 0;
+                    rsp.next_pc = 4;
+                    rsp.vco = carry_mask | 0xA500;
+                    for lane in 0..8 {
+                        rsp.vpr[1][lane] = vals[lane] as u16;
+                        rsp.vpr[2][lane] = vals[(lane + rot) & 7] as u16;
+                    }
+                    rsp.tick(&mut ram, &mut mi).unwrap();
+                    assert_eq!(rsp.vco, 0);
+                    for lane in 0..8 {
+                        let s = i32::from(vals[lane]);
+                        let t = i32::from(vals[(lane + rot) & 7]);
+                        let c = i32::from((carry_mask >> lane) & 1);
+                        let sum = if funct == 0x10 { s + t + c } else { s - t - c };
+                        let exp_vd = sum.clamp(-32768, 32767) as i16 as u16;
+                        let exp_lo = sum as u16;
+                        assert_eq!(
+                            (rsp.vpr[3][lane], rsp.acc_lo[lane]),
+                            (exp_vd, exp_lo),
+                            "funct={funct:#x} carry={carry_mask:#x} lane={lane} rot={rot}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rollback_quiet_lead_adaptive_backoff_and_restore_from_reset() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut rsp = Rsp::new();
+        // Simple countdown loop in IMEM
+        let prog = [
+            i(9, A0, A0, 1), // 0x00: addiu a0, a0, 1
+            i(9, A1, A1, -1), // 0x04: addiu a1, a1, -1
+            (5u32 << 26) | ((A1 as u32) << 21) | 0xFFFD, // 0x08: bne a1, r0, -3 (0x00)
+            0, // 0x0C: nop
+            BREAK,
+        ];
+        for (idx, w) in prog.iter().enumerate() {
+            rsp.imem[idx * 4..idx * 4 + 4].copy_from_slice(&w.to_be_bytes());
+        }
+        rsp.status &= !HALT;
+        rsp.pc = 0;
+        rsp.next_pc = 4;
+        rsp.gpr[A1 as usize] = 200;
+
+        let saved = rsp.clone();
+        let cache = rsp.take_imem_cache();
+        let mut snap = RspQuietSnap::default();
+        rsp.save_quiet_snap(&mut snap);
+
+        // 1) Isolated rollbacks (< 10 consecutive, credit < 20) smoothly shrink lead_cap
+        //    toward actual_steps.clamp(192, 768) without engaging per-PC or global skip.
+        let mut expected_cap = 768u16;
+        for step in 1..=9u8 {
+            rsp.rollback_quiet_lead(12, &cache, &snap);
+            expected_cap = ((u32::from(expected_cap) + 192) / 2) as u16;
+            assert_eq!(cache.lead_rb_credit.load(Relaxed), step * 2);
+            assert_eq!(cache.lead_cap.load(Relaxed), expected_cap);
+            assert_eq!(cache.lead_global_skip.load(Relaxed), 0);
+            assert_eq!(cache.lead_skip[0].load(Relaxed), 0);
+            assert_eq!(cache.lead_dirty.load(Relaxed), 1);
+        }
+
+        // 2) Sustained rollback storm (10th consecutive rollback, credit = 20 >= 20) engages
+        //    per-PC skip and global skip while keeping lead_cap clamped at >= 192.
+        rsp.rollback_quiet_lead(12, &cache, &snap);
+        expected_cap = ((u32::from(expected_cap) + 192) / 2) as u16;
+        assert_eq!(cache.lead_rb_credit.load(Relaxed), 20);
+        assert_eq!(cache.lead_cap.load(Relaxed), expected_cap.max(192));
+        assert_eq!(cache.lead_global_skip.load(Relaxed), 4);
+        assert_eq!(cache.lead_skip[0].load(Relaxed), 16);
+
+        // 3) Commits recover lead_cap smoothly (+48/commit up to 768) and decay credit (-1),
+        //    then a subsequent abort with medium actual_steps converges lead_cap toward actual_steps.
+        for _ in 0..8 {
+            rsp.note_ahead_commit(&cache);
+        }
+        let recovered_cap = cache.lead_cap.load(Relaxed);
+        assert_eq!(recovered_cap, (expected_cap.max(192) + 8 * 48).min(768));
+        assert_eq!(cache.lead_rb_credit.load(Relaxed), 12);
+        rsp.rollback_quiet_lead(240, &cache, &snap);
+        assert_eq!(cache.lead_rb_credit.load(Relaxed), 14);
+        assert_eq!(
+            cache.lead_cap.load(Relaxed),
+            ((u32::from(recovered_cap) + 240) / 2) as u16
+        );
+
+        // 4) Restoring via Rsp::restore_from clears all transient lead heuristics in O(1) once dirty.
+        rsp.put_imem_cache(cache);
+        rsp.restore_from(&saved);
+        let cache2 = rsp.take_imem_cache();
+        assert_eq!(cache2.lead_dirty.load(Relaxed), 0);
+        assert_eq!(cache2.lead_rb_credit.load(Relaxed), 0);
+        assert_eq!(cache2.lead_cap.load(Relaxed), 768);
+        assert_eq!(cache2.lead_global_skip.load(Relaxed), 0);
+        assert_eq!(cache2.lead_skip[0].load(Relaxed), 0);
+        rsp.put_imem_cache(cache2);
+        assert_eq!(rsp.gpr[A0 as usize], saved.gpr[A0 as usize]);
+        assert_eq!(rsp.gpr[A1 as usize], saved.gpr[A1 as usize]);
+    }
+
+    #[test]
+    fn post_jit_dynamic_leader_recompile_is_bounded() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut rsp = Rsp::new();
+        // Straight-line safe instructions so word index 2 is mid-block (`jit_blen[2] == 0`).
+        let prog = [
+            i(9, A0, A0, 1),
+            i(9, A0, A0, 1),
+            i(9, A0, A0, 1),
+            i(9, A0, A0, 1),
+            BREAK,
+        ];
+        for (idx, w) in prog.iter().enumerate() {
+            rsp.imem[idx * 4..idx * 4 + 4].copy_from_slice(&w.to_be_bytes());
+        }
+        let cache = rsp.take_imem_cache();
+        assert_eq!(cache.jit_blen[2], 0);
+        cache.jit_fn.store(1, Relaxed);
+        for _ in 0..7 {
+            cache.record_post_jit_leader(2);
+            assert_eq!(cache.recompile_ready.load(Relaxed), 0);
+        }
+        cache.record_post_jit_leader(2);
+        assert_eq!(cache.recompile_ready.load(Relaxed), 1);
+
+        let r1 = cache.rebuild_with_extra_leaders();
+        assert_eq!(r1.recompiles.load(Relaxed), 1);
+        assert_ne!(r1.jit_blen[2], 0, "recompiled cache must bake dynamic leader 2");
+        r1.jit_fn.store(2, Relaxed);
+        for _ in 0..32 {
+            r1.record_post_jit_leader(3);
+        }
+        assert_eq!(r1.recompile_ready.load(Relaxed), 1);
+
+        let r2 = r1.rebuild_with_extra_leaders();
+        assert_eq!(r2.recompiles.load(Relaxed), 2);
+        assert_ne!(r2.jit_blen[3], 0);
+        r2.jit_fn.store(3, Relaxed);
+        for _ in 0..64 {
+            r2.record_post_jit_leader(1);
+        }
+        assert_eq!(
+            r2.recompile_ready.load(Relaxed),
+            0,
+            "recompiles must stay capped at 2"
+        );
+        rsp.put_imem_cache(cache);
+    }
+
+    #[test]
+    fn try_step_one_fast_op_matches_tick_and_guards_zero_reg() {
+        struct MockDpc([u32; 4]);
+        impl DpcBus for MockDpc {
+            fn read_dpc(&self, reg: u32) -> Option<u32> {
+                self.0.get(reg as usize).copied()
+            }
+            fn write_dpc(
+                &mut self,
+                _reg: u32,
+                _v: u32,
+                _ram: &mut [u8],
+                _dmem: &[u8; 4096],
+                _mi: &mut u32,
+            ) -> Option<Result<Option<(usize, usize)>, ()>> {
+                None
+            }
+        }
+        let dpc_vals = [0x1111_0000, 0x2222_0000, 0x3333_0000, 0x0000_0055];
+        let mfc0 = |rt: u32, rd: u32| (0x10u32 << 26) | (rt << 16) | (rd << 11);
+        let mtc0 = |rt: u32, rd: u32| (0x10u32 << 26) | (4 << 21) | (rt << 16) | (rd << 11);
+        let jmp = |idx: u32| (2u32 << 26) | (idx & 1023);
+        let jal = |idx: u32| (3u32 << 26) | (idx & 1023);
+
+        // Every handled fast op (including $zero-dest variants, wraparound DMEM, negative LH,
+        // shifts, logic, branches, J/JAL/JR, MFC0/MTC0 semaphore & latches, and delay-slot
+        // handoffs) plus one unhandled op (SLTIU) to confirm fallback leaves state untouched.
+        let cases: &[(&str, u32, u16, u16, bool)] = &[
+            ("nop", NOP, 0x000, 0x004, true),
+            ("addiu_pos", i(9, A1, A0, 123), 0x004, 0x008, true),
+            ("addiu_neg", i(9, A1, A0, -45), 0x008, 0x00C, true),
+            ("addiu_zero", i(9, A1, R0, 77), 0x00C, 0x010, true),
+            ("addu", r(0x21, A1, A2, A0, 0), 0x010, 0x014, true),
+            ("addu_zero", r(0x21, A1, A2, R0, 0), 0x014, 0x018, true),
+            ("subu", r(0x23, A1, A2, A0, 0), 0x018, 0x01C, true),
+            ("subu_zero", r(0x23, A1, A2, R0, 0), 0x01C, 0x020, true),
+            ("sll_7", r(0x00, R0, A1, A0, 7), 0x020, 0x024, true),
+            ("srl_5", r(0x02, R0, A1, A0, 5), 0x024, 0x028, true),
+            ("srl_31", r(0x02, R0, A2, A0, 31), 0x028, 0x02C, true),
+            ("srl_zero", r(0x02, R0, A1, R0, 3), 0x02C, 0x030, true),
+            ("sra_neg", r(0x03, R0, A2, A0, 4), 0x030, 0x034, true),
+            ("and_op", r(0x24, A1, A2, A0, 0), 0x034, 0x038, true),
+            ("or_op", r(0x25, A1, A2, A0, 0), 0x038, 0x03C, true),
+            ("xor_op", r(0x26, A1, A2, A0, 0), 0x03C, 0x040, true),
+            ("andi_op", i(0x0C, A1, A0, 0x0FF0), 0x040, 0x044, true),
+            ("ori_op", ori(A0, A1, 0x1234), 0x044, 0x048, true),
+            ("lui_op", lui(A0, 0xABCD), 0x048, 0x04C, true),
+            ("lbu_op", i(0x24, R0, A0, 0x012), 0x04C, 0x050, true),
+            ("lh_pos", i(0x21, R0, A0, 0x010), 0x050, 0x054, true),
+            ("lh_neg", i(0x21, R0, A0, 0x012), 0x054, 0x058, true),
+            ("lh_wrap", i(0x21, R0, A0, 0x0FFF), 0x058, 0x05C, true),
+            ("lh_zero", i(0x21, R0, R0, 0x012), 0x05C, 0x060, true),
+            ("lhu_neg", i(0x25, R0, A0, 0x012), 0x060, 0x064, true),
+            ("lw_norm", i(0x23, R0, A0, 0x010), 0x064, 0x068, true),
+            ("lw_wrap", i(0x23, R0, A0, 0x0FFE), 0x068, 0x06C, true),
+            ("lw_zero", i(0x23, R0, R0, 0x010), 0x06C, 0x070, true),
+            ("sb_op", i(0x28, R0, A1, 0x041), 0x070, 0x074, true),
+            ("sh_wrap", i(0x29, R0, A1, 0x0FFF), 0x074, 0x078, true),
+            ("sw_norm", i(0x2B, R0, A1, 0x040), 0x078, 0x07C, true),
+            ("sw_wrap", i(0x2B, R0, A2, 0x0FFD), 0x07C, 0x080, true),
+            ("beq_taken", i(4, A1, A1, 5), 0x080, 0x084, true),
+            ("beq_nottaken", i(4, A1, A2, 5), 0x084, 0x088, true),
+            ("bne_taken", i(5, A1, A2, -3), 0x088, 0x08C, true),
+            ("bne_nottaken", i(5, A1, A1, -3), 0x08C, 0x090, true),
+            ("j_norm", jmp(0x0AB), 0x090, 0x094, true),
+            ("jal_norm", jal(0x123), 0x094, 0x098, true),
+            ("jal_wrap", jal(0x005), 0xFF8, 0xFFC, true),
+            ("jr_reg", r(0x08, A3, R0, R0, 0), 0x098, 0x09C, true),
+            ("mfc0_status", mfc0(A0, 4), 0x0A0, 0x0A4, true),
+            ("mfc0_sem_acquire", mfc0(A0, 7), 0x0A4, 0x0A8, true),
+            ("mfc0_sem_zero_sets", mfc0(R0, 7), 0x0A8, 0x0AC, true),
+            ("mfc0_dpc_status", mfc0(A0, 11), 0x0AC, 0x0B0, true),
+            ("mtc0_mem_addr", mtc0(A1, 0), 0x0B0, 0x0B4, true),
+            ("mtc0_dram_addr", mtc0(A2, 1), 0x0B4, 0x0B8, true),
+            ("mtc0_sem_clear", mtc0(A1, 7), 0x0B8, 0x0BC, true),
+            // Delay-slot handoff (`next_pc != pc + 4`) into a target PC (e.g. JIT leader 0x164)
+            ("delay_slot_addiu", i(9, A1, A0, -7), 0x1EC, 0x164, true),
+            ("delay_slot_lh_neg", i(0x21, R0, A0, 0x012), 0x1F0, 0x164, true),
+            ("delay_slot_sw", i(0x2B, R0, A1, 0x080), 0x1F4, 0x164, true),
+            ("unhandled_sltiu", i(0x0B, A1, A0, 42), 0x0C0, 0x0C4, false),
+        ];
+
+        for &(name, instr, pc, next_pc, expect_handled) in cases {
+            let mut base = Rsp::new();
+            base.status &= !HALT;
+            base.pc = pc;
+            base.next_pc = next_pc;
+            base.gpr[A1 as usize] = 0x8765_4321;
+            base.gpr[A2 as usize] = 0xFEDC_BA98;
+            base.gpr[A3 as usize] = 0x0000_0234;
+            base.mem_addr = 0x123;
+            base.dram_addr = 0x0004_5678;
+            base.semaphore = name == "mtc0_sem_clear";
+            base.dpc_regs = DpcRegsCache(dpc_vals);
+            base.dmem[0x010..0x014].copy_from_slice(&[0x12, 0x34, 0x80, 0x01]);
+            base.dmem[0xFFD..0x1000].copy_from_slice(&[0xAA, 0xBB, 0xCC]);
+            base.dmem[0x000..0x004].copy_from_slice(&[0xDD, 0xEE, 0x11, 0x22]);
+            let idx = (pc as usize >> 2) & 1023;
+            base.imem[idx * 4..idx * 4 + 4].copy_from_slice(&instr.to_be_bytes());
+            let cache = base.take_imem_cache();
+
+            let mut fast = base.clone();
+            fast.dpc_regs = DpcRegsCache(dpc_vals);
+            let handled = fast.try_step_one_fast_op(&cache, idx, (next_pc as usize >> 2) & 1023);
+            assert_eq!(handled, expect_handled, "case {name}: handled mismatch");
+            assert_eq!(fast.gpr[0], 0, "case {name}: $zero corrupted");
+
+            if expect_handled {
+                let mut ref_rsp = base.clone();
+                let mut ram = vec![0u8; 4096];
+                let mut mi = 0u32;
+                let mut dpc = MockDpc(dpc_vals);
+                ref_rsp.tick_with_dpc(&mut ram, &mut mi, &mut dpc).unwrap();
+                assert_eq!(
+                    fast.to_bytes(),
+                    ref_rsp.to_bytes(),
+                    "case {name}: state mismatch vs tick_with_dpc"
+                );
+            } else {
+                assert_eq!(
+                    fast.to_bytes(),
+                    base.to_bytes(),
+                    "case {name}: unhandled op mutated state"
+                );
+            }
+            base.put_imem_cache(cache);
+        }
+
+        // Direct defensive guard check: even if raw packed ops had a == 0 for any GPR-writing
+        // fast-op tag, try_step_one_fast_op must never write self.gpr[0].
+        let mut rsp = Rsp::new();
+        rsp.status &= !HALT;
+        rsp.gpr[A1 as usize] = 0x1234_5678;
+        rsp.gpr[A2 as usize] = 0x0000_0004;
+        rsp.dmem[0x000..0x004].copy_from_slice(&[0xFF, 0xFE, 0xFD, 0xFC]);
+        let mut cache = ImemCache::build(&rsp.imem);
+        for (slot, raw) in [
+            ImemCache::pack_op(12, 0, A1 as u8, 0, 99),
+            ImemCache::pack_op(13, 0, A1 as u8, A2 as u8, 0),
+            ImemCache::pack_op(14, 0, A1 as u8, A2 as u8, 0),
+            ImemCache::pack_op(15, 0, A1 as u8, 3, 0),
+            ImemCache::pack_op(16, 0, A1 as u8, 4, 0),
+            ImemCache::pack_op(17, 0, A1 as u8, 2, 0),
+            ImemCache::pack_op(21, 0, A1 as u8, A2 as u8, 0),
+            ImemCache::pack_op(22, 0, A1 as u8, A2 as u8, 0),
+            ImemCache::pack_op(23, 0, A1 as u8, A2 as u8, 0),
+            ImemCache::pack_op(27, 0, A1 as u8, 0, 0xFF),
+            ImemCache::pack_op(28, 0, A1 as u8, 0, 0xFF),
+            ImemCache::pack_op(30, 0, 0, 0, 0xABCD_0000),
+            ImemCache::pack_op(34, 0, 0, 0, 0),
+            ImemCache::pack_op(35, 0, 0, 0, 0),
+            ImemCache::pack_op(36, 0, 0, 0, 0),
+            ImemCache::pack_op(37, 0, 0, 0, 0),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            cache.ops[slot] = raw;
+            rsp.pc = (slot << 2) as u16;
+            rsp.next_pc = ((slot + 1) << 2) as u16;
+            assert!(rsp.try_step_one_fast_op(&cache, slot, slot + 1));
+            assert_eq!(rsp.gpr[0], 0, "synthetic a==0 slot {slot} corrupted $zero");
+        }
     }
 }

@@ -211,6 +211,7 @@ const mips = {
   bne: (rs, rt, off) => ((5 << 26) | (rs << 21) | (rt << 16) | (off & 0xffff)) >>> 0,
   jr: (rs) => ((rs << 21) | 8) >>> 0,
   j: (target) => ((2 << 26) | ((target >>> 2) & 0x03ff_ffff)) >>> 0,
+  jal: (target) => ((3 << 26) | ((target >>> 2) & 0x03ff_ffff)) >>> 0,
   mfc0: (rt, rd) => ((16 << 26) | (0 << 21) | (rt << 16) | (rd << 11)) >>> 0,
   mtc0: (rt, rd) => ((16 << 26) | (4 << 21) | (rt << 16) | (rd << 11)) >>> 0,
   vop: (funct, e, vt, vs, vd) => ((0x12 << 26) | (1 << 25) | ((e & 15) << 21) | (vt << 16) | (vs << 11) | (vd << 6) | (funct & 63)) >>> 0,
@@ -714,15 +715,148 @@ function buildRspSdvPinnedLoopWords() {
   return r;
 }
 
+// 8. Fast3D/F3DEX2/Factor5-style 4-block vertex transform loop calling a straight-line
+//    leaf `JAL mtx_mul` (ending in `JR $ra`), with cross-block `VCO=0` VADD/VCL/VLT + VRCPH->VRCPL.
+function buildRspVtxJalJrWords() {
+  const r = [];
+  // Jump over the leaf subroutine at word 2..22 (placed at top like Fast3D `JAL 0`!)
+  const entryJumpIdx = r.length;
+  r.push(mips.j(0)); // patched below
+  r.push(mips.nop());
+  // Leaf subroutine `mtx_mul` (18 instructions, ends with `JR $ra; VMADH`):
+  const mtxMulWord = r.length;
+  r.push(mips.vop(0x05, 8, 20, 5, 28));  // VMUDM v28, v5, v20[0]
+  r.push(mips.vop(0x0D, 9, 21, 6, 28));  // VMADM v28, v6, v21[1]
+  r.push(mips.vop(0x0E, 10, 22, 5, 29)); // VMADN v29, v5, v22[2]
+  r.push(mips.vop(0x0F, 11, 23, 6, 29)); // VMADH v29, v6, v23[3]
+  r.push(mips.vop(0x00, 0, 24, 28, 30)); // VMULF v30, v28, v24
+  r.push(mips.vop(0x08, 0, 25, 29, 30)); // VMACF v30, v29, v25
+  r.push(mips.vop(0x00, 0, 26, 28, 31)); // VMULF v31, v28, v26
+  r.push(mips.vop(0x08, 0, 27, 29, 31)); // VMACF v31, v29, v27
+  r.push(mips.vop(0x10, 0, 31, 30, 30)); // VADD v30, v30, v31 (clears VCO = 0!)
+  r.push(mips.vop(0x32, 3, 30, 0, 7));   // VRCPH v7[0], v30[3] (sets div_dp = 1!)
+  r.push(mips.jr(R.RA));                 // JR $ra
+  r.push(mips.vop(0x0F, 0, 20, 30, 28)); // delay: VMADH v28, v30, v20
+
+  const mainWord = r.length;
+  r[entryJumpIdx] = mips.j(mainWord * 4);
+  r.push(mips.ori(R.T0, R.ZERO, 0x0000));
+  r.push(mips.ori(R.T1, R.ZERO, 160));
+  r.push(mips.ori(R.T2, R.ZERO, 0)); // fog toggle
+  // Load projection matrix rows into v20..v27 (read-only inside loop -> pinned in $mloop!)
+  for (let i = 0; i < 8; i++) {
+    r.push(mips.lwc2(4, 20 + i, 0, i, R.T0));
+  }
+  const loopWord = r.length;
+  // Block 0: load vertex pair + call leaf `JAL mtx_mul`
+  r.push(mips.lwc2(4, 5, 0, 0, R.T0));
+  r.push(mips.lwc2(4, 6, 0, 1, R.T0));
+  r.push(mips.vop(0x10, 0, 6, 5, 5));    // VADD (sets VCO=0)
+  r.push(mips.jal(mtxMulWord * 4));      // JAL mtx_mul (inlined inside $mloop!)
+  r.push(mips.vop(0x2C, 0, 20, 6, 6));   // delay: VXOR v6, v6, v20
+  // Block 1 (after JAL return!): inherits VCO=0 AND div_dp=1 from inlined mtx_mul!
+  r.push(mips.vop(0x31, 3, 29, 0, 8));   // VRCPL v8[0], v29[3] (static div_dp=1!)
+  r.push(mips.vop(0x32, 3, 30, 0, 7));   // VRCPH readback
+  r.push(mips.vop(0x10, 0, 28, 30, 9));  // VADD (cross-block vco_zero=true!)
+  r.push(mips.vop(0x11, 0, 29, 9, 9));   // VSUB (cross-block vco_zero=true!)
+  r.push(mips.vop(0x20, 0, 31, 9, 10));  // VLT (cross-block vco_zero=true!)
+  r.push(mips.vop(0x24, 0, 28, 10, 11)); // VCL (cross-block vco_zero=true!)
+  r.push(mips.xori(R.T2, R.T2, 1));
+  const fogBeqIdx = r.length;
+  r.push(mips.beq(R.T2, R.ZERO, 0));     // forward skip branch (patched below)
+  r.push(mips.vop(0x00, 0, 7, 11, 11));  // delay: VMULF
+  // Block 2: optional fog / scale block
+  r.push(mips.vop(0x10, 0, 8, 11, 11));  // VADD (cross-block vco_zero=true!)
+  r.push(mips.vop(0x23, 0, 21, 11, 11)); // VGE (cross-block vco_zero=true!)
+  const afterFogWord = r.length;
+  r[fogBeqIdx] = mips.beq(R.T2, R.ZERO, afterFogWord - fogBeqIdx - 1);
+  // Block 3: store + loop back-edge
+  r.push(mips.vop(0x10, 0, 10, 11, 12)); // VADD (merged vco_zero=true!)
+  r.push(mips.swc2(4, 12, 0, 4, R.T0));
+  r.push(mips.addiu(R.T0, R.T0, 16));
+  r.push(mips.andi(R.T0, R.T0, 0x03FF));
+  r.push(mips.addiu(R.T1, R.T1, -1));
+  r.push(mips.bne(R.T1, R.ZERO, loopWord - r.length - 1));
+  r.push(mips.vop(0x10, 0, 12, 5, 5));   // delay: VADD
+  r.push(mips.break_());
+  r.push(mips.nop());
+  return r;
+}
+
+// 6. Multi-function >32-block microcode with extracted 7-block lit-vertex loop + DMEM wraparound
+//    (da = 0xFF8..0xFFF) for LDV/SDV/LPV/SPV/LSV/SSV/LLV/SLV/LQV/SQV both inside & outside loops!
+function buildRspWrapMultiFnWords() {
+  const r = [];
+  r.push(mips.ori(R.T0, R.ZERO, 0x0FF8));
+  r.push(mips.ori(R.T1, R.ZERO, 16));
+  r.push(mips.ori(R.T2, R.ZERO, 0));
+  r.push(mips.ori(R.T3, R.ZERO, 0x0040));
+  // 34 outer blocks so `blocks.len() > 32` triggers multi-function extraction + lazy helpers
+  for (let i = 0; i < 34; i++) {
+    const da = (0xFF8 + (i & 7)) & 0xFFF;
+    r.push(mips.ori(R.S0, R.ZERO, da));
+    r.push(mips.lwc2(3, 1, 0, 0, R.S0));  // LDV e=0 (wrap via Helper::LdWrap)
+    r.push(mips.lwc2(3, 2, 3, 0, R.S0));  // LDV odd e=3 (wrap via Helper::LdWrap)
+    r.push(mips.lwc2(6, 3, 0, 0, R.S0));  // LPV e=0 (wrap via Helper::LdWrap)
+    r.push(mips.lwc2(1, 4, 0, 0, R.S0));  // LSV e=0 (wrap via Helper::LhuWrap)
+    r.push(mips.lwc2(2, 5, 0, 0, R.S0));  // LLV e=0 (wrap via Helper::LwWrap)
+    r.push(mips.vop(0x10, 0, 2, 1, 1));   // VADD
+    r.push(mips.swc2(3, 1, 0, 0, R.S0));  // SDV e=0 (wrap via Helper::SdWrap)
+    r.push(mips.swc2(6, 3, 0, 0, R.S0));  // SPV e=0 (wrap via Helper::SdWrap)
+    r.push(mips.swc2(1, 4, 0, 0, R.S0));  // SSV e=0 (wrap via Helper::ShWrap)
+    r.push(mips.swc2(2, 5, 0, 0, R.S0));  // SLV e=0 (wrap via Helper::SwWrap)
+    r.push(mips.beq(R.T2, R.ZERO, 1));
+    r.push(mips.nop());
+  }
+  // 7-block lit vertex loop (>= 40 vec ops) testing inline SIMD wraparound (da = 0xFF8..0xFFF)
+  const loopWord = r.length;
+  // Block 0: wrap loads + vector math
+  r.push(mips.lwc2(3, 8, 0, 0, R.T0));    // LDV e=0 (inline SIMD wrap!)
+  r.push(mips.lwc2(3, 9, 8, 0, R.T0));    // LDV e=8 (inline SIMD wrap!)
+  r.push(mips.lwc2(3, 10, 5, 0, R.T0));   // LDV odd e=5 (inline SIMD wrap!)
+  r.push(mips.lwc2(6, 11, 0, 0, R.T0));   // LPV e=0 (inline SIMD wrap!)
+  r.push(mips.lwc2(1, 12, 0, 0, R.T0));   // LSV e=0 (inline wrap!)
+  r.push(mips.lwc2(2, 13, 0, 0, R.T0));   // LLV e=0 (inline wrap!)
+  r.push(mips.vop(0x10, 0, 9, 8, 8));
+  r.push(mips.beq(R.T2, R.ZERO, 1));
+  r.push(mips.vop(0x00, 0, 10, 8, 14));
+  // Blocks 1..5: 5 stages with vector ops
+  for (let s = 0; s < 5; s++) {
+    for (let k = 0; k < 6; k++) {
+      r.push(mips.vop(0x0D, 8 + (k & 3), 11 + (k & 2), 14, 14));
+    }
+    r.push(mips.beq(R.T2, R.ZERO, 1));
+    r.push(mips.vop(0x10, 0, 12, 14, 14));
+  }
+  // Block 6: wrap stores + advance da across 0xFF8..0xFFF + back-edge
+  r.push(mips.swc2(3, 14, 0, 0, R.T0));   // SDV e=0 (inline SIMD wrap!)
+  r.push(mips.swc2(3, 14, 8, 0, R.T0));   // SDV e=8 (inline SIMD wrap!)
+  r.push(mips.swc2(3, 14, 3, 0, R.T0));   // SDV odd e=3 (inline SIMD wrap!)
+  r.push(mips.swc2(6, 14, 0, 0, R.T0));   // SPV e=0 (inline SIMD wrap!)
+  r.push(mips.swc2(1, 14, 0, 0, R.T0));   // SSV e=0 (inline wrap!)
+  r.push(mips.swc2(2, 14, 0, 0, R.T0));   // SLV e=0 (inline wrap!)
+  r.push(mips.addiu(R.T0, R.T0, 1));
+  r.push(mips.andi(R.T0, R.T0, 0x0007));
+  r.push(mips.ori(R.T0, R.T0, 0x0FF8));
+  r.push(mips.addiu(R.T1, R.T1, -1));
+  r.push(mips.bne(R.T1, R.ZERO, loopWord - r.length - 1));
+  r.push(mips.vop(0x10, 0, 14, 8, 8));
+  r.push(mips.break_());
+  r.push(mips.nop());
+  return r;
+}
+
 const dmemSeed = makeDmemSeed();
 const RSP_DIFF_ROM = buildRspCartRom(buildRspDiffEdgeWords(), dmemSeed);
 const RSP_DELAY_SLOT_ROM = buildRspCartRom(buildRspDelaySlotWords(), dmemSeed);
 const RSP_SDV_PINNED_ROM = buildRspCartRom(buildRspSdvPinnedLoopWords(), dmemSeed);
+const RSP_WRAP_MULTIFN_ROM = buildRspCartRom(buildRspWrapMultiFnWords(), dmemSeed);
 const RSP_ROMS = {
   rsp_clip_select: buildRspCartRom(buildRspClipSelectWords(), dmemSeed),
   rsp_div_light: buildRspCartRom(buildRspDivLightWords(), dmemSeed),
   rsp_ls_cop0: buildRspCartRom(buildRspLsCop0Words(), dmemSeed),
   rsp_audio_mac: buildRspCartRom(buildRspAudioMacWords(), dmemSeed),
+  rsp_vtx_jal_jr: buildRspCartRom(buildRspVtxJalJrWords(), dmemSeed),
 };
 
 function runRspParityRom(which, label, rom, frames = 16) {
@@ -976,6 +1110,55 @@ function benchPagesSweep(which) {
 
   core.oc_free_pages(baseSnap);
   core.oc_free(m);
+
+  // 8 MiB (2048-page) Sparse -> Dense cutoff & Dense hysteresis sweep
+  {
+    const m8 = loadCart(core, fourRom, 8);
+    core.oc_set_skip_vi?.(m8, 1);
+    for (let f = 0; f < 4; f++) {
+      assert.equal(core.oc_latch_four(m8, 0x8000_0000, 0, 0, 0), 0);
+      assert(core.oc_step_frame_fast(m8, 0x8000_0000, 2_000_000) > 0n);
+    }
+    const base8 = core.oc_save_pages(m8, 0);
+    const dirty8 = (count, seed) => {
+      for (let i = 0; i < count; i++) {
+        const pg = (64 + i) & 2047;
+        const addr = pg * 4096 + ((seed * 17 + i * 31) & 0xFFE);
+        assert.equal(core.oc_patch_ram(m8, addr >>> 0, 2, ((seed + i * 13) & 0xffff) | 1), 1);
+      }
+    };
+    for (const nPages of [512, 1088, 1536]) {
+      const arr = [];
+      for (let it = 0; it < 20; it++) {
+        assert.equal(core.oc_restore_pages(m8, base8), 0);
+        dirty8(nPages, it + 1);
+        const t0 = performance.now();
+        const s = core.oc_save_pages(m8, base8);
+        arr.push((performance.now() - t0) * 1000);
+        core.oc_free_pages(s);
+      }
+      results[`save8m_${nPages}_us`] = median(arr);
+    }
+    // Alternating high/medium churn (1536 -> 700 pages) exercises Dense hysteresis vs capture_scan cliff
+    {
+      const arr = [];
+      for (let it = 0; it < 16; it++) {
+        assert.equal(core.oc_restore_pages(m8, base8), 0);
+        dirty8(1536, it + 100);
+        const sDense = core.oc_save_pages(m8, base8);
+        dirty8(700, it + 200);
+        const t0 = performance.now();
+        const sNext = core.oc_save_pages(m8, sDense);
+        arr.push((performance.now() - t0) * 1000);
+        core.oc_free_pages(sNext);
+        core.oc_free_pages(sDense);
+      }
+      results.save8m_hyst_us = median(arr);
+    }
+    core.oc_free_pages(base8);
+    core.oc_free(m8);
+  }
+
   return results;
 }
 
@@ -1118,6 +1301,9 @@ if (shouldRun('rsp')) {
   const sdvDigestB = runRspParityRom('B', 'rsp_sdv_pinned', RSP_SDV_PINNED_ROM, 16);
   console.log(`  rsp_sdv_pinned     PARITY OK (mutated pinned VPR + SDV e=0..8 self-loop, digest=${sdvDigestB.toString(16)})`);
 
+  const wrapMfDigestB = runRspParityRom('B', 'rsp_wrap_multifn', RSP_WRAP_MULTIFN_ROM, 16);
+  console.log(`  rsp_wrap_multifn   PARITY OK (>32-blk 7-blk extracted loop + da=0xFF8..0xFFF SIMD wrap, digest=${wrapMfDigestB.toString(16)})`);
+
   for (const name of Object.keys(RSP_ROMS)) {
     const refInterp = benchRsp('B', name, { enableRspJit: false });
     const { aRuns, bRuns } = runAB((w) => benchRsp(w, name, { enableRspJit: true }));
@@ -1153,6 +1339,7 @@ if (shouldRun('pages')) {
     'restore_64_us', 'restore_256_us', 'restore_768_us', 'restore_1024_us', 'restore_full_us',
     'sync_dirty_64_us', 'sync_dirty_256_us', 'sync_dirty_768_us', 'sync_dirty_1024_us',
     'ring_sync_64_us', 'sync_clean_us',
+    'save8m_512_us', 'save8m_1088_us', 'save8m_1536_us', 'save8m_hyst_us',
   ]) {
     const aV = median(aRuns.map((r) => r[k]));
     const bV = median(bRuns.map((r) => r[k]));

@@ -66,11 +66,13 @@ pub const MI_MASK_SET_VI: u32 = 1 << 7;
 /// Cause.IP2, the line the RCP's MI interrupt drives.
 pub const IP2: u32 = 1 << 10;
 
-/// VI_CTRL fields: TYPE (bits 1..0) and AA_MODE (bits 9..8).
+/// VI_CTRL fields: TYPE (bits 1..0), SERRATE (bit 6), and AA_MODE (bits 9..8).
 pub const CTRL_TYPE: u32 = 3;
 pub const TYPE_BLANK: u32 = 0;
 pub const TYPE_RGBA5551: u32 = 2;
 pub const TYPE_RGBA8888: u32 = 3;
+/// Interlaced serrate mode (`VI_CTRL` bit 6).
+pub const CTRL_SERRATE: u32 = 1 << 6;
 pub const CTRL_AA_MODE: u32 = 3 << 8;
 /// AA_MODE 3: no anti-aliasing and no resampling, pixels replicated.
 pub const AA_REPLICATE: u32 = 3 << 8;
@@ -222,23 +224,26 @@ impl ViState {
 
     #[inline(never)]
     pub(crate) fn from_bytes(b: &[u8]) -> ViState {
-        let w = |i: usize| u32::from_be_bytes(b[i * 4..i * 4 + 4].try_into().unwrap());
+        let mut w = [0u32; 15];
+        for (dst, c) in w.iter_mut().zip(b.chunks_exact(4)) {
+            *dst = u32::from_be_bytes([c[0], c[1], c[2], c[3]]);
+        }
         ViState {
-            ctrl: w(0),
-            origin: w(1),
-            width: w(2),
-            v_intr: w(3),
-            v_current: w(4),
-            v_sync: w(5),
-            h_sync: w(6),
-            h_video: w(7),
-            v_video: w(8),
-            x_scale: w(9),
-            y_scale: w(10),
-            phase: w(11),
-            fields: w(12),
-            mi_mask: w(13),
-            mi_interrupt: w(14),
+            ctrl: w[0],
+            origin: w[1],
+            width: w[2],
+            v_intr: w[3],
+            v_current: w[4],
+            v_sync: w[5],
+            h_sync: w[6],
+            h_video: w[7],
+            v_video: w[8],
+            x_scale: w[9],
+            y_scale: w[10],
+            phase: w[11],
+            fields: w[12],
+            mi_mask: w[13],
+            mi_interrupt: w[14],
         }
     }
 
@@ -366,7 +371,21 @@ impl Video {
         let v = match (addr, size) {
             (MI_INTERRUPT, 4) => s.mi_interrupt,
             (MI_MASK, 4) => s.mi_mask,
-            (VI_V_CURRENT, 4) => s.v_current,
+            // In interlaced flexible mode (even non-zero V_SYNC and VI_CTRL.SERRATE),
+            // bit 0 reports the alternating field parity (`osViGetCurrentField()`),
+            // derived from `s.fields & 1` without changing V14 checkpoint layout.
+            // @ref LLP 0004#d10
+            (VI_V_CURRENT, 4) => {
+                if self.flexible
+                    && s.v_sync != 0
+                    && (s.v_sync & 1) == 0
+                    && (s.ctrl & CTRL_SERRATE) != 0
+                {
+                    (s.v_current & !1) | (s.fields & 1)
+                } else {
+                    s.v_current
+                }
+            }
             (a, 4) if host => match a {
                 VI_CTRL => s.ctrl,
                 VI_ORIGIN => s.origin,
@@ -838,26 +857,29 @@ fn scan_in_bounds(
     y_step: u32,
     out: &mut [u8],
 ) {
-    let is_1x1 = x_start == 0 && y_start == 0 && x_step == 0x400 && y_step == 0x400;
-    let is_2x1 = x_start == 0 && y_start == 0 && x_step == 0x200 && y_step == 0x400;
+    // 1x-horizontal covers both progressive 1:1 (`y_scale = 0x400`) and interlaced hi-res
+    // fields (`SERRATE = 0x40`, `w = 640`, `x_scale = 0x400`, `y_scale = 0x0200_0800` / `0x800`).
+    let is_x1 = x_start == 0 && x_step == 0x400;
+    let is_x2 = x_start == 0 && x_step == 0x200;
     if kind == TYPE_RGBA5551 {
-        if is_1x1 {
-            scan_rgba5551_1x1(ram, origin, stride, w, h, out);
-        } else if is_2x1 {
-            scan_rgba5551_2x1(ram, origin, stride, w, h, out);
+        if is_x1 {
+            scan_rgba5551_x1(ram, origin, stride, w, h, y_start, y_step, out);
+        } else if is_x2 {
+            scan_rgba5551_x2(ram, origin, stride, w, h, y_start, y_step, out);
         } else {
             scan_rgba5551_scaled(ram, origin, stride, w, h, x_start, x_step, y_start, y_step, out);
         }
-    } else if is_1x1 {
-        scan_rgba8888_1x1(ram, origin, stride, w, h, out);
-    } else if is_2x1 {
-        scan_rgba8888_2x1(ram, origin, stride, w, h, out);
+    } else if is_x1 {
+        scan_rgba8888_x1(ram, origin, stride, w, h, y_start, y_step, out);
+    } else if is_x2 {
+        scan_rgba8888_x2(ram, origin, stride, w, h, y_start, y_step, out);
     } else {
         scan_rgba8888_scaled(ram, origin, stride, w, h, x_start, x_step, y_start, y_step, out);
     }
 }
 
 /// Fill an RGBA8888 buffer with opaque black `[0, 0, 0, 255]`.
+#[inline(never)]
 fn fill_black(out: &mut [u8]) {
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     {
@@ -897,20 +919,18 @@ fn pixel(ram: &[u8], at: usize, bpp: u64) -> [u8; 4] {
 }
 
 /// Unpack 8 big-endian RGBA5551 pixels (`v_raw`) into `(rg, ba)` `u16x8` vectors
-/// without byte-swapping (`rg` lanes = `r8 | (g8 << 8)`, `ba` lanes = `b8 | 0xFF00`).
+/// (`rg` lanes = `r8 | (g8 << 8)`, `ba` lanes = `b8 | 0xFF00`).
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[inline(always)]
 fn unpack_rgba5551_8_simd(v_raw: std::arch::wasm32::v128) -> (std::arch::wasm32::v128, std::arch::wasm32::v128) {
     use std::arch::wasm32::*;
+    let v = i8x16_shuffle::<1, 0, 3, 2, 5, 4, 7, 6, 9, 8, 11, 10, 13, 12, 15, 14>(v_raw, v_raw);
     let m_f8 = u16x8_splat(0x00F8);
     let r_hi = v128_and(v_raw, m_f8);
-    let g_hi = v128_or(
-        u16x8_shl(v_raw, 13),
-        v128_and(u16x8_shr(v_raw, 3), u16x8_splat(0x1800)),
-    );
+    let g_hi = v128_and(u16x8_shl(v, 5), u16x8_splat(0xF800));
     let rg_hi = v128_or(r_hi, g_hi);
-    let rg = v128_or(rg_hi, v128_and(u16x8_shr(rg_hi, 5), u16x8_splat(0x0707)));
-    let b_hi = v128_and(u16x8_shr(v_raw, 6), m_f8);
+    let rg = v128_or(rg_hi, u8x16_shr(rg_hi, 5));
+    let b_hi = v128_and(u16x8_shl(v, 2), m_f8);
     let ba = v128_or(v128_or(b_hi, u16x8_shr(b_hi, 5)), u16x8_splat(0xFF00));
     (rg, ba)
 }
@@ -931,21 +951,35 @@ fn rgba5551_pair(w: u32) -> u64 {
 }
 
 /// Convert a contiguous span of big-endian RGBA5551 pixels to RGBA8888 (alpha = 255).
+#[inline(never)]
 fn convert_rgba5551_span(src: &[u8], dst: &mut [u8]) {
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     {
         use std::arch::wasm32::*;
-        let (src16, src_rest) = src.as_chunks::<16>();
-        let (dst32, dst_rest) = dst.as_chunks_mut::<32>();
+        let (src32, src_rem32) = src.as_chunks::<32>();
+        let (dst64, dst_rem64) = dst.as_chunks_mut::<64>();
+        for (s, d) in src32.iter().zip(dst64.iter_mut()) {
+            // SAFETY: `s` is 32 readable bytes and `d` is 64 writable bytes; Wasm SIMD allows unaligned access.
+            unsafe {
+                let sp = s.as_ptr();
+                let dp = d.as_mut_ptr();
+                let (rg0, ba0) = unpack_rgba5551_8_simd(v128_load(sp.cast()));
+                let (rg1, ba1) = unpack_rgba5551_8_simd(v128_load(sp.add(16).cast()));
+                v128_store(dp.cast(), i16x8_shuffle::<0, 8, 1, 9, 2, 10, 3, 11>(rg0, ba0));
+                v128_store(dp.add(16).cast(), i16x8_shuffle::<4, 12, 5, 13, 6, 14, 7, 15>(rg0, ba0));
+                v128_store(dp.add(32).cast(), i16x8_shuffle::<0, 8, 1, 9, 2, 10, 3, 11>(rg1, ba1));
+                v128_store(dp.add(48).cast(), i16x8_shuffle::<4, 12, 5, 13, 6, 14, 7, 15>(rg1, ba1));
+            }
+        }
+        let (src16, src_rest) = src_rem32.as_chunks::<16>();
+        let (dst32, dst_rest) = dst_rem64.as_chunks_mut::<32>();
         for (s, d) in src16.iter().zip(dst32.iter_mut()) {
-            // SAFETY: `s` is 16 readable bytes and `d` is 32 writable bytes; Wasm SIMD allows unaligned access.
+            // SAFETY: `s` is 16 readable bytes and `d` is 32 writable bytes.
             unsafe {
                 let (rg, ba) = unpack_rgba5551_8_simd(v128_load(s.as_ptr().cast()));
-                let o0 = i8x16_shuffle::<0, 1, 16, 17, 2, 3, 18, 19, 4, 5, 20, 21, 6, 7, 22, 23>(rg, ba);
-                let o1 = i8x16_shuffle::<8, 9, 24, 25, 10, 11, 26, 27, 12, 13, 28, 29, 14, 15, 30, 31>(rg, ba);
                 let dp = d.as_mut_ptr();
-                v128_store(dp.cast(), o0);
-                v128_store(dp.add(16).cast(), o1);
+                v128_store(dp.cast(), i16x8_shuffle::<0, 8, 1, 9, 2, 10, 3, 11>(rg, ba));
+                v128_store(dp.add(16).cast(), i16x8_shuffle::<4, 12, 5, 13, 6, 14, 7, 15>(rg, ba));
             }
         }
         let (src_tail, _) = src_rest.as_chunks::<2>();
@@ -974,6 +1008,7 @@ fn convert_rgba5551_span(src: &[u8], dst: &mut [u8]) {
 }
 
 /// Convert a contiguous span of RGBA8888 pixels forcing alpha = 255.
+#[inline(never)]
 fn convert_rgba8888_span(src: &[u8], dst: &mut [u8]) {
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     {
@@ -1027,15 +1062,38 @@ fn rgba5551_one(s: [u8; 2]) -> u32 {
     rgb5 | ((rgb5 >> 5) & 0x0007_0707) | 0xFF00_0000
 }
 
-/// Fast 2x-horizontal, 1x-vertical RGBA5551 scanout (`X_SCALE = 0x200, Y_SCALE = 0x400`,
-/// the standard N64 320->640 NTSC mode). Bounds checked by caller.
-fn scan_rgba5551_2x1(ram: &[u8], origin: usize, stride: usize, w: usize, h: usize, out: &mut [u8]) {
+/// Fast 2x-horizontal RGBA5551 scanout (`X_SCALE = 0x200`, any `Y_SCALE` including progressive
+/// `0x400` and interlaced `0x0200_0800`). Bounds checked by caller.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn scan_rgba5551_x2(
+    ram: &[u8],
+    origin: usize,
+    stride: usize,
+    w: usize,
+    h: usize,
+    y_start: u32,
+    y_step: u32,
+    out: &mut [u8],
+) {
     let row_out = w * 4;
     let stride_bytes = stride * 2;
     let pairs = w / 2;
     let has_odd = w & 1 != 0;
-    for (oy, dst_row) in out.chunks_exact_mut(row_out).take(h).enumerate() {
-        let row = origin + oy * stride_bytes;
+    let mut y_acc = y_start as usize;
+    let mut prev_sy = usize::MAX;
+    for oy in 0..h {
+        let sy = y_acc >> 10;
+        let dst_off = oy * row_out;
+        if sy == prev_sy && oy > 0 {
+            let prev_off = (oy - 1) * row_out;
+            out.copy_within(prev_off..prev_off + row_out, dst_off);
+            y_acc += y_step as usize;
+            continue;
+        }
+        prev_sy = sy;
+        let dst_row = &mut out[dst_off..dst_off + row_out];
+        let row = origin + sy * stride_bytes;
         let src = &ram[row..row + (pairs + usize::from(has_odd)) * 2];
         #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
         {
@@ -1043,18 +1101,16 @@ fn scan_rgba5551_2x1(ram: &[u8], origin: usize, stride: usize, w: usize, h: usiz
             let (src16, src_rem) = src[..pairs * 2].as_chunks::<16>();
             let (dst64, dst_rem) = dst_row[..pairs * 8].as_chunks_mut::<64>();
             for (s, d) in src16.iter().zip(dst64.iter_mut()) {
-                // SAFETY: `s` is 16 readable bytes and `d` is 64 writable bytes; Wasm SIMD allows unaligned access.
+                // SAFETY: `s` is 16 readable bytes and `d` is 64 writable bytes.
                 unsafe {
                     let (rg, ba) = unpack_rgba5551_8_simd(v128_load(s.as_ptr().cast()));
-                    let o0 = i8x16_shuffle::<0, 1, 16, 17, 0, 1, 16, 17, 2, 3, 18, 19, 2, 3, 18, 19>(rg, ba);
-                    let o1 = i8x16_shuffle::<4, 5, 20, 21, 4, 5, 20, 21, 6, 7, 22, 23, 6, 7, 22, 23>(rg, ba);
-                    let o2 = i8x16_shuffle::<8, 9, 24, 25, 8, 9, 24, 25, 10, 11, 26, 27, 10, 11, 26, 27>(rg, ba);
-                    let o3 = i8x16_shuffle::<12, 13, 28, 29, 12, 13, 28, 29, 14, 15, 30, 31, 14, 15, 30, 31>(rg, ba);
+                    let p0 = i16x8_shuffle::<0, 8, 1, 9, 2, 10, 3, 11>(rg, ba);
+                    let p1 = i16x8_shuffle::<4, 12, 5, 13, 6, 14, 7, 15>(rg, ba);
                     let dp = d.as_mut_ptr();
-                    v128_store(dp.cast(), o0);
-                    v128_store(dp.add(16).cast(), o1);
-                    v128_store(dp.add(32).cast(), o2);
-                    v128_store(dp.add(48).cast(), o3);
+                    v128_store(dp.cast(), i32x4_shuffle::<0, 0, 1, 1>(p0, p0));
+                    v128_store(dp.add(16).cast(), i32x4_shuffle::<2, 2, 3, 3>(p0, p0));
+                    v128_store(dp.add(32).cast(), i32x4_shuffle::<0, 0, 1, 1>(p1, p1));
+                    v128_store(dp.add(48).cast(), i32x4_shuffle::<2, 2, 3, 3>(p1, p1));
                 }
             }
             for (s, d) in src_rem.chunks_exact(2).zip(dst_rem.chunks_exact_mut(8)) {
@@ -1082,11 +1138,13 @@ fn scan_rgba5551_2x1(ram: &[u8], origin: usize, stride: usize, w: usize, h: usiz
             let px = rgba5551_one([src[off], src[off + 1]]);
             dst_row[pairs * 8..pairs * 8 + 4].copy_from_slice(&px.to_le_bytes());
         }
+        y_acc += y_step as usize;
     }
 }
 
 /// Fast in-bounds scaled RGBA5551 scanout (covers 585x213, 640x218, and arbitrary VI scales).
 /// Bounds checked by caller.
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn scan_rgba5551_scaled(
     ram: &[u8],
@@ -1105,7 +1163,8 @@ fn scan_rgba5551_scaled(
     let max_sx = ((x_start as usize + (w - 1) * x_step as usize) >> 10) + 1;
     let mut y_acc = y_start as usize;
     if max_sx <= 1024 {
-        let mut row_rgba = [0u32; 1024];
+        let mut row_rgba_uninit = core::mem::MaybeUninit::<[u32; 1024]>::uninit();
+        let row_ptr = row_rgba_uninit.as_mut_ptr().cast::<u32>();
         let mut prev_sy = usize::MAX;
         let x_step = x_step as usize;
         for oy in 0..h {
@@ -1122,10 +1181,10 @@ fn scan_rgba5551_scaled(
             let src_row = &ram[row..row + max_sx * 2];
             #[cfg(target_endian = "little")]
             {
-                // SAFETY: `row_rgba` has `1024 * 4` bytes and `max_sx <= 1024`; on little-endian targets
-                // `[u8; 4]` written by `convert_rgba5551_span` matches `u32` native-endian representation.
+                // SAFETY: `row_rgba_uninit` holds 1024 `u32`s and `max_sx <= 1024`; `convert_rgba5551_span`
+                // initializes all `max_sx * 4` bytes before any gather reads `0..max_sx`.
                 let dst_bytes = unsafe {
-                    core::slice::from_raw_parts_mut(row_rgba.as_mut_ptr().cast::<u8>(), max_sx * 4)
+                    core::slice::from_raw_parts_mut(row_ptr.cast::<u8>(), max_sx * 4)
                 };
                 convert_rgba5551_span(src_row, dst_bytes);
             }
@@ -1133,13 +1192,15 @@ fn scan_rgba5551_scaled(
             {
                 let (src4, src_rem) = src_row.as_chunks::<4>();
                 let pairs = src4.len();
-                for (p, &chunk) in src4.iter().enumerate() {
-                    let pair = rgba5551_pair(u32::from_le_bytes(chunk));
-                    row_rgba[(p * 2) & 1023] = pair as u32;
-                    row_rgba[(p * 2 + 1) & 1023] = (pair >> 32) as u32;
-                }
-                if src_rem.len() >= 2 {
-                    row_rgba[(pairs * 2) & 1023] = rgba5551_one([src_rem[0], src_rem[1]]);
+                unsafe {
+                    for (p, &chunk) in src4.iter().enumerate() {
+                        let pair = rgba5551_pair(u32::from_le_bytes(chunk));
+                        row_ptr.add(p * 2).write(pair as u32);
+                        row_ptr.add(p * 2 + 1).write((pair >> 32) as u32);
+                    }
+                    if src_rem.len() >= 2 {
+                        row_ptr.add(pairs * 2).write(rgba5551_one([src_rem[0], src_rem[1]]));
+                    }
                 }
             }
             let dst_row = &mut out[dst_off..dst_off + row_out];
@@ -1147,38 +1208,58 @@ fn scan_rgba5551_scaled(
             #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
             {
                 use std::arch::wasm32::*;
-                let (dst16, dst_tail) = dst_row.as_chunks_mut::<16>();
+                let (dst32, dst_rem32) = dst_row.as_chunks_mut::<32>();
+                for oct in dst32 {
+                    // SAFETY: for all `ox < w`, `(x_acc >> 10) < max_sx <= 1024`, all initialized above.
+                    unsafe {
+                        let v0 = v128_load32_zero(row_ptr.add(x_acc >> 10));
+                        x_acc += x_step;
+                        let v0 = v128_load32_lane::<1>(v0, row_ptr.add(x_acc >> 10));
+                        x_acc += x_step;
+                        let v0 = v128_load32_lane::<2>(v0, row_ptr.add(x_acc >> 10));
+                        x_acc += x_step;
+                        let v0 = v128_load32_lane::<3>(v0, row_ptr.add(x_acc >> 10));
+                        x_acc += x_step;
+                        let v1 = v128_load32_zero(row_ptr.add(x_acc >> 10));
+                        x_acc += x_step;
+                        let v1 = v128_load32_lane::<1>(v1, row_ptr.add(x_acc >> 10));
+                        x_acc += x_step;
+                        let v1 = v128_load32_lane::<2>(v1, row_ptr.add(x_acc >> 10));
+                        x_acc += x_step;
+                        let v1 = v128_load32_lane::<3>(v1, row_ptr.add(x_acc >> 10));
+                        x_acc += x_step;
+                        let dp = oct.as_mut_ptr();
+                        v128_store(dp.cast(), v0);
+                        v128_store(dp.add(16).cast(), v1);
+                    }
+                }
+                let (dst16, dst_tail) = dst_rem32.as_chunks_mut::<16>();
                 for quad in dst16 {
-                    let p0 = row_rgba[(x_acc >> 10) & 1023];
-                    x_acc += x_step;
-                    let p1 = row_rgba[(x_acc >> 10) & 1023];
-                    x_acc += x_step;
-                    let p2 = row_rgba[(x_acc >> 10) & 1023];
-                    x_acc += x_step;
-                    let p3 = row_rgba[(x_acc >> 10) & 1023];
-                    x_acc += x_step;
-                    // SAFETY: `quad` is 16 writable bytes; Wasm SIMD allows unaligned stores.
-                    unsafe { v128_store(quad.as_mut_ptr().cast(), u32x4(p0, p1, p2, p3)) };
+                    unsafe {
+                        let v0 = v128_load32_zero(row_ptr.add(x_acc >> 10));
+                        x_acc += x_step;
+                        let v0 = v128_load32_lane::<1>(v0, row_ptr.add(x_acc >> 10));
+                        x_acc += x_step;
+                        let v0 = v128_load32_lane::<2>(v0, row_ptr.add(x_acc >> 10));
+                        x_acc += x_step;
+                        let v0 = v128_load32_lane::<3>(v0, row_ptr.add(x_acc >> 10));
+                        x_acc += x_step;
+                        v128_store(quad.as_mut_ptr().cast(), v0);
+                    }
                 }
                 for d in dst_tail.chunks_exact_mut(4) {
-                    d.copy_from_slice(&row_rgba[(x_acc >> 10) & 1023].to_le_bytes());
+                    let px = unsafe { *row_ptr.add(x_acc >> 10) };
+                    d.copy_from_slice(&px.to_le_bytes());
                     x_acc += x_step;
                 }
             }
             #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
             {
                 let (dst4, _) = dst_row.as_chunks_mut::<4>();
-                let (dst_pairs, dst_tail) = dst4.as_chunks_mut::<2>();
-                for pair in dst_pairs {
-                    let p0 = row_rgba[(x_acc >> 10) & 1023];
+                for d in dst4 {
+                    let px = unsafe { *row_ptr.add(x_acc >> 10) };
+                    *d = px.to_le_bytes();
                     x_acc += x_step;
-                    let p1 = row_rgba[(x_acc >> 10) & 1023];
-                    x_acc += x_step;
-                    pair[0] = p0.to_le_bytes();
-                    pair[1] = p1.to_le_bytes();
-                }
-                if let Some(d) = dst_tail.first_mut() {
-                    *d = row_rgba[(x_acc >> 10) & 1023].to_le_bytes();
                 }
             }
             y_acc += y_step as usize;
@@ -1199,10 +1280,21 @@ fn scan_rgba5551_scaled(
     }
 }
 
-/// Fast 1:1 RGBA5551 scanout (`X_SCALE = Y_SCALE = 0x400`).
-/// Callers must have already checked framebuffer bounds via the `last` pixel check.
-fn scan_rgba5551_1x1(ram: &[u8], origin: usize, stride: usize, w: usize, h: usize, out: &mut [u8]) {
-    if stride == w {
+/// Fast 1x-horizontal RGBA5551 scanout (`X_SCALE = 0x400`, any `Y_SCALE` including 1:1 progressive
+/// `0x400` and interlaced hi-res `0x0200_0800` / `0x800`). Bounds checked by caller.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn scan_rgba5551_x1(
+    ram: &[u8],
+    origin: usize,
+    stride: usize,
+    w: usize,
+    h: usize,
+    y_start: u32,
+    y_step: u32,
+    out: &mut [u8],
+) {
+    if y_start == 0 && y_step == 0x400 && stride == w {
         let src = &ram[origin..origin + w * h * 2];
         convert_rgba5551_span(src, out);
         return;
@@ -1210,36 +1302,93 @@ fn scan_rgba5551_1x1(ram: &[u8], origin: usize, stride: usize, w: usize, h: usiz
     let row_in = w * 2;
     let row_out = w * 4;
     let stride_bytes = stride * 2;
-    for (oy, dst_row) in out.chunks_exact_mut(row_out).take(h).enumerate() {
-        let row = origin + oy * stride_bytes;
-        convert_rgba5551_span(&ram[row..row + row_in], dst_row);
+    let mut y_acc = y_start as usize;
+    let mut prev_sy = usize::MAX;
+    for oy in 0..h {
+        let sy = y_acc >> 10;
+        let dst_off = oy * row_out;
+        if sy == prev_sy && oy > 0 {
+            let prev_off = (oy - 1) * row_out;
+            out.copy_within(prev_off..prev_off + row_out, dst_off);
+            y_acc += y_step as usize;
+            continue;
+        }
+        prev_sy = sy;
+        let row = origin + sy * stride_bytes;
+        convert_rgba5551_span(&ram[row..row + row_in], &mut out[dst_off..dst_off + row_out]);
+        y_acc += y_step as usize;
     }
 }
 
-/// Fast 1:1 RGBA8888 scanout (`X_SCALE = Y_SCALE = 0x400`). Bounds checked by caller.
-fn scan_rgba8888_1x1(ram: &[u8], origin: usize, stride: usize, w: usize, h: usize, out: &mut [u8]) {
-    if stride == w {
+/// Fast 1x-horizontal RGBA8888 scanout (`X_SCALE = 0x400`, any `Y_SCALE`). Bounds checked by caller.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn scan_rgba8888_x1(
+    ram: &[u8],
+    origin: usize,
+    stride: usize,
+    w: usize,
+    h: usize,
+    y_start: u32,
+    y_step: u32,
+    out: &mut [u8],
+) {
+    if y_start == 0 && y_step == 0x400 && stride == w {
         let len = w * h * 4;
         convert_rgba8888_span(&ram[origin..origin + len], out);
         return;
     }
     let row_bytes = w * 4;
     let stride_bytes = stride * 4;
-    for (oy, dst_row) in out.chunks_exact_mut(row_bytes).take(h).enumerate() {
-        let row = origin + oy * stride_bytes;
-        convert_rgba8888_span(&ram[row..row + row_bytes], dst_row);
+    let mut y_acc = y_start as usize;
+    let mut prev_sy = usize::MAX;
+    for oy in 0..h {
+        let sy = y_acc >> 10;
+        let dst_off = oy * row_bytes;
+        if sy == prev_sy && oy > 0 {
+            let prev_off = (oy - 1) * row_bytes;
+            out.copy_within(prev_off..prev_off + row_bytes, dst_off);
+            y_acc += y_step as usize;
+            continue;
+        }
+        prev_sy = sy;
+        let row = origin + sy * stride_bytes;
+        convert_rgba8888_span(&ram[row..row + row_bytes], &mut out[dst_off..dst_off + row_bytes]);
+        y_acc += y_step as usize;
     }
 }
 
-/// Fast 2x-horizontal, 1x-vertical RGBA8888 scanout (`X_SCALE = 0x200, Y_SCALE = 0x400`).
-/// Bounds checked by caller.
-fn scan_rgba8888_2x1(ram: &[u8], origin: usize, stride: usize, w: usize, h: usize, out: &mut [u8]) {
+/// Fast 2x-horizontal RGBA8888 scanout (`X_SCALE = 0x200`, any `Y_SCALE`). Bounds checked by caller.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn scan_rgba8888_x2(
+    ram: &[u8],
+    origin: usize,
+    stride: usize,
+    w: usize,
+    h: usize,
+    y_start: u32,
+    y_step: u32,
+    out: &mut [u8],
+) {
     let row_out = w * 4;
     let stride_bytes = stride * 4;
     let pairs = w / 2;
     let has_odd = w & 1 != 0;
-    for (oy, dst_row) in out.chunks_exact_mut(row_out).take(h).enumerate() {
-        let row = origin + oy * stride_bytes;
+    let mut y_acc = y_start as usize;
+    let mut prev_sy = usize::MAX;
+    for oy in 0..h {
+        let sy = y_acc >> 10;
+        let dst_off = oy * row_out;
+        if sy == prev_sy && oy > 0 {
+            let prev_off = (oy - 1) * row_out;
+            out.copy_within(prev_off..prev_off + row_out, dst_off);
+            y_acc += y_step as usize;
+            continue;
+        }
+        prev_sy = sy;
+        let dst_row = &mut out[dst_off..dst_off + row_out];
+        let row = origin + sy * stride_bytes;
         let src = &ram[row..row + (pairs + usize::from(has_odd)) * 4];
         #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
         {
@@ -1274,10 +1423,12 @@ fn scan_rgba8888_2x1(ram: &[u8], origin: usize, stride: usize, w: usize, h: usiz
             let off = pairs * 4;
             dst_row[pairs * 8..pairs * 8 + 4].copy_from_slice(&[src[off], src[off + 1], src[off + 2], 255]);
         }
+        y_acc += y_step as usize;
     }
 }
 
 /// Fast in-bounds scaled RGBA8888 scanout. Bounds checked by caller.
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn scan_rgba8888_scaled(
     ram: &[u8],
@@ -1311,35 +1462,61 @@ fn scan_rgba8888_scaled(
         let src_row = &ram[row..row + max_sx * 4];
         let dst_row = &mut out[dst_off..dst_off + row_out];
         let mut x_acc = x_start as usize;
-        #[inline(always)]
-        fn load_px(src_row: &[u8], sx: usize) -> u32 {
-            let at = sx * 4;
-            u32::from_le_bytes([src_row[at], src_row[at + 1], src_row[at + 2], 255])
-        }
         #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
         {
             use std::arch::wasm32::*;
-            let (dst16, dst_tail) = dst_row.as_chunks_mut::<16>();
+            let alpha_ff = u32x4_splat(0xFF00_0000);
+            let sp = src_row.as_ptr().cast::<u32>();
+            let (dst32, dst_rem32) = dst_row.as_chunks_mut::<32>();
+            for oct in dst32 {
+                // SAFETY: for all `ox < w`, `(x_acc >> 10) < max_sx`, so `((x_acc >> 10) * 4 + 4) <= src_row.len()`.
+                unsafe {
+                    let v0 = v128_load32_zero(sp.add(x_acc >> 10));
+                    x_acc += x_step;
+                    let v0 = v128_load32_lane::<1>(v0, sp.add(x_acc >> 10));
+                    x_acc += x_step;
+                    let v0 = v128_load32_lane::<2>(v0, sp.add(x_acc >> 10));
+                    x_acc += x_step;
+                    let v0 = v128_load32_lane::<3>(v0, sp.add(x_acc >> 10));
+                    x_acc += x_step;
+                    let v1 = v128_load32_zero(sp.add(x_acc >> 10));
+                    x_acc += x_step;
+                    let v1 = v128_load32_lane::<1>(v1, sp.add(x_acc >> 10));
+                    x_acc += x_step;
+                    let v1 = v128_load32_lane::<2>(v1, sp.add(x_acc >> 10));
+                    x_acc += x_step;
+                    let v1 = v128_load32_lane::<3>(v1, sp.add(x_acc >> 10));
+                    x_acc += x_step;
+                    let dp = oct.as_mut_ptr();
+                    v128_store(dp.cast(), v128_or(v0, alpha_ff));
+                    v128_store(dp.add(16).cast(), v128_or(v1, alpha_ff));
+                }
+            }
+            let (dst16, dst_tail) = dst_rem32.as_chunks_mut::<16>();
             for quad in dst16 {
-                let p0 = load_px(src_row, x_acc >> 10);
-                x_acc += x_step;
-                let p1 = load_px(src_row, x_acc >> 10);
-                x_acc += x_step;
-                let p2 = load_px(src_row, x_acc >> 10);
-                x_acc += x_step;
-                let p3 = load_px(src_row, x_acc >> 10);
-                x_acc += x_step;
-                unsafe { v128_store(quad.as_mut_ptr().cast(), u32x4(p0, p1, p2, p3)) };
+                unsafe {
+                    let v0 = v128_load32_zero(sp.add(x_acc >> 10));
+                    x_acc += x_step;
+                    let v0 = v128_load32_lane::<1>(v0, sp.add(x_acc >> 10));
+                    x_acc += x_step;
+                    let v0 = v128_load32_lane::<2>(v0, sp.add(x_acc >> 10));
+                    x_acc += x_step;
+                    let v0 = v128_load32_lane::<3>(v0, sp.add(x_acc >> 10));
+                    x_acc += x_step;
+                    v128_store(quad.as_mut_ptr().cast(), v128_or(v0, alpha_ff));
+                }
             }
             for d in dst_tail.chunks_exact_mut(4) {
-                d.copy_from_slice(&load_px(src_row, x_acc >> 10).to_le_bytes());
+                let px = unsafe { sp.add(x_acc >> 10).read_unaligned() } | 0xFF00_0000;
+                d.copy_from_slice(&px.to_le_bytes());
                 x_acc += x_step;
             }
         }
         #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
         {
             for d in dst_row.chunks_exact_mut(4) {
-                d.copy_from_slice(&load_px(src_row, x_acc >> 10).to_le_bytes());
+                let at = (x_acc >> 10) * 4;
+                d.copy_from_slice(&[src_row[at], src_row[at + 1], src_row[at + 2], 255]);
                 x_acc += x_step;
             }
         }
@@ -1538,6 +1715,115 @@ mod tests {
                     assert_eq!(&got[o..o + 4], &expected);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn interlaced_hires_serrate_fields_match_scalar_bit_for_bit() {
+        // Real N64 interlaced hi-res modes (SERRATE=0x40, V_SYNC=0x20C, 640x237 fields with
+        // Y_SCALE=0x0200_0800 / 0x0000_0800, 320->640 interlaced X_SCALE=0x200, and 576->640).
+        let mut ram = vec![0u8; 640 * 480 * 4];
+        for (i, chunk) in ram.chunks_exact_mut(2).enumerate() {
+            let v = ((i as u16).wrapping_mul(25173).wrapping_add(13849)) | 1;
+            chunk.copy_from_slice(&v.to_be_bytes());
+        }
+        for (ctrl, origin, stride, h_video, v_video, x_scale, y_scale) in [
+            // 640x237 RGBA5551 even field (NRSE / NPOE / NP3E / NTQE)
+            (0x0001_3056u32, 0u32, 640u32, 0x006C_02ECu32, 0x0023_01FDu32, 0x0400u32, 0x0200_0800u32),
+            // 640x237 RGBA5551 odd field (origin shifted by 1 row = 1280 bytes)
+            (0x0001_3056, 640 * 2, 640, 0x006C_02EC, 0x0023_01FD, 0x0400, 0x0000_0800),
+            // 640x237 RGBA8888 interlaced field
+            (0x0001_3057, 640 * 4, 640, 0x006C_02EC, 0x0023_01FD, 0x0400, 0x0200_0800),
+            // 320->640 interlaced 2x horizontal
+            (0x0000_3056, 0, 320, 0x006C_02EC, 0x0023_01FD, 0x0200, 0x0200_0800),
+            // 576->640 interlaced scaled hi-res (NPDE)
+            (0x0001_3056, 0, 576, 0x006C_02EC, 0x0023_01FD, 0x0399, 0x0000_0800),
+        ] {
+            let bpp = if (ctrl & CTRL_TYPE) == TYPE_RGBA8888 { 4u64 } else { 2u64 };
+            let mut v = flexible(ViState {
+                ctrl,
+                origin,
+                width: stride,
+                v_sync: 0x20C,
+                h_video,
+                v_video,
+                x_scale,
+                y_scale,
+                ..ViState::default()
+            });
+            v.scan_flexible(&ram);
+            let p = v.picture().unwrap();
+            assert_eq!((p.width, p.height), (640, 237));
+            let (x_step, y_step) = (x_scale & 0xFFF, y_scale & 0xFFF);
+            let (x_start, y_start) = ((x_scale >> 16) & 0xFFF, (y_scale >> 16) & 0xFFF);
+            for oy in 0..p.height as u64 {
+                let sy = (y_start as u64 + oy * y_step as u64) >> 10;
+                let row = origin as u64 + sy * stride as u64 * bpp;
+                for ox in (0..p.width as u64).step_by(7) {
+                    let sx = (x_start as u64 + ox * x_step as u64) >> 10;
+                    let expected = pixel(&ram, (row + sx * bpp) as usize, bpp);
+                    let o = ((oy * p.width as u64 + ox) * 4) as usize;
+                    assert_eq!(&p.rgba[o..o + 4], &expected, "mismatch at ({ox},{oy}) ctrl={ctrl:#x}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn interlaced_v_current_reports_alternating_field_bit_in_flexible_mode() {
+        let ram = vec![0u8; 4096];
+        let mut prof = crate::profile::FrameProfile::default();
+        // Interlaced hi-res (even V_SYNC = 0x20C, VI_CTRL.SERRATE = 0x40).
+        let mut v = flexible(ViState {
+            ctrl: 0x3246,
+            v_sync: 0x20C,
+            h_sync: 0,
+            v_intr: 2,
+            h_video: 0x006C_02EC,
+            v_video: 0x0023_01FD,
+            x_scale: 0x400,
+            y_scale: 0x0200_0800,
+            ..ViState::default()
+        });
+        assert_eq!(v.read(VI_V_CURRENT, 4, false), Ok(0));
+        // Step through 4 full fields; at V_INTR (line 2) each field alternates bit 0.
+        let mut seen_fields = Vec::new();
+        for _ in 0..4 {
+            loop {
+                let t = v.tick(&ram, &mut prof, false).unwrap();
+                if v.state.v_current == 2 {
+                    seen_fields.push(v.read(VI_V_CURRENT, 4, false).unwrap());
+                }
+                if matches!(t, Tick::Frame) {
+                    break;
+                }
+            }
+            // Stored state keeps even v_current for V14 checkpoint compatibility.
+            assert_eq!(v.state.v_current & 1, 0);
+            assert!(v.state.valid(true, true));
+        }
+        assert_eq!(seen_fields, vec![2, 3, 2, 3]);
+        assert_eq!(v.state.fields, 4);
+
+        // Progressive V_SYNC (odd), missing SERRATE bit, or stopped V_SYNC == 0 keep bit 0 = 0
+        // even when `fields` is odd.
+        for (ctrl, v_sync) in [
+            (0x3246, 0x20D), // odd V_SYNC (progressive)
+            (0x3206, 0x20C), // SERRATE clear
+            (0x3246, 0),     // VI stopped
+        ] {
+            let v_prog = flexible(ViState {
+                ctrl,
+                v_sync,
+                v_current: 4,
+                fields: 1,
+                ..ViState::default()
+            });
+            assert_eq!(
+                v_prog.read(VI_V_CURRENT, 4, false),
+                Ok(4),
+                "ctrl={ctrl:#x} v_sync={v_sync:#x}"
+            );
         }
     }
 }
