@@ -247,14 +247,31 @@ pub struct Machine {
 /// Wasm shadow-stack frame in `ram_burst`.
 struct BurstSlowCtx {
     dirty: *const pages::DirtyPages,
-    ic_p2s: *const [u16; pages::MAX_CODE_PAGES],
+    ic_p2s: *mut [u16; pages::MAX_CODE_PAGES],
+    ic_s2p: *mut [u16; pages::ICACHE_SLOTS],
+    ic_next: *mut usize,
     ic_pages: *mut [[u64; 1024]; pages::ICACHE_SLOTS],
     ic_v2s_vpage: *mut [u64; pages::PC_V2S_SLOTS],
+    ic_v2s_pp_slot: *mut [u64; pages::PC_V2S_SLOTS],
+    ic_v2s_gen: *mut u64,
     safe_map: *mut u8,
     ram_ptr: *mut u8,
     ram_len: usize,
     wlen: usize,
     wmask: usize,
+    kseg_mask: u64,
+    tlb_gen: u64,
+    pc_vpage: u64,
+    pc_ppage: usize,
+    hi: u64,
+    lo: u64,
+    skip_idle_pc: u64,
+    uncached_raw: u64,
+    slow_arg0: u64,
+    slow_arg1: u64,
+    slow_aux: u32,
+    fpu_fr: bool,
+    can_enter_jit: bool,
     ai_lo: usize,
     ai_len: usize,
     ai_pg_lo: usize,
@@ -270,6 +287,7 @@ struct BurstSlowCtx {
     rsp_snap: *mut rsp::RspQuietSnap,
     base_steps: u64,
     profiling: bool,
+    stop_on_back: bool,
     rsp_mode: u8,
     rsp_chunk_start: u32,
     rsp_chunk_end: u32,
@@ -281,14 +299,31 @@ impl Default for BurstSlowCtx {
     fn default() -> Self {
         Self {
             dirty: core::ptr::null(),
-            ic_p2s: core::ptr::null(),
+            ic_p2s: core::ptr::null_mut(),
+            ic_s2p: core::ptr::null_mut(),
+            ic_next: core::ptr::null_mut(),
             ic_pages: core::ptr::null_mut(),
             ic_v2s_vpage: core::ptr::null_mut(),
+            ic_v2s_pp_slot: core::ptr::null_mut(),
+            ic_v2s_gen: core::ptr::null_mut(),
             safe_map: core::ptr::null_mut(),
             ram_ptr: core::ptr::null_mut(),
             ram_len: 0,
             wlen: 0,
             wmask: 0,
+            kseg_mask: 0,
+            tlb_gen: 0,
+            pc_vpage: u64::MAX,
+            pc_ppage: 0,
+            hi: 0,
+            lo: 0,
+            skip_idle_pc: u64::MAX,
+            uncached_raw: 0,
+            slow_arg0: 0,
+            slow_arg1: 0,
+            slow_aux: 0,
+            fpu_fr: false,
+            can_enter_jit: false,
             ai_lo: 0,
             ai_len: 0,
             ai_pg_lo: 0,
@@ -304,6 +339,7 @@ impl Default for BurstSlowCtx {
             rsp_snap: core::ptr::null_mut(),
             base_steps: 0,
             profiling: false,
+            stop_on_back: false,
             rsp_mode: 0,
             rsp_chunk_start: 0,
             rsp_chunk_end: 0,
@@ -354,7 +390,8 @@ fn ram_burst_cop0_mfc0(ctx_ptr: *mut BurstSlowCtx, b: usize, done: u32) -> u64 {
 
 /// Out-of-line `MTC0` / `TLBWR` / `ERET` helper for `ram_burst` tag 76 (`c != 0`).
 /// Takes `val` by value so `gpr` never escapes to an out-of-line callee.
-/// Returns `0` (bail), `1` (ok sequential), or a non-zero 4-byte-aligned `ERET` target.
+/// Returns `0` (bail), `1` (ok sequential / selective TLBWR), `2` (TLBWR with full flush),
+/// or a non-zero 4-byte-aligned `ERET` target.
 #[cold]
 #[inline(never)]
 fn ram_burst_cop0_mut(
@@ -364,7 +401,6 @@ fn ram_burst_cop0_mut(
     c: usize,
     done: u32,
     in_delay: bool,
-    is_tlb: bool,
 ) -> u64 {
     let ctx = unsafe { &*ctx_ptr };
     if ctx.sys_ptr.is_null() || ctx.cart_ptr.is_null() {
@@ -398,16 +434,15 @@ fn ram_burst_cop0_mut(
         }
         1
     } else if c == 2 {
-        // TLBWR (KSEG0/KSEG1 refill handler fast path)
-        if is_tlb {
-            return 0;
-        }
+        // TLBWR (in-burst TLB refill handler fast path, safe in both KSEG0 and TLB bursts).
         if let Some(ev) = tlb.tlbwr_selective(ctx.base_steps.wrapping_add(u64::from(done))) {
             if !ctx.ic_v2s_vpage.is_null() {
                 pages::ICache::evict_v2s_pages(unsafe { &mut *ctx.ic_v2s_vpage }, ev);
             }
+            1
+        } else {
+            2
         }
-        1
     } else {
         // ERET (EXL -> EPC fast path when no interrupt becomes pending)
         let target = sys.epc;
@@ -442,16 +477,17 @@ fn ram_burst_can_step_nonquiet(ctx: &BurstSlowCtx, rdp_guard: bool) -> bool {
             return false;
         }
         if let Some((da, dl)) = cart.rsp.dma_dram_range(ctx.ram_len) {
-            if rdp_guard && cart.rdp_queue.overlaps(da, dl) {
+            if rdp_guard
+                && ((ctx.rdp_c_len != 0
+                    && da < ctx.rdp_c_lo + ctx.rdp_c_len
+                    && ctx.rdp_c_lo < da + dl)
+                    || (ctx.rdp_z_len != 0
+                        && da < ctx.rdp_z_lo + ctx.rdp_z_len
+                        && ctx.rdp_z_lo < da + dl))
+            {
                 return false;
             }
-            if cart.audio.state.is_clocking()
-                && cart
-                    .audio
-                    .state
-                    .dma_dram_range()
-                    .is_some_and(|(aa, al)| da < aa + al && aa < da + dl)
-            {
+            if ctx.ai_len != 0 && da < ctx.ai_lo + ctx.ai_len && ctx.ai_lo < da + dl {
                 return false;
             }
         }
@@ -464,6 +500,29 @@ fn ram_burst_rsp_lead(ctx: &mut BurstSlowCtx, cache: &rsp::ImemCache, cap: u32, 
     let cart = unsafe { &mut *ctx.cart_ptr };
     let snap = unsafe { &mut *ctx.rsp_snap };
     cart.rsp.run_quiet_lead(cap, safe, cache, snap)
+}
+
+#[inline(always)]
+fn ram_burst_next_quiet_end(
+    ctx: &mut BurstSlowCtx,
+    cache: &rsp::ImemCache,
+    done: u32,
+    max_steps: u32,
+    safe: u32,
+    dma_rem: u32,
+) -> u32 {
+    let rem_b = max_steps - done;
+    let dma_cap = if dma_rem > 1 { rem_b.min(dma_rem - 1) } else { rem_b };
+    if safe + 24 <= dma_cap && safe < 96 {
+        let ran = ram_burst_rsp_lead(ctx, cache, dma_cap.min(768), safe);
+        if ran > 0 {
+            ctx.rsp_chunk_end = done + ran;
+            ctx.rsp_mode = 2;
+            return ctx.rsp_chunk_end;
+        }
+    }
+    ctx.rsp_chunk_end = done + dma_cap.min(safe);
+    ctx.rsp_chunk_end
 }
 
 /// Out-of-line RSP chunk-boundary orchestration for `ram_burst<_, _, true, _>`.
@@ -497,18 +556,7 @@ fn ram_burst_rsp_chunk_step(
                 (u32::from(rsp.safe_steps_with(cache)), rsp.dma_remaining())
             };
             if safe > 0 && dma_rem != 1 {
-                let rem_b = max_steps - done;
-                let dma_cap = if dma_rem > 1 { rem_b.min(dma_rem - 1) } else { rem_b };
-                if safe + 24 <= dma_cap && safe < 96 {
-                    let ran = ram_burst_rsp_lead(ctx, cache, dma_cap.min(768), safe);
-                    if ran > 0 {
-                        ctx.rsp_chunk_end = done + ran;
-                        ctx.rsp_mode = 2;
-                        return ctx.rsp_chunk_end;
-                    }
-                }
-                ctx.rsp_chunk_end = done + dma_cap.min(safe);
-                return ctx.rsp_chunk_end;
+                return ram_burst_next_quiet_end(ctx, cache, done, max_steps, safe, dma_rem);
             }
             if ram_burst_can_step_nonquiet(ctx, rdp_guard) {
                 ctx.rsp_mode = 1;
@@ -540,6 +588,9 @@ fn ram_burst_rsp_chunk_step(
                 let rsp = unsafe { &*(*ctx.cart_ptr).rsp };
                 (u32::from(rsp.safe_steps_with(cache)), rsp.dma_remaining())
             };
+            if debt == 0 && safe > 0 && dma_rem != 1 {
+                return ram_burst_next_quiet_end(ctx, cache, done, max_steps, safe, dma_rem);
+            }
             let cap = if dma_rem > 1 {
                 safe.min(dma_rem - 1)
             } else if dma_rem == 1 {
@@ -547,18 +598,6 @@ fn ram_burst_rsp_chunk_step(
             } else {
                 safe
             };
-            if debt == 0 && safe > 0 && dma_rem != 1 {
-                let rem_b = max_steps - done;
-                let dma_cap = if dma_rem > 1 { rem_b.min(dma_rem - 1) } else { rem_b };
-                if safe + 24 <= dma_cap && safe < 96 {
-                    let ran = ram_burst_rsp_lead(ctx, cache, dma_cap.min(768), safe);
-                    if ran > 0 {
-                        ctx.rsp_chunk_end = done + ran;
-                        ctx.rsp_mode = 2;
-                        return ctx.rsp_chunk_end;
-                    }
-                }
-            }
             if cap > debt {
                 ctx.rsp_chunk_end = max_steps.min(ctx.rsp_chunk_start.saturating_add(cap));
                 return ctx.rsp_chunk_end;
@@ -588,6 +627,9 @@ fn ram_burst_rsp_chunk_step(
             let debt = done - ctx.rsp_chunk_start;
             (debt, u32::from(rsp.safe_steps_with(cache)), rsp.dma_remaining())
         };
+        if debt == 0 && safe > 0 && dma_rem != 1 {
+            return ram_burst_next_quiet_end(ctx, cache, done, max_steps, safe, dma_rem);
+        }
         let cap = if dma_rem > 1 {
             safe.min(dma_rem - 1)
         } else if dma_rem == 1 {
@@ -595,18 +637,6 @@ fn ram_burst_rsp_chunk_step(
         } else {
             safe
         };
-        if debt == 0 && safe > 0 && dma_rem != 1 {
-            let rem_b = max_steps - done;
-            let dma_cap = if dma_rem > 1 { rem_b.min(dma_rem - 1) } else { rem_b };
-            if safe + 24 <= dma_cap && safe < 96 {
-                let lead = ram_burst_rsp_lead(ctx, cache, dma_cap.min(768), safe);
-                if lead > 0 {
-                    ctx.rsp_chunk_end = done + lead;
-                    ctx.rsp_mode = 2;
-                    return ctx.rsp_chunk_end;
-                }
-            }
-        }
         if cap > debt {
             ctx.rsp_chunk_end = max_steps.min(ctx.rsp_chunk_start.saturating_add(cap));
             return ctx.rsp_chunk_end;
@@ -621,18 +651,7 @@ fn ram_burst_rsp_chunk_step(
                 (u32::from(rsp.safe_steps_with(cache)), rsp.dma_remaining())
             };
             if safe2 > 0 && dma_rem2 != 1 {
-                let rem_b = max_steps - done;
-                let dma_cap2 = if dma_rem2 > 1 { rem_b.min(dma_rem2 - 1) } else { rem_b };
-                if safe2 + 24 <= dma_cap2 && safe2 < 96 {
-                    let lead = ram_burst_rsp_lead(ctx, cache, dma_cap2.min(768), safe2);
-                    if lead > 0 {
-                        ctx.rsp_chunk_end = done + lead;
-                        ctx.rsp_mode = 2;
-                        return ctx.rsp_chunk_end;
-                    }
-                }
-                ctx.rsp_chunk_end = done + dma_cap2.min(safe2);
-                return ctx.rsp_chunk_end;
+                return ram_burst_next_quiet_end(ctx, cache, done, max_steps, safe2, dma_rem2);
             }
         }
         if ram_burst_can_step_nonquiet(ctx, rdp_guard) {
@@ -657,18 +676,7 @@ fn ram_burst_rsp_chunk_step(
         (u32::from(rsp.safe_steps_with(cache)), rsp.dma_remaining())
     };
     if safe > 0 && dma_rem != 1 {
-        let rem_b = max_steps - done;
-        let dma_cap = if dma_rem > 1 { rem_b.min(dma_rem - 1) } else { rem_b };
-        if safe + 24 <= dma_cap && safe < 96 {
-            let lead = ram_burst_rsp_lead(ctx, cache, dma_cap.min(768), safe);
-            if lead > 0 {
-                ctx.rsp_chunk_end = done + lead;
-                ctx.rsp_mode = 2;
-                return ctx.rsp_chunk_end;
-            }
-        }
-        ctx.rsp_chunk_end = done + dma_cap.min(safe);
-        return ctx.rsp_chunk_end;
+        return ram_burst_next_quiet_end(ctx, cache, done, max_steps, safe, dma_rem);
     }
     if ram_burst_can_step_nonquiet(ctx, rdp_guard) {
         ctx.rsp_mode = 1;
@@ -872,10 +880,140 @@ fn ram_burst_store_slow(ctx_ptr: *mut BurstSlowCtx, p: usize, val: u64, size_tag
     true
 }
 
+/// Out-of-line code-page resolver for `ram_burst`: handles cold ICache page refills and TLB
+/// code-page misses outside the call-free inner interpreter loop.
+/// Returns a valid `ic_pages[slot]` pointer, `null()` on bail, or `1 as *const u64` when the
+/// single decoded instruction was stored in `ctx.uncached_raw`.
+#[inline(never)]
+fn ram_burst_fetch_page<const TLB: bool, const RDP_GUARD: bool>(
+    ctx_ptr: *mut BurstSlowCtx,
+    pc: u64,
+) -> *const u64 {
+    let ctx = unsafe { &mut *ctx_ptr };
+    let ic_pages = unsafe { &mut *ctx.ic_pages };
+    let (vp, h) = if TLB {
+        let vp = pc & (!0xFFF | 3);
+        let h = pages::ICache::v2s_slot(pc);
+        let ic_v2s_vpage = unsafe { &*ctx.ic_v2s_vpage };
+        if ic_v2s_vpage[h] == vp {
+            let packed = unsafe { (*ctx.ic_v2s_pp_slot)[h] };
+            let pp = (packed >> 16) as usize;
+            if RDP_GUARD
+                && ((ctx.rdp_c_len != 0
+                    && pp < ctx.rdp_c_lo + ctx.rdp_c_len
+                    && ctx.rdp_c_lo < pp + 4096)
+                    || (ctx.rdp_z_len != 0
+                        && pp < ctx.rdp_z_lo + ctx.rdp_z_len
+                        && ctx.rdp_z_lo < pp + 4096))
+            {
+                return core::ptr::null();
+            }
+            let slot = (packed & 0xFFFF) as usize & (pages::ICACHE_SLOTS - 1);
+            return ic_pages[slot].as_ptr();
+        }
+        (vp, h)
+    } else {
+        (0u64, 0usize)
+    };
+    let rel = pc.wrapping_sub(0xFFFF_FFFF_8000_0000);
+    let p_pc = if (rel & (ctx.kseg_mask | 3)) == 0 {
+        (rel as usize) & !0x2000_0000
+    } else if TLB {
+        if vp == ctx.pc_vpage {
+            ctx.pc_ppage | (pc as usize & 0xFFF)
+        } else {
+            let tlb_opt = if ctx.cart_ptr.is_null() {
+                None
+            } else {
+                Some(unsafe { &*(*ctx.cart_ptr).tlb })
+            };
+            let p = resolve_tlb_ram(tlb_opt, pc, 3, 4, false, ctx.ram_len);
+            if p == u32::MAX {
+                return core::ptr::null();
+            }
+            let p = p as usize;
+            ctx.pc_vpage = pc & !0xFFF;
+            ctx.pc_ppage = p & !0xFFF;
+            p
+        }
+    } else {
+        return core::ptr::null();
+    };
+    let pp = p_pc & !0xFFF;
+    let pg = p_pc >> 12;
+    if RDP_GUARD
+        && ((ctx.rdp_c_len != 0 && pp < ctx.rdp_c_lo + ctx.rdp_c_len && ctx.rdp_c_lo < pp + 4096)
+            || (ctx.rdp_z_len != 0 && pp < ctx.rdp_z_lo + ctx.rdp_z_len && ctx.rdp_z_lo < pp + 4096))
+    {
+        return core::ptr::null();
+    }
+    let ram4 = unsafe { core::slice::from_raw_parts(ctx.ram_ptr as *const [u8; 4], ctx.wlen) };
+    if pp + 4096 <= ctx.ram_len && pg < pages::MAX_CODE_PAGES {
+        let dirty = unsafe { &*ctx.dirty };
+        let ic_v2s_vpage = unsafe { &mut *ctx.ic_v2s_vpage };
+        let (slot, refilled) = pages::ICache::ensure_page(
+            unsafe { &mut *ctx.ic_p2s },
+            unsafe { &mut *ctx.ic_s2p },
+            unsafe { &mut *ctx.ic_next },
+            ic_pages,
+            ic_v2s_vpage,
+            pg,
+            ram4,
+            dirty,
+        );
+        if refilled {
+            if pg < vr4300_jit::SAFE_MAP_PAGES {
+                unsafe {
+                    core::ptr::write_bytes(
+                        ctx.safe_map.add(pg * vr4300_jit::SAFE_MAP_SUBS_PER_PAGE),
+                        0,
+                        vr4300_jit::SAFE_MAP_SUBS_PER_PAGE,
+                    );
+                }
+            }
+            if TLB {
+                unsafe { *ctx.ic_v2s_gen = (ctx.tlb_gen << 32) | u64::from(dirty.code_epoch()) };
+            }
+        }
+        if TLB {
+            ic_v2s_vpage[h] = vp;
+            unsafe { (*ctx.ic_v2s_pp_slot)[h] = ((pp as u64) << 16) | (slot as u64) };
+        }
+        ic_pages[slot].as_ptr()
+    } else {
+        ctx.uncached_raw = pages::decode_vr4300(u32::from_be_bytes(ram4[p_pc >> 2]));
+        1usize as *const u64
+    }
+}
+
 #[cold]
 #[inline(never)]
-fn ram_burst_decode_trap(ctx_ptr: *mut BurstSlowCtx, p_pc: usize) -> u64 {
-    let ctx = unsafe { &*ctx_ptr };
+fn ram_burst_decode_trap_pc<const TLB: bool>(ctx_ptr: *mut BurstSlowCtx, pc: u64) -> u64 {
+    let ctx = unsafe { &mut *ctx_ptr };
+    let rel = pc.wrapping_sub(0xFFFF_FFFF_8000_0000);
+    let p_pc = if (rel & (ctx.kseg_mask | 3)) == 0 {
+        (rel as usize) & !0x2000_0000
+    } else if TLB {
+        if (pc & (!0xFFF | 3)) == ctx.pc_vpage {
+            ctx.pc_ppage | (pc as usize & 0xFFF)
+        } else {
+            let tlb_opt = if ctx.cart_ptr.is_null() {
+                None
+            } else {
+                Some(unsafe { &*(*ctx.cart_ptr).tlb })
+            };
+            let p = resolve_tlb_ram(tlb_opt, pc, 3, 4, false, ctx.ram_len);
+            if p == u32::MAX {
+                return u64::MAX;
+            }
+            let p = p as usize;
+            ctx.pc_vpage = pc & !0xFFF;
+            ctx.pc_ppage = p & !0xFFF;
+            p
+        }
+    } else {
+        return u64::MAX;
+    };
     let ram4 = unsafe { core::slice::from_raw_parts(ctx.ram_ptr as *const [u8; 4], ctx.wlen) };
     pages::decode_vr4300(u32::from_be_bytes(ram4[p_pc >> 2]))
 }
@@ -1460,6 +1598,7 @@ impl Machine {
             cart.audio.clear_output();
             let init_status = self.system.as_ref().map_or(0, |s| s.status);
             let fpu_fr = (init_status & cop0::FR != 0) || (init_status == cop0::STATUS_RESET);
+            self.cpu_jit.tlb_seen |= cart.tlb.has_active_mappings();
             self.cpu_jit_collecting = self.cpu_jit.on_frame_begin(
                 &self.ram,
                 fpu_fr,
@@ -2048,7 +2187,9 @@ impl Machine {
             if max_burst > 0 {
                 if self.cpu_jit_collecting && self.cartridge.is_some() {
                     self.sample_cpu_jit_pc();
-                    max_burst = max_burst.min(64);
+                    if self.cpu_jit.is_initial_profile() {
+                        max_burst = max_burst.min(64);
+                    }
                 }
                 #[cfg(target_arch = "wasm32")]
                 if self.cpu_jit_active && max_burst >= 2 && self.can_enter_cpu_jit() {
@@ -2122,7 +2263,7 @@ impl Machine {
                     }
                     (done, prev_pc)
                 } else {
-                    let use_tlb = kuseg || rdp_active;
+                    let use_tlb = kuseg;
                     let (cache, mut tlb_regs) = {
                         let cart = self.cartridge.as_deref_mut().unwrap();
                         cart.sync_rsp_dpc_regs();
@@ -2135,11 +2276,17 @@ impl Machine {
                         (cache, tlb_regs)
                     };
                     let (done, prev_pc, rsp_fault) = match (rdp_active, kuseg) {
-                        (true, _) => self.run_ram_burst_rsp_guarded_chunked(
+                        (true, true) => self.run_ram_burst_rsp_guarded_chunked(
                             max_burst,
                             fold_idle,
                             self.par_frame.skip_idle_pc,
                             &mut tlb_regs,
+                            &cache,
+                        ),
+                        (true, false) => self.run_ram_burst_rsp_guarded_kseg0_chunked(
+                            max_burst,
+                            fold_idle,
+                            self.par_frame.skip_idle_pc,
                             &cache,
                         ),
                         (false, false) => self.run_ram_burst_rsp_chunked(
@@ -2856,7 +3003,10 @@ impl Machine {
         let init_status = self.system.as_ref().map_or(0, |s| s.status);
         let cu1_init = (init_status & cop0::CU1 != 0) || (init_status == cop0::STATUS_RESET);
         let fpu_fr = (init_status & cop0::FR != 0) || (init_status == cop0::STATUS_RESET);
-        cu1_init && self.cpu_jit.active_fpu_fr == fpu_fr
+        cu1_init
+            && self.cpu_jit.active_fpu_fr == fpu_fr
+            && (self.cpu_jit.active_has_tlb
+                || !self.cartridge.as_deref().is_some_and(|c| c.tlb.has_active_mappings()))
     }
 
     /// Execute up to `max_steps` through the attached single-module VR4300 Wasm JIT when
@@ -3226,6 +3376,7 @@ impl Machine {
             cart.audio.clear_output();
             let init_status = self.system.as_ref().map_or(0, |s| s.status);
             let fpu_fr = (init_status & cop0::FR != 0) || (init_status == cop0::STATUS_RESET);
+            self.cpu_jit.tlb_seen |= cart.tlb.has_active_mappings();
             self.cpu_jit_collecting = self.cpu_jit.on_frame_begin(
                 &self.ram,
                 fpu_fr,
@@ -3319,7 +3470,9 @@ impl Machine {
             if max_burst > 0 {
                 if self.cpu_jit_collecting && self.cartridge.is_some() {
                     self.sample_cpu_jit_pc();
-                    max_burst = max_burst.min(64);
+                    if self.cpu_jit.is_initial_profile() {
+                        max_burst = max_burst.min(64);
+                    }
                 }
                 #[cfg(target_arch = "wasm32")]
                 if self.cpu_jit_active && max_burst >= 2 && self.can_enter_cpu_jit() {
@@ -3522,28 +3675,32 @@ impl Machine {
     fn run_ram_burst(&mut self, max_steps: u64, stop_on_back_branch: bool, skip_idle_pc: u64) -> (u64, u64) {
         let mut tlb_regs = tlb::BurstTlbRegs::empty();
         let (done, prev_pc, fault) =
-            self.ram_burst::<false, false, false, false>(max_steps, stop_on_back_branch, skip_idle_pc, &mut tlb_regs, None);
+            self.ram_burst::<false, false, false>(max_steps, stop_on_back_branch, skip_idle_pc, &mut tlb_regs, None, false);
         debug_assert!(fault.is_none());
         (done, prev_pc)
     }
 
     #[inline(never)]
     fn run_ram_burst_tlb(&mut self, max_steps: u64, stop_on_back_branch: bool, skip_idle_pc: u64) -> (u64, u64) {
-        let mut tlb_regs = self.cartridge.as_deref().map_or(tlb::BurstTlbRegs::empty(), |c| c.tlb.burst_regs());
-        let (done, prev_pc, fault) =
-            self.ram_burst::<false, true, false, false>(max_steps, stop_on_back_branch, skip_idle_pc, &mut tlb_regs, None);
-        debug_assert!(fault.is_none());
-        if let Some(cart) = self.cartridge.as_deref_mut() {
-            cart.tlb.set_burst_regs(tlb_regs);
-        }
-        (done, prev_pc)
+        self.run_ram_burst_guarded_inner(max_steps, stop_on_back_branch, skip_idle_pc, false)
     }
 
     #[inline(never)]
     fn run_ram_burst_guarded(&mut self, max_steps: u64, stop_on_back_branch: bool, skip_idle_pc: u64) -> (u64, u64) {
+        self.run_ram_burst_guarded_inner(max_steps, stop_on_back_branch, skip_idle_pc, true)
+    }
+
+    #[inline(never)]
+    fn run_ram_burst_guarded_inner(
+        &mut self,
+        max_steps: u64,
+        stop_on_back_branch: bool,
+        skip_idle_pc: u64,
+        rdp_active: bool,
+    ) -> (u64, u64) {
         let mut tlb_regs = self.cartridge.as_deref().map_or(tlb::BurstTlbRegs::empty(), |c| c.tlb.burst_regs());
         let (done, prev_pc, fault) =
-            self.ram_burst::<false, true, false, true>(max_steps, stop_on_back_branch, skip_idle_pc, &mut tlb_regs, None);
+            self.ram_burst::<true, false, true>(max_steps, stop_on_back_branch, skip_idle_pc, &mut tlb_regs, None, rdp_active);
         debug_assert!(fault.is_none());
         if let Some(cart) = self.cartridge.as_deref_mut() {
             cart.tlb.set_burst_regs(tlb_regs);
@@ -3560,7 +3717,7 @@ impl Machine {
         cache: &rsp::ImemCache,
     ) -> (u64, u64, Option<Fault>) {
         let mut tlb_regs = tlb::BurstTlbRegs::empty();
-        self.ram_burst::<false, false, true, false>(max_steps, stop_on_back_branch, skip_idle_pc, &mut tlb_regs, Some(cache))
+        self.ram_burst::<false, true, false>(max_steps, stop_on_back_branch, skip_idle_pc, &mut tlb_regs, Some(cache), false)
     }
 
     #[inline(never)]
@@ -3572,7 +3729,7 @@ impl Machine {
         tlb_regs: &mut tlb::BurstTlbRegs,
         cache: &rsp::ImemCache,
     ) -> (u64, u64, Option<Fault>) {
-        self.ram_burst::<false, true, true, false>(max_steps, stop_on_back_branch, skip_idle_pc, tlb_regs, Some(cache))
+        self.ram_burst::<true, true, false>(max_steps, stop_on_back_branch, skip_idle_pc, tlb_regs, Some(cache), false)
     }
 
     #[inline(never)]
@@ -3584,7 +3741,19 @@ impl Machine {
         tlb_regs: &mut tlb::BurstTlbRegs,
         cache: &rsp::ImemCache,
     ) -> (u64, u64, Option<Fault>) {
-        self.ram_burst::<false, true, true, true>(max_steps, stop_on_back_branch, skip_idle_pc, tlb_regs, Some(cache))
+        self.ram_burst::<true, true, true>(max_steps, stop_on_back_branch, skip_idle_pc, tlb_regs, Some(cache), true)
+    }
+
+    #[inline(never)]
+    fn run_ram_burst_rsp_guarded_kseg0_chunked(
+        &mut self,
+        max_steps: u64,
+        stop_on_back_branch: bool,
+        skip_idle_pc: u64,
+        cache: &rsp::ImemCache,
+    ) -> (u64, u64, Option<Fault>) {
+        let mut tlb_regs = tlb::BurstTlbRegs::empty();
+        self.ram_burst::<false, true, true>(max_steps, stop_on_back_branch, skip_idle_pc, &mut tlb_regs, Some(cache), true)
     }
 
     #[inline(never)]
@@ -3739,13 +3908,14 @@ impl Machine {
     }
 
     #[inline(always)]
-    fn ram_burst<const RSP: bool, const TLB: bool, const RSP_CHUNKED: bool, const RDP_GUARD: bool>(
+    fn ram_burst<const TLB: bool, const RSP_CHUNKED: bool, const RDP_GUARD: bool>(
         &mut self,
         max_steps: u64,
         stop_on_back_branch: bool,
         skip_idle_pc: u64,
         tlb_regs: &mut tlb::BurstTlbRegs,
         rsp_cache: Option<&rsp::ImemCache>,
+        rdp_active: bool,
     ) -> (u64, u64, Option<Fault>) {
         let ram_len = self.ram.len();
         let wlen = ram_len >> 2;
@@ -3753,13 +3923,10 @@ impl Machine {
             return (0, self.cpu.pc, None);
         }
         let wmask = wlen - 1;
-        let oob_mask = !(ram_len as u64 - 1);
-        let kseg_mask = oob_mask & !0x2000_0000;
+        let kseg_mask = (!(ram_len as u64 - 1)) & !0x2000_0000;
+        let kseg_mask4 = kseg_mask | 3;
         let ram_ptr = self.ram.as_mut_ptr();
-        let ram4_ptr = ram_ptr as *mut [u8; 4];
         let gpr = &mut self.cpu.gpr;
-        let mut hi = self.cpu.hi;
-        let mut lo = self.cpu.lo;
         let dirty = &self.dirty;
         let (
             ic_p2s,
@@ -3773,7 +3940,7 @@ impl Machine {
         let mut pc = self.cpu.pc;
         let mut next_pc = self.cpu.next_pc;
         let mut prev_pc = pc;
-        let mut in_delay = self.system.as_ref().is_some_and(|s| s.delay);
+        let mut in_delay: u32 = if self.system.as_ref().is_some_and(|s| s.delay) { 2 } else { 0 };
         let mut done = 0u32;
         let mut rsp_instrs = 0u32;
         let mut rsp_fault: Option<(u64, rsp::RspFault)> = None;
@@ -3782,31 +3949,11 @@ impl Machine {
         let cu1_init = (init_status & cop0::CU1 != 0) || (init_status == cop0::STATUS_RESET);
         let fpu_fr = (init_status & cop0::FR != 0) || (init_status == cop0::STATUS_RESET);
         let cart_ref = self.cartridge.as_deref_mut();
-        let fpu_ok = cu1_init && cart_ref.is_some();
         let can_enter_jit = self.cpu_jit_active
             && cu1_init
             && self.cpu_jit.active_fpu_fr == fpu_fr
-            && (!RDP_GUARD || self.cpu_jit.active_has_rdp_guard);
-        let mut max_steps = max_steps.min(u32::MAX as u64 - 1) as u32;
-        let rsp_halted = if RSP {
-            let Some(cart) = cart_ref.as_deref() else {
-                return (0, pc, None);
-            };
-            let dma_rem = cart.rsp.dma_remaining();
-            if dma_rem == 1 {
-                return (0, pc, None);
-            }
-            if dma_rem > 1 {
-                max_steps = max_steps.min(dma_rem - 1);
-            }
-            let halted = cart.rsp.halted();
-            if !halted && cart.rsp.single_step() {
-                return (0, pc, None);
-            }
-            halted
-        } else {
-            false
-        };
+            && (!(RDP_GUARD && rdp_active) || self.cpu_jit.active_has_rdp_guard);
+        let max_steps = max_steps.min(u32::MAX as u64 - 1) as u32;
         if (TLB || RSP_CHUNKED) && cart_ref.is_none() {
             return (0, pc, None);
         }
@@ -3823,13 +3970,11 @@ impl Machine {
             max_steps
         };
         let mut stop_outer = false;
-        let mut pc_vpage = tlb_regs.pc_vpage;
-        let mut pc_ppage = tlb_regs.pc_ppage;
         let mut ld_vpage = tlb_regs.ld_vpage;
         let mut ld_ppage = tlb_regs.ld_ppage;
         let mut st_vpage = tlb_regs.st_vpage;
         let mut st_ppage = tlb_regs.st_ppage;
-        let (rdp_c_lo, rdp_c_len, rdp_z_lo, rdp_z_len) = if RDP_GUARD {
+        let (rdp_c_lo, rdp_c_len, rdp_z_lo, rdp_z_len) = if RDP_GUARD && rdp_active {
             let q = &cart_ref.as_deref().unwrap().rdp_queue;
             (q.guard_c_lo, q.guard_c_len, q.guard_z_lo, q.guard_z_len)
         } else {
@@ -3865,16 +4010,19 @@ impl Machine {
             Some(c) => c as *mut cartridge::Cartridge,
             None => core::ptr::null_mut(),
         };
-        let (fpu_ptr, tlb_ptr, rsp_ptr) = if !cart_ptr.is_null() {
+        let (fpu_ptr, rsp_ptr) = if !cart_ptr.is_null() {
             unsafe {
                 (
-                    &mut (*cart_ptr).fpu as *mut fpu::Fpu,
-                    &*(*cart_ptr).tlb as *const tlb::Tlb,
+                    if cu1_init {
+                        &mut (*cart_ptr).fpu as *mut fpu::Fpu
+                    } else {
+                        core::ptr::null_mut()
+                    },
                     &mut *(*cart_ptr).rsp as *mut rsp::Rsp,
                 )
             }
         } else {
-            (core::ptr::null_mut(), core::ptr::null(), core::ptr::null_mut())
+            (core::ptr::null_mut(), core::ptr::null_mut())
         };
         let sys_ptr: *mut cop0::Cop0 = match sys_opt {
             Some(s) => s as *mut cop0::Cop0,
@@ -3885,16 +4033,41 @@ impl Machine {
             None => core::ptr::null_mut(),
         };
         let profile_ptr: *mut FrameProfile = &mut self.profile as *mut FrameProfile;
+        if TLB {
+            let cur_v2s_gen = (tlb_gen << 32) | u64::from(dirty.code_epoch());
+            if *ic_v2s_gen != cur_v2s_gen {
+                ic_v2s_vpage.fill(u64::MAX);
+                *ic_v2s_gen = cur_v2s_gen;
+            }
+        }
+        let mut pc_page_ptr: *const u64 = ic_pages[0].as_ptr();
         self.burst_slow = BurstSlowCtx {
             dirty: dirty as *const pages::DirtyPages,
-            ic_p2s: ic_p2s as *const [u16; pages::MAX_CODE_PAGES],
+            ic_p2s: ic_p2s as *mut [u16; pages::MAX_CODE_PAGES],
+            ic_s2p: ic_s2p as *mut [u16; pages::ICACHE_SLOTS],
+            ic_next: ic_next as *mut usize,
             ic_pages: ic_pages as *mut [[u64; 1024]; pages::ICACHE_SLOTS],
             ic_v2s_vpage: ic_v2s_vpage as *mut [u64; pages::PC_V2S_SLOTS],
+            ic_v2s_pp_slot: ic_v2s_pp_slot as *mut [u64; pages::PC_V2S_SLOTS],
+            ic_v2s_gen: ic_v2s_gen as *mut u64,
             safe_map: safe_map_ptr,
             ram_ptr,
             ram_len,
             wlen,
             wmask,
+            kseg_mask,
+            tlb_gen,
+            pc_vpage: tlb_regs.pc_vpage,
+            pc_ppage: tlb_regs.pc_ppage,
+            hi: self.cpu.hi,
+            lo: self.cpu.lo,
+            skip_idle_pc,
+            uncached_raw: 0,
+            slow_arg0: 0,
+            slow_arg1: 0,
+            slow_aux: 0,
+            fpu_fr,
+            can_enter_jit,
             ai_lo,
             ai_len,
             ai_pg_lo,
@@ -3910,6 +4083,7 @@ impl Machine {
             rsp_snap: &mut *self.rsp_snap as *mut rsp::RspQuietSnap,
             base_steps: self.cpu.steps,
             profiling: self.profiling,
+            stop_on_back: stop_on_back_branch,
             rsp_mode: 0,
             rsp_chunk_start: 0,
             rsp_chunk_end,
@@ -3919,137 +4093,117 @@ impl Machine {
         let slow_ctx = &mut self.burst_slow as *mut BurstSlowCtx;
         let mut last_store_done = 0u32;
         let mut pc_ic_vpage = u64::MAX;
-        let mut pc_page_ptr: *const u64 = ic_pages[0].as_ptr();
-        let has_cart = !cart_ptr.is_null();
-        if TLB {
-            let cur_v2s_gen = (tlb_gen << 32) | u64::from(dirty.code_epoch());
-            if *ic_v2s_gen != cur_v2s_gen {
-                ic_v2s_vpage.fill(u64::MAX);
-                *ic_v2s_gen = cur_v2s_gen;
-            }
-        }
 
-        macro_rules! resolve_ram {
-            ($addr:expr, $align_mask:expr, $size:expr, $is_write:expr, $vp:expr, $pp:expr) => {{
-                let a: u64 = $addr;
-                let rel = a.wrapping_sub(0xFFFF_FFFF_8000_0000);
-                let masked = rel & !0x2000_0000;
-                if (masked & (oob_mask | $align_mask)) == 0 {
-                    masked as usize
-                } else if TLB {
-                    if (a & (!0xFFF | $align_mask)) == $vp {
-                        $pp | (a as usize & 0xFFF)
-                    } else {
-                        let p = resolve_tlb_ram(
-                            if tlb_ptr.is_null() { None } else { Some(unsafe { &*tlb_ptr }) },
-                            a,
-                            $align_mask,
-                            $size,
-                            $is_write,
-                            ram_len,
-                        );
-                        if p == u32::MAX {
-                            break;
-                        }
-                        let p = p as usize;
-                        $vp = a & !0xFFF;
-                        $pp = p & !0xFFF;
-                        p
-                    }
-                } else {
-                    break;
-                }
-            }};
-        }
+        // Slow-path opcodes handled in `'outer` so `'inner` contains ZERO function calls
+        // (eliminating all V8 TurboFan caller-saved register spills across the dispatch loop).
+        const SLOW_NONE: u32 = 0;
+        const SLOW_BAIL: u32 = 1;
+        const SLOW_FETCH_PAGE: u32 = 2;
+        const SLOW_TLB_LD: u32 = 3;
+        const SLOW_TLB_ST: u32 = 4;
+        const SLOW_STORE_B: u32 = 5;
+        const SLOW_STORE_H: u32 = 6;
+        const SLOW_STORE_W: u32 = 7;
+        const SLOW_STORE_D: u32 = 8;
+        const SLOW_FPU_OP: u32 = 9;
+        const SLOW_MULDIV: u32 = 10;
+        const SLOW_COP0: u32 = 11;
+        const SLOW_JIT_TRAP: u32 = 12;
+
+        let mut slow_op: u32;
 
         macro_rules! resolve_ram_ld_rel {
-            ($rel:expr, $align_mask:expr, $size:expr) => {{
+            ($rel:expr, $mask:expr, $align_mask:expr, $size:expr) => {{
                 let rel: u64 = $rel;
-                let p = if (rel & (kseg_mask | $align_mask)) == 0 {
+                let p = if (rel & $mask) == 0 {
                     (rel as usize) & !0x2000_0000
                 } else if TLB {
                     let a = rel.wrapping_sub(0x8000_0000);
-                    let key = a & (!0xFFF | $align_mask);
-                    if key == ld_vpage {
+                    if (a & (!0xFFF | $align_mask)) == ld_vpage {
                         ld_ppage | (a as usize & 0xFFF)
                     } else {
-                        let p = resolve_tlb_ram(
-                            if tlb_ptr.is_null() { None } else { Some(unsafe { &*tlb_ptr }) },
-                            a,
-                            $align_mask,
-                            $size,
-                            false,
-                            ram_len,
-                        );
-                        if p == u32::MAX {
-                            break;
+                        unsafe {
+                            (*slow_ctx).slow_arg0 = a;
+                            (*slow_ctx).slow_aux = ($align_mask as u32) | (($size as u32) << 8);
                         }
-                        let p = p as usize;
-                        ld_vpage = a & !0xFFF;
-                        ld_ppage = p & !0xFFF;
-                        p
+                        slow_op = SLOW_TLB_LD;
+                        break;
                     }
                 } else {
+                    slow_op = SLOW_BAIL;
                     break;
                 };
                 if RDP_GUARD
                     && ((p.wrapping_sub(rdp_c_lo) < rdp_c_len)
                         | (p.wrapping_sub(rdp_z_lo) < rdp_z_len))
                 {
+                    slow_op = SLOW_BAIL;
                     break;
                 }
                 p
             }};
         }
 
-        macro_rules! resolve_ram_ld {
-            ($addr:expr, $align_mask:expr, $size:expr) => {{
-                resolve_ram_ld_rel!(($addr).wrapping_sub(0xFFFF_FFFF_8000_0000), $align_mask, $size)
-            }};
-        }
-
         macro_rules! resolve_ram_st_rel {
-            ($rel:expr, $align_mask:expr, $size:expr) => {{
+            ($rel:expr, $mask:expr, $align_mask:expr, $size:expr) => {{
                 let rel: u64 = $rel;
-                if (rel & (kseg_mask | $align_mask)) == 0 {
+                if (rel & $mask) == 0 {
                     (rel as usize) & !0x2000_0000
                 } else if TLB {
                     let a = rel.wrapping_sub(0x8000_0000);
-                    let key = a & (!0xFFF | $align_mask);
-                    if key == st_vpage {
+                    if (a & (!0xFFF | $align_mask)) == st_vpage {
                         st_ppage | (a as usize & 0xFFF)
                     } else {
-                        let p = resolve_tlb_ram(
-                            if tlb_ptr.is_null() { None } else { Some(unsafe { &*tlb_ptr }) },
-                            a,
-                            $align_mask,
-                            $size,
-                            true,
-                            ram_len,
-                        );
-                        if p == u32::MAX {
-                            break;
+                        unsafe {
+                            (*slow_ctx).slow_arg0 = a;
+                            (*slow_ctx).slow_aux = ($align_mask as u32) | (($size as u32) << 8);
                         }
-                        let p = p as usize;
-                        st_vpage = a & !0xFFF;
-                        st_ppage = p & !0xFFF;
-                        p
+                        slow_op = SLOW_TLB_ST;
+                        break;
                     }
                 } else {
+                    slow_op = SLOW_BAIL;
                     break;
                 }
             }};
         }
 
         macro_rules! commit_ram_st {
-            ($p:expr, $size_tag:expr, $val:expr, $write_op:expr) => {{
+            ($p:expr, $slow_kind:expr, $val:expr, $write_op:expr) => {{
                 let p = $p;
                 if unsafe { *safe_map_ptr.add(p >> vr4300_jit::SAFE_MAP_SHIFT) } != 0 {
                     $write_op;
-                } else if !ram_burst_store_slow(slow_ctx, p, $val, $size_tag) {
+                } else {
+                    unsafe {
+                        (*slow_ctx).slow_aux = p as u32;
+                        (*slow_ctx).slow_arg0 = $val;
+                    }
+                    slow_op = $slow_kind;
                     break;
                 }
                 last_store_done = done + 1;
+            }};
+        }
+
+        macro_rules! check_idle_after_step {
+            ($was_delay:expr) => {{
+                if $was_delay > 1 && (done < 8 || done.wrapping_sub(last_store_done) >= 2) {
+                    let ctx = unsafe { &*slow_ctx };
+                    if ctx.stop_on_back && pc != ctx.skip_idle_pc {
+                        let back = prev_pc.wrapping_sub(pc);
+                        let hit = if back.wrapping_sub(4) <= idle::MAX_STRAIGHT_BACK_BYTES - 4 {
+                            let loop_len = ((back >> 2) + 1) as u32;
+                            done < loop_len || last_store_done <= done - loop_len
+                        } else {
+                            back <= idle::MAX_BACK_BYTES
+                                && done >= 128
+                                && last_store_done <= done - 128
+                        };
+                        if hit {
+                            stop_outer = true;
+                        }
+                    }
+                }
             }};
         }
 
@@ -4067,114 +4221,89 @@ impl Machine {
             }
         }
 
-        loop {
-        while done < rsp_chunk_end {
-            let rsp_instr = if RSP && !rsp_halted {
-                let instr = unsafe { (*rsp_ptr).fetch_pc() };
-                if !rsp::Rsp::instr_quiet_no_dpc(instr) {
-                    break;
-                }
-                instr
-            } else {
-                0
-            };
-            let mut raw = if (pc & (!0xFFF | 3)) == pc_ic_vpage {
+        'outer: loop {
+        slow_op = SLOW_NONE;
+        'inner: while done < rsp_chunk_end {
+            let raw = if (pc & (!0xFFF | 3)) == pc_ic_vpage {
                 unsafe { *pc_page_ptr.add((pc as usize >> 2) & 1023) }
+            } else if pc_ic_vpage == 4 {
+                pc_ic_vpage = u64::MAX;
+                unsafe { (*slow_ctx).uncached_raw }
             } else {
                 let vp = pc & (!0xFFF | 3);
-                let h = pages::ICache::v2s_slot(pc);
-                if TLB && ic_v2s_vpage[h] == vp {
-                    let packed = ic_v2s_pp_slot[h];
-                    let pp = (packed >> 16) as usize;
-                    if RDP_GUARD
-                        && ((rdp_c_len != 0 && pp < rdp_c_lo + rdp_c_len && rdp_c_lo < pp + 4096)
-                            || (rdp_z_len != 0 && pp < rdp_z_lo + rdp_z_len && rdp_z_lo < pp + 4096))
-                    {
-                        break;
-                    }
-                    let slot = (packed & 0xFFFF) as usize & (pages::ICACHE_SLOTS - 1);
-                    pc_page_ptr = ic_pages[slot].as_ptr();
-                    pc_ic_vpage = vp;
-                    ic_pages[slot][(pc as usize >> 2) & 1023]
-                } else {
-                    let p_pc = resolve_ram!(pc, 3, 4, false, pc_vpage, pc_ppage);
-                    let pp = p_pc & !0xFFF;
-                    let pg = p_pc >> 12;
-                    if RDP_GUARD
-                        && ((rdp_c_len != 0 && pp < rdp_c_lo + rdp_c_len && rdp_c_lo < pp + 4096)
-                            || (rdp_z_len != 0 && pp < rdp_z_lo + rdp_z_len && rdp_z_lo < pp + 4096))
-                    {
-                        break;
-                    }
-                    if pp + 4096 <= ram_len && pg < pages::MAX_CODE_PAGES {
-                        let (slot, refilled) = pages::ICache::ensure_page(
-                            ic_p2s,
-                            ic_s2p,
-                            ic_next,
-                            ic_pages,
-                            ic_v2s_vpage,
-                            pg,
-                            unsafe { core::slice::from_raw_parts(ram4_ptr, wlen) },
-                            dirty,
-                        );
-                        if refilled {
-                            if pg < vr4300_jit::SAFE_MAP_PAGES {
-                                unsafe {
-                                    core::ptr::write_bytes(
-                                        safe_map_ptr.add(pg * vr4300_jit::SAFE_MAP_SUBS_PER_PAGE),
-                                        0,
-                                        vr4300_jit::SAFE_MAP_SUBS_PER_PAGE,
-                                    );
-                                }
-                            }
-                            if TLB {
-                                *ic_v2s_gen = (tlb_gen << 32) | u64::from(dirty.code_epoch());
-                            }
+                let hit_ptr: *const u64 = if TLB {
+                    let ctx = unsafe { &*slow_ctx };
+                    let h = pages::ICache::v2s_slot(pc);
+                    if unsafe { (*ctx.ic_v2s_vpage)[h] } == vp {
+                        let packed = unsafe { (*ctx.ic_v2s_pp_slot)[h] };
+                        let pp = (packed >> 16) as usize;
+                        if RDP_GUARD
+                            && ((rdp_c_len != 0 && pp < rdp_c_lo + rdp_c_len && rdp_c_lo < pp + 4096)
+                                || (rdp_z_len != 0 && pp < rdp_z_lo + rdp_z_len && rdp_z_lo < pp + 4096))
+                        {
+                            core::ptr::null()
+                        } else {
+                            let slot = (packed & 0xFFFF) as usize & (pages::ICACHE_SLOTS - 1);
+                            unsafe { (*ctx.ic_pages)[slot].as_ptr() }
                         }
-                        if TLB {
-                            ic_v2s_vpage[h] = vp;
-                            ic_v2s_pp_slot[h] = ((pp as u64) << 16) | (slot as u64);
-                        }
-                        pc_page_ptr = ic_pages[slot].as_ptr();
-                        pc_ic_vpage = vp;
-                        ic_pages[slot][(pc as usize >> 2) & 1023]
                     } else {
-                        pages::decode_vr4300(u32::from_be_bytes(unsafe { *ram4_ptr.add(p_pc >> 2) }))
+                        core::ptr::null()
                     }
+                } else {
+                    let rel = pc.wrapping_sub(0xFFFF_FFFF_8000_0000);
+                    if (rel & kseg_mask4) == 0 {
+                        let p_pc = (rel as usize) & !0x2000_0000;
+                        let pp = p_pc & !0xFFF;
+                        let pg = p_pc >> 12;
+                        let ctx = unsafe { &*slow_ctx };
+                        if (!RDP_GUARD
+                            || ((rdp_c_len == 0 || pp >= rdp_c_lo + rdp_c_len || rdp_c_lo >= pp + 4096)
+                                && (rdp_z_len == 0 || pp >= rdp_z_lo + rdp_z_len || rdp_z_lo >= pp + 4096)))
+                            && pg < pages::MAX_CODE_PAGES
+                            && unsafe { (*ctx.dirty).is_code_clean(pg) }
+                        {
+                            let slot = unsafe { (*ctx.ic_p2s)[pg] as usize };
+                            unsafe { (*ctx.ic_pages)[slot].as_ptr() }
+                        } else {
+                            core::ptr::null()
+                        }
+                    } else {
+                        core::ptr::null()
+                    }
+                };
+                if hit_ptr.is_null() {
+                    slow_op = SLOW_FETCH_PAGE;
+                    break 'inner;
                 }
+                pc_page_ptr = hit_ptr;
+                pc_ic_vpage = vp;
+                unsafe { *hit_ptr.add((pc as usize >> 2) & 1023) }
             };
-            if (raw as u32) == 82 {
-                if can_enter_jit && done > 0 && !in_delay {
-                    break;
-                }
-                let p_pc = resolve_ram!(pc, 3, 4, false, pc_vpage, pc_ppage);
-                raw = ram_burst_decode_trap(slow_ctx, p_pc);
-            }
             let lo_w = raw as u32;
             let tag = lo_w & 0xFF;
             let mut delay = next_pc;
             let mut next = delay.wrapping_add(4);
-            let mut is_branch = false;
+            let mut is_branch = 0u32;
 
-            if tag != 0 {
-                let a = ((lo_w >> 8) & 31) as usize;
-                let b = ((lo_w >> 16) & 31) as usize;
-                let c = ((lo_w >> 24) & 31) as usize;
-                let imm = (raw >> 32) as u32;
+            let a = ((lo_w >> 8) & 31) as usize;
+            let b = ((lo_w >> 16) & 31) as usize;
+            let c = ((lo_w >> 24) & 31) as usize;
+            let imm = (raw >> 32) as u32;
 
-                match tag {
+            match tag {
+                0 => {} // NOP
                 1 => {
                     // LW (a != 0 guaranteed by decode_vr4300)
-                    let p = resolve_ram_ld_rel!(gpr[b].wrapping_add(u64::from(imm)), 3, 4);
+                    let p = resolve_ram_ld_rel!(gpr[b].wrapping_add(u64::from(imm)), kseg_mask4, 3, 4);
                     gpr[a] = u32::from_be_bytes(unsafe {
                         *(ram_ptr.add(p) as *const [u8; 4])
                     }) as i32 as i64 as u64;
                 }
                 2 => {
                     // SW
-                    let p = resolve_ram_st_rel!(gpr[b].wrapping_add(u64::from(imm)), 3, 4);
+                    let p = resolve_ram_st_rel!(gpr[b].wrapping_add(u64::from(imm)), kseg_mask4, 3, 4);
                     let v = gpr[a] as u32;
-                    commit_ram_st!(p, 2, u64::from(v), {
+                    commit_ram_st!(p, SLOW_STORE_W, u64::from(v), {
                         unsafe {
                             *(ram_ptr.add(p) as *mut [u8; 4]) = v.to_be_bytes();
                         }
@@ -4197,33 +4326,33 @@ impl Machine {
                 17 => gpr[a] = (gpr[b] < (imm as i32 as i64 as u64)) as u64, // SLTIU
                 18 => {
                     // LHU
-                    let p = resolve_ram_ld_rel!(gpr[b].wrapping_add(u64::from(imm)), 1, 2);
+                    let p = resolve_ram_ld_rel!(gpr[b].wrapping_add(u64::from(imm)), kseg_mask | 1, 1, 2);
                     gpr[a] = u16::from_be_bytes(unsafe {
                         *(ram_ptr.add(p) as *const [u8; 2])
                     }) as u64;
                 }
                 19 => {
                     // LH
-                    let p = resolve_ram_ld_rel!(gpr[b].wrapping_add(u64::from(imm)), 1, 2);
+                    let p = resolve_ram_ld_rel!(gpr[b].wrapping_add(u64::from(imm)), kseg_mask | 1, 1, 2);
                     gpr[a] = u16::from_be_bytes(unsafe {
                         *(ram_ptr.add(p) as *const [u8; 2])
                     }) as i16 as i64 as u64;
                 }
                 20 => {
                     // LBU
-                    let p = resolve_ram_ld_rel!(gpr[b].wrapping_add(u64::from(imm)), 0, 1);
+                    let p = resolve_ram_ld_rel!(gpr[b].wrapping_add(u64::from(imm)), kseg_mask, 0, 1);
                     gpr[a] = unsafe { *ram_ptr.add(p) } as u64;
                 }
                 21 => {
                     // LB
-                    let p = resolve_ram_ld_rel!(gpr[b].wrapping_add(u64::from(imm)), 0, 1);
+                    let p = resolve_ram_ld_rel!(gpr[b].wrapping_add(u64::from(imm)), kseg_mask, 0, 1);
                     gpr[a] = unsafe { *ram_ptr.add(p) } as i8 as i64 as u64;
                 }
                 22 => {
                     // SH
-                    let p = resolve_ram_st_rel!(gpr[b].wrapping_add(u64::from(imm)), 1, 2);
+                    let p = resolve_ram_st_rel!(gpr[b].wrapping_add(u64::from(imm)), kseg_mask | 1, 1, 2);
                     let v = gpr[a] as u16;
-                    commit_ram_st!(p, 1, u64::from(v), {
+                    commit_ram_st!(p, SLOW_STORE_H, u64::from(v), {
                         unsafe {
                             *(ram_ptr.add(p) as *mut [u8; 2]) = v.to_be_bytes();
                         }
@@ -4231,9 +4360,9 @@ impl Machine {
                 }
                 23 => {
                     // SB
-                    let p = resolve_ram_st_rel!(gpr[b].wrapping_add(u64::from(imm)), 0, 1);
+                    let p = resolve_ram_st_rel!(gpr[b].wrapping_add(u64::from(imm)), kseg_mask, 0, 1);
                     let v = gpr[a] as u8;
-                    commit_ram_st!(p, 0, u64::from(v), {
+                    commit_ram_st!(p, SLOW_STORE_B, u64::from(v), {
                         unsafe {
                             *ram_ptr.add(p) = v;
                         }
@@ -4241,82 +4370,83 @@ impl Machine {
                 }
                 24 => {
                     // LWU
-                    let p = resolve_ram_ld_rel!(gpr[b].wrapping_add(u64::from(imm)), 3, 4);
+                    let p = resolve_ram_ld_rel!(gpr[b].wrapping_add(u64::from(imm)), kseg_mask4, 3, 4);
                     gpr[a] = u32::from_be_bytes(unsafe {
                         *(ram_ptr.add(p) as *const [u8; 4])
                     }) as u64;
                 }
                 25 => {
                     // LD
-                    let p = resolve_ram_ld_rel!(gpr[b].wrapping_add(u64::from(imm)), 7, 8);
+                    let p = resolve_ram_ld_rel!(gpr[b].wrapping_add(u64::from(imm)), kseg_mask | 7, 7, 8);
                     gpr[a] = u64::from_be_bytes(unsafe {
                         *(ram_ptr.add(p) as *const [u8; 8])
                     });
                 }
                 26 => {
                     // SD
-                    let p = resolve_ram_st_rel!(gpr[b].wrapping_add(u64::from(imm)), 7, 8);
+                    let p = resolve_ram_st_rel!(gpr[b].wrapping_add(u64::from(imm)), kseg_mask | 7, 7, 8);
                     let v = gpr[a];
-                    commit_ram_st!(p, 3, v, {
+                    commit_ram_st!(p, SLOW_STORE_D, v, {
                         unsafe {
                             *(ram_ptr.add(p) as *mut [u8; 8]) = v.to_be_bytes();
                         }
                     });
                 }
-                27 if fpu_ok => {
+                27 if !fpu_ptr.is_null() => {
                     // LWC1
-                    let p = resolve_ram_ld_rel!(gpr[b].wrapping_add(u64::from(imm)), 3, 4);
+                    let p = resolve_ram_ld_rel!(gpr[b].wrapping_add(u64::from(imm)), kseg_mask4, 3, 4);
                     let v = u32::from_be_bytes(unsafe { *(ram_ptr.add(p) as *const [u8; 4]) });
-                    unsafe { (*fpu_ptr).write_f32(a, v, fpu_fr) };
+                    unsafe { (*fpu_ptr).write_f32(a, v, (*slow_ctx).fpu_fr) };
                     last_store_done = done + 1;
                 }
-                28 if fpu_ok => {
+                28 if !fpu_ptr.is_null() => {
                     // SWC1
-                    let p = resolve_ram_st_rel!(gpr[b].wrapping_add(u64::from(imm)), 3, 4);
-                    let v = unsafe { (*fpu_ptr).read_f32(a, fpu_fr) };
-                    commit_ram_st!(p, 2, u64::from(v), {
+                    let p = resolve_ram_st_rel!(gpr[b].wrapping_add(u64::from(imm)), kseg_mask4, 3, 4);
+                    let v = unsafe { (*fpu_ptr).read_f32(a, (*slow_ctx).fpu_fr) };
+                    commit_ram_st!(p, SLOW_STORE_W, u64::from(v), {
                         unsafe {
                             *(ram_ptr.add(p) as *mut [u8; 4]) = v.to_be_bytes();
                         }
                     });
                 }
-                29 if fpu_ok => {
+                29 if !fpu_ptr.is_null() => {
                     // LDC1
-                    let p = resolve_ram_ld_rel!(gpr[b].wrapping_add(u64::from(imm)), 7, 8);
+                    let p = resolve_ram_ld_rel!(gpr[b].wrapping_add(u64::from(imm)), kseg_mask | 7, 7, 8);
                     let v = u64::from_be_bytes(unsafe { *(ram_ptr.add(p) as *const [u8; 8]) });
-                    unsafe { (*fpu_ptr).write_f64(a, v, fpu_fr) };
+                    unsafe { (*fpu_ptr).write_f64(a, v, (*slow_ctx).fpu_fr) };
                     last_store_done = done + 1;
                 }
-                30 if fpu_ok => {
+                30 if !fpu_ptr.is_null() => {
                     // SDC1
-                    let p = resolve_ram_st_rel!(gpr[b].wrapping_add(u64::from(imm)), 7, 8);
-                    let v = unsafe { (*fpu_ptr).read_f64(a, fpu_fr) };
-                    commit_ram_st!(p, 3, v, {
+                    let p = resolve_ram_st_rel!(gpr[b].wrapping_add(u64::from(imm)), kseg_mask | 7, 7, 8);
+                    let v = unsafe { (*fpu_ptr).read_f64(a, (*slow_ctx).fpu_fr) };
+                    commit_ram_st!(p, SLOW_STORE_D, v, {
                         unsafe {
                             *(ram_ptr.add(p) as *mut [u8; 8]) = v.to_be_bytes();
                         }
                     });
                 }
-                31 if fpu_ok => {
-                    if !unsafe { (*fpu_ptr).exec_op_burst(imm, fpu_fr) } {
-                        break;
-                    }
-                    last_store_done = done + 1;
+                31 if !fpu_ptr.is_null() => {
+                    unsafe { (*slow_ctx).slow_aux = imm };
+                    slow_op = SLOW_FPU_OP;
+                    break 'inner;
                 }
-                32 if fpu_ok => {
+                32 if !fpu_ptr.is_null() => {
                     let fpu = unsafe { &mut *fpu_ptr };
+                    let fr = unsafe { (*slow_ctx).fpu_fr };
                     match b {
-                        0 => if a != 0 { gpr[a] = fpu.mfc1(c, fpu_fr); }
-                        1 => if a != 0 { gpr[a] = fpu.dmfc1(c, fpu_fr); }
+                        0 => if a != 0 { gpr[a] = fpu.mfc1(c, fr); }
+                        1 => if a != 0 { gpr[a] = fpu.dmfc1(c, fr); }
                         2 => if a != 0 { gpr[a] = sext32(u64::from(fpu.cfc1(c))); }
-                        4 => fpu.mtc1(c, gpr[a], fpu_fr),
-                        5 => fpu.dmtc1(c, gpr[a], fpu_fr),
+                        4 => fpu.mtc1(c, gpr[a], fr),
+                        5 => fpu.dmtc1(c, gpr[a], fr),
                         _ => {
                             let old_fcsr = fpu.fcsr;
                             fpu.ctc1(c, gpr[a] as u32);
                             if fpu.exception_pending() {
                                 fpu.fcsr = old_fcsr;
-                                break;
+                                slow_op = SLOW_BAIL;
+                                break 'inner;
                             }
                         }
                     }
@@ -4328,25 +4458,29 @@ impl Machine {
                 36 => gpr[a] = gpr[b] ^ gpr[c], // XOR
                 37 => gpr[a] = gpr[b] ^ u64::from(imm), // XORI
                 38 => gpr[a] = !(gpr[b] | gpr[c]), // NOR
-                39 => gpr[a] = lo, // MFLO
-                40 => gpr[a] = hi, // MFHI
+                39 => gpr[a] = unsafe { (*slow_ctx).lo }, // MFLO
+                40 => gpr[a] = unsafe { (*slow_ctx).hi }, // MFHI
                 41 => {
-                    lo = gpr[b];
+                    unsafe { (*slow_ctx).lo = gpr[b] };
                     last_store_done = done + 1;
                 } // MTLO
                 42 => {
-                    hi = gpr[b];
+                    unsafe { (*slow_ctx).hi = gpr[b] };
                     last_store_done = done + 1;
                 } // MTHI
                 43 => {
-                    let (h, l) = muldiv(imm, gpr[b], gpr[c]);
-                    hi = h;
-                    lo = l;
-                    last_store_done = done + 1;
+                    unsafe {
+                        (*slow_ctx).slow_aux = imm;
+                        (*slow_ctx).slow_arg0 = gpr[b];
+                        (*slow_ctx).slow_arg1 = gpr[c];
+                    }
+                    slow_op = SLOW_MULDIV;
+                    break 'inner;
                 } // MULT..DDIVU
                 44 => {
                     let Some(v) = (gpr[b] as i32).checked_add(gpr[c] as i32) else {
-                        break;
+                        slow_op = SLOW_BAIL;
+                        break 'inner;
                     };
                     if a != 0 {
                         gpr[a] = v as i64 as u64;
@@ -4354,7 +4488,8 @@ impl Machine {
                 } // ADD
                 45 => {
                     let Some(v) = (gpr[b] as i32).checked_sub(gpr[c] as i32) else {
-                        break;
+                        slow_op = SLOW_BAIL;
+                        break 'inner;
                     };
                     if a != 0 {
                         gpr[a] = v as i64 as u64;
@@ -4362,7 +4497,8 @@ impl Machine {
                 } // SUB
                 46 => {
                     let Some(v) = (gpr[b] as i32).checked_add(imm as i32) else {
-                        break;
+                        slow_op = SLOW_BAIL;
+                        break 'inner;
                     };
                     if a != 0 {
                         gpr[a] = v as i64 as u64;
@@ -4373,7 +4509,8 @@ impl Machine {
                 49 => gpr[a] = gpr[b].wrapping_add(imm as i32 as i64 as u64), // DADDIU
                 50 => {
                     let Some(v) = (gpr[b] as i64).checked_add(gpr[c] as i64) else {
-                        break;
+                        slow_op = SLOW_BAIL;
+                        break 'inner;
                     };
                     if a != 0 {
                         gpr[a] = v as u64;
@@ -4381,7 +4518,8 @@ impl Machine {
                 } // DADD
                 51 => {
                     let Some(v) = (gpr[b] as i64).checked_sub(gpr[c] as i64) else {
-                        break;
+                        slow_op = SLOW_BAIL;
+                        break 'inner;
                     };
                     if a != 0 {
                         gpr[a] = v as u64;
@@ -4396,55 +4534,98 @@ impl Machine {
                 58 => gpr[a] = gpr[c] << (gpr[b] & 63), // DSLLV
                 59 => gpr[a] = gpr[c] >> (gpr[b] & 63), // DSRLV
                 60 => gpr[a] = ((gpr[c] as i64) >> (gpr[b] & 63)) as u64, // DSRAV
-                61 if has_cart => {} // CACHE
+                61 if unsafe { !(*slow_ctx).cart_ptr.is_null() } => {} // CACHE
                 62 => {
-                    if gpr[b] == gpr[a] {
-                        next = delay.wrapping_add(imm as i32 as i64 as u64);
-                    }
-                    is_branch = true;
+                    is_branch = if gpr[b] == gpr[a] {
+                        let s = imm as i32;
+                        next = delay.wrapping_add(s as i64 as u64);
+                        if (s.wrapping_add(idle::MAX_BACK_BYTES as i32) as u32)
+                            <= (idle::MAX_BACK_BYTES as u32 - 4)
+                        {
+                            2
+                        } else {
+                            1
+                        }
+                    } else {
+                        1
+                    };
                 } // BEQ
                 63 => {
-                    if gpr[b] != gpr[a] {
-                        next = delay.wrapping_add(imm as i32 as i64 as u64);
-                    }
-                    is_branch = true;
+                    is_branch = if gpr[b] != gpr[a] {
+                        let s = imm as i32;
+                        next = delay.wrapping_add(s as i64 as u64);
+                        if (s.wrapping_add(idle::MAX_BACK_BYTES as i32) as u32)
+                            <= (idle::MAX_BACK_BYTES as u32 - 4)
+                        {
+                            2
+                        } else {
+                            1
+                        }
+                    } else {
+                        1
+                    };
                 } // BNE
                 64 => {
                     next = (delay & !0x0FFF_FFFF) | u64::from(imm);
-                    is_branch = true;
+                    is_branch = if delay.wrapping_sub(next).wrapping_sub(4) <= idle::MAX_BACK_BYTES - 4 { 2 } else { 1 };
                     gpr[31] = pc.wrapping_add(8);
                 } // JAL
                 65 => {
                     next = gpr[b];
-                    is_branch = true;
+                    is_branch = if delay.wrapping_sub(next).wrapping_sub(4) <= idle::MAX_BACK_BYTES - 4 { 2 } else { 1 };
                 } // JR
                 66 => {
                     next = (delay & !0x0FFF_FFFF) | u64::from(imm);
-                    is_branch = true;
+                    is_branch = if delay.wrapping_sub(next).wrapping_sub(4) <= idle::MAX_BACK_BYTES - 4 { 2 } else { 1 };
                 } // J
                 67 => {
                     next = gpr[b];
-                    is_branch = true;
+                    is_branch = if delay.wrapping_sub(next).wrapping_sub(4) <= idle::MAX_BACK_BYTES - 4 { 2 } else { 1 };
                     if a != 0 {
                         gpr[a] = pc.wrapping_add(8);
                     }
                 } // JALR
                 68 => {
-                    if (gpr[b] as i64) <= 0 {
-                        next = delay.wrapping_add(imm as i32 as i64 as u64);
-                    }
-                    is_branch = true;
+                    is_branch = if (gpr[b] as i64) <= 0 {
+                        let s = imm as i32;
+                        next = delay.wrapping_add(s as i64 as u64);
+                        if (s.wrapping_add(idle::MAX_BACK_BYTES as i32) as u32)
+                            <= (idle::MAX_BACK_BYTES as u32 - 4)
+                        {
+                            2
+                        } else {
+                            1
+                        }
+                    } else {
+                        1
+                    };
                 } // BLEZ
                 69 => {
-                    if (gpr[b] as i64) > 0 {
-                        next = delay.wrapping_add(imm as i32 as i64 as u64);
-                    }
-                    is_branch = true;
+                    is_branch = if (gpr[b] as i64) > 0 {
+                        let s = imm as i32;
+                        next = delay.wrapping_add(s as i64 as u64);
+                        if (s.wrapping_add(idle::MAX_BACK_BYTES as i32) as u32)
+                            <= (idle::MAX_BACK_BYTES as u32 - 4)
+                        {
+                            2
+                        } else {
+                            1
+                        }
+                    } else {
+                        1
+                    };
                 } // BGTZ
                 70 => {
                     if gpr[b] == gpr[a] {
-                        next = delay.wrapping_add(imm as i32 as i64 as u64);
-                        is_branch = true;
+                        let s = imm as i32;
+                        next = delay.wrapping_add(s as i64 as u64);
+                        is_branch = if (s.wrapping_add(idle::MAX_BACK_BYTES as i32) as u32)
+                            <= (idle::MAX_BACK_BYTES as u32 - 4)
+                        {
+                            2
+                        } else {
+                            1
+                        };
                     } else {
                         delay = next;
                         next = delay.wrapping_add(4);
@@ -4452,8 +4633,15 @@ impl Machine {
                 } // BEQL
                 71 => {
                     if gpr[b] != gpr[a] {
-                        next = delay.wrapping_add(imm as i32 as i64 as u64);
-                        is_branch = true;
+                        let s = imm as i32;
+                        next = delay.wrapping_add(s as i64 as u64);
+                        is_branch = if (s.wrapping_add(idle::MAX_BACK_BYTES as i32) as u32)
+                            <= (idle::MAX_BACK_BYTES as u32 - 4)
+                        {
+                            2
+                        } else {
+                            1
+                        };
                     } else {
                         delay = next;
                         next = delay.wrapping_add(4);
@@ -4461,8 +4649,15 @@ impl Machine {
                 } // BNEL
                 72 => {
                     if (gpr[b] as i64) <= 0 {
-                        next = delay.wrapping_add(imm as i32 as i64 as u64);
-                        is_branch = true;
+                        let s = imm as i32;
+                        next = delay.wrapping_add(s as i64 as u64);
+                        is_branch = if (s.wrapping_add(idle::MAX_BACK_BYTES as i32) as u32)
+                            <= (idle::MAX_BACK_BYTES as u32 - 4)
+                        {
+                            2
+                        } else {
+                            1
+                        };
                     } else {
                         delay = next;
                         next = delay.wrapping_add(4);
@@ -4470,8 +4665,15 @@ impl Machine {
                 } // BLEZL
                 73 => {
                     if (gpr[b] as i64) > 0 {
-                        next = delay.wrapping_add(imm as i32 as i64 as u64);
-                        is_branch = true;
+                        let s = imm as i32;
+                        next = delay.wrapping_add(s as i64 as u64);
+                        is_branch = if (s.wrapping_add(idle::MAX_BACK_BYTES as i32) as u32)
+                            <= (idle::MAX_BACK_BYTES as u32 - 4)
+                        {
+                            2
+                        } else {
+                            1
+                        };
                     } else {
                         delay = next;
                         next = delay.wrapping_add(4);
@@ -4479,58 +4681,59 @@ impl Machine {
                 } // BGTZL
                 74 => {
                     if (gpr[b] as i64 >= 0) == (c & 1 == 1) {
-                        next = delay.wrapping_add(imm as i32 as i64 as u64);
-                        is_branch = true;
+                        let s = imm as i32;
+                        next = delay.wrapping_add(s as i64 as u64);
+                        is_branch = if (s.wrapping_add(idle::MAX_BACK_BYTES as i32) as u32)
+                            <= (idle::MAX_BACK_BYTES as u32 - 4)
+                        {
+                            2
+                        } else {
+                            1
+                        };
                     } else if c & 2 != 0 {
                         delay = next;
                         next = delay.wrapping_add(4);
                     } else {
-                        is_branch = true;
+                        is_branch = 1;
                     }
                     if c & 16 != 0 {
                         gpr[31] = pc.wrapping_add(8);
                     }
                 } // REGIMM
-                75 if fpu_ok => {
+                75 if !fpu_ptr.is_null() => {
                     let taken = unsafe { (*fpu_ptr).condition() } == (a & 1 != 0);
                     if taken {
-                        next = delay.wrapping_add(imm as i32 as i64 as u64);
-                        is_branch = true;
+                        let s = imm as i32;
+                        next = delay.wrapping_add(s as i64 as u64);
+                        is_branch = if (s.wrapping_add(idle::MAX_BACK_BYTES as i32) as u32)
+                            <= (idle::MAX_BACK_BYTES as u32 - 4)
+                        {
+                            2
+                        } else {
+                            1
+                        };
                     } else if a & 2 != 0 {
                         delay = next;
                         next = delay.wrapping_add(4);
                     } else {
-                        is_branch = true;
+                        is_branch = 1;
                     }
                     last_store_done = done + 1;
                 } // BC1*
-                76 if has_cart => {
-                    if c == 0 {
-                        let v = ram_burst_cop0_mfc0(slow_ctx, b, done);
-                        if v == u64::MAX {
-                            break;
-                        }
-                        if a != 0 {
-                            gpr[a] = sext32(v);
-                        }
-                    } else {
-                        let r = ram_burst_cop0_mut(slow_ctx, gpr[a], b, c, done, in_delay, TLB);
-                        if r == 0 {
-                            break;
-                        }
-                        if r != 1 {
-                            delay = r;
-                            next = r.wrapping_add(4);
-                        }
-                        if !(c == 1 && b == 12) {
-                            last_store_done = done + 1;
-                        }
-                    }
+                76 if unsafe { !(*slow_ctx).cart_ptr.is_null() } => {
+                    unsafe { (*slow_ctx).slow_aux = lo_w };
+                    slow_op = SLOW_COP0;
+                    break 'inner;
                 }
                 77 => {
                     // LWL
                     let addr = gpr[b].wrapping_add(imm as i32 as i64 as u64);
-                    let p = resolve_ram_ld!(addr & !3, 3, 4);
+                    let p = resolve_ram_ld_rel!(
+                        (addr & !3).wrapping_sub(0xFFFF_FFFF_8000_0000),
+                        kseg_mask4,
+                        3,
+                        4
+                    );
                     if a != 0 {
                         let m = u32::from_be_bytes(unsafe { *(ram_ptr.add(p) as *const [u8; 4]) });
                         gpr[a] = lwl(gpr[a], m, addr as u32 & 3);
@@ -4539,7 +4742,12 @@ impl Machine {
                 78 => {
                     // LWR
                     let addr = gpr[b].wrapping_add(imm as i32 as i64 as u64);
-                    let p = resolve_ram_ld!(addr & !3, 3, 4);
+                    let p = resolve_ram_ld_rel!(
+                        (addr & !3).wrapping_sub(0xFFFF_FFFF_8000_0000),
+                        kseg_mask4,
+                        3,
+                        4
+                    );
                     if a != 0 {
                         let m = u32::from_be_bytes(unsafe { *(ram_ptr.add(p) as *const [u8; 4]) });
                         gpr[a] = lwr(gpr[a], m, addr as u32 & 3);
@@ -4548,30 +4756,36 @@ impl Machine {
                 79 => {
                     // SWL
                     let addr = gpr[b].wrapping_add(imm as i32 as i64 as u64);
-                    let p = resolve_ram!(addr & !3, 3, 4, true, st_vpage, st_ppage);
+                    let p = resolve_ram_st_rel!(
+                        (addr & !3).wrapping_sub(0xFFFF_FFFF_8000_0000),
+                        kseg_mask4,
+                        3,
+                        4
+                    );
                     let m = u32::from_be_bytes(unsafe { *(ram_ptr.add(p) as *const [u8; 4]) });
                     let v = swl(gpr[a], m, addr as u32 & 3);
-                    if unsafe { *safe_map_ptr.add(p >> vr4300_jit::SAFE_MAP_SHIFT) } != 0 {
+                    commit_ram_st!(p, SLOW_STORE_W, u64::from(v), {
                         unsafe { *(ram_ptr.add(p) as *mut [u8; 4]) = v.to_be_bytes() };
-                    } else if !ram_burst_store_slow(slow_ctx, p, u64::from(v), 2) {
-                        break;
-                    }
-                    last_store_done = done + 1;
+                    });
                 }
                 80 => {
                     // SWR
                     let addr = gpr[b].wrapping_add(imm as i32 as i64 as u64);
-                    let p = resolve_ram!(addr & !3, 3, 4, true, st_vpage, st_ppage);
+                    let p = resolve_ram_st_rel!(
+                        (addr & !3).wrapping_sub(0xFFFF_FFFF_8000_0000),
+                        kseg_mask4,
+                        3,
+                        4
+                    );
                     let m = u32::from_be_bytes(unsafe { *(ram_ptr.add(p) as *const [u8; 4]) });
                     let v = swr(gpr[a], m, addr as u32 & 3);
-                    if unsafe { *safe_map_ptr.add(p >> vr4300_jit::SAFE_MAP_SHIFT) } != 0 {
+                    commit_ram_st!(p, SLOW_STORE_W, u64::from(v), {
                         unsafe { *(ram_ptr.add(p) as *mut [u8; 4]) = v.to_be_bytes() };
-                    } else if !ram_burst_store_slow(slow_ctx, p, u64::from(v), 2) {
-                        break;
-                    }
-                    last_store_done = done + 1;
+                    });
                 }
-                _ => break,
+                _ => {
+                    slow_op = if tag == 82 { SLOW_JIT_TRAP } else { SLOW_BAIL };
+                    break 'inner;
                 }
             }
 
@@ -4581,34 +4795,211 @@ impl Machine {
             next_pc = next;
             in_delay = is_branch;
             done += 1;
-            if RSP && !rsp_halted {
-                match unsafe { (*rsp_ptr).exec_quiet_no_dpc(rsp_instr) } {
-                    Ok(()) => rsp_instrs += 1,
-                    Err(rf) => {
-                        rsp_fault = Some((prev_pc, rf));
-                        break;
+            if was_delay > 1 && (done < 8 || done.wrapping_sub(last_store_done) >= 2) {
+                let ctx = unsafe { &*slow_ctx };
+                if ctx.stop_on_back && pc != ctx.skip_idle_pc {
+                    let back = prev_pc.wrapping_sub(pc);
+                    let hit = if back.wrapping_sub(4) <= idle::MAX_STRAIGHT_BACK_BYTES - 4 {
+                        let loop_len = ((back >> 2) + 1) as u32;
+                        done < loop_len || last_store_done <= done - loop_len
+                    } else {
+                        back <= idle::MAX_BACK_BYTES
+                            && done >= 128
+                            && last_store_done <= done - 128
+                    };
+                    if hit {
+                        slow_op = SLOW_BAIL;
+                        break 'inner;
                     }
                 }
             }
-            if was_delay && stop_on_back_branch && pc != skip_idle_pc {
-                let back = prev_pc.wrapping_sub(pc);
-                if back.wrapping_sub(4) <= idle::MAX_STRAIGHT_BACK_BYTES - 4 {
-                    let loop_len = ((back >> 2) + 1) as u32;
-                    if done < loop_len || last_store_done <= done - loop_len {
+        }
+        if slow_op != SLOW_NONE {
+            match slow_op {
+                SLOW_FPU_OP => {
+                    let (word, fr) = unsafe { ((*slow_ctx).slow_aux, (*slow_ctx).fpu_fr) };
+                    if !unsafe { (*fpu_ptr).exec_op_burst(word, fr) } {
                         stop_outer = true;
-                        break;
+                    } else {
+                        let was_delay = in_delay;
+                        prev_pc = pc;
+                        pc = next_pc;
+                        next_pc = pc.wrapping_add(4);
+                        in_delay = 0;
+                        done += 1;
+                        last_store_done = done;
+                        check_idle_after_step!(was_delay);
+                        if !stop_outer && done < rsp_chunk_end {
+                            continue 'outer;
+                        }
                     }
-                } else if back <= idle::MAX_BACK_BYTES
-                    && done >= 128
-                    && last_store_done <= done - 128
-                {
+                }
+                SLOW_FETCH_PAGE => {
+                    let ptr = ram_burst_fetch_page::<TLB, RDP_GUARD>(slow_ctx, pc);
+                    if ptr.is_null() {
+                        stop_outer = true;
+                    } else if (ptr as usize) == 1 {
+                        pc_ic_vpage = 4;
+                        continue 'outer;
+                    } else {
+                        pc_page_ptr = ptr;
+                        pc_ic_vpage = pc & (!0xFFF | 3);
+                        continue 'outer;
+                    }
+                }
+                SLOW_JIT_TRAP => {
+                    if unsafe { (*slow_ctx).can_enter_jit } && done > 0 && in_delay == 0 {
+                        stop_outer = true;
+                    } else {
+                        let decoded = ram_burst_decode_trap_pc::<TLB>(slow_ctx, pc);
+                        if decoded == u64::MAX {
+                            stop_outer = true;
+                        } else {
+                            unsafe { (*slow_ctx).uncached_raw = decoded };
+                            pc_ic_vpage = 4;
+                            continue 'outer;
+                        }
+                    }
+                }
+                SLOW_TLB_LD | SLOW_TLB_ST if TLB => {
+                    let is_write = slow_op == SLOW_TLB_ST;
+                    let (a, aux) = unsafe { ((*slow_ctx).slow_arg0, (*slow_ctx).slow_aux) };
+                    let align_mask = u64::from(aux & 0xFF);
+                    let size = (aux >> 8) as usize;
+                    let c_ptr = unsafe { (*slow_ctx).cart_ptr };
+                    let p = resolve_tlb_ram(
+                        if c_ptr.is_null() { None } else { Some(unsafe { &*(*c_ptr).tlb }) },
+                        a,
+                        align_mask,
+                        size,
+                        is_write,
+                        unsafe { (*slow_ctx).ram_len },
+                    );
+                    if p == u32::MAX {
+                        stop_outer = true;
+                    } else {
+                        let p = p as usize;
+                        if is_write {
+                            st_vpage = a & !0xFFF;
+                            st_ppage = p & !0xFFF;
+                        } else {
+                            ld_vpage = a & !0xFFF;
+                            ld_ppage = p & !0xFFF;
+                        }
+                        continue 'outer;
+                    }
+                }
+                SLOW_STORE_B..=SLOW_STORE_D => {
+                    let size_tag = slow_op - SLOW_STORE_B;
+                    let (p, val) = unsafe { ((*slow_ctx).slow_aux as usize, (*slow_ctx).slow_arg0) };
+                    if !ram_burst_store_slow(slow_ctx, p, val, size_tag) {
+                        stop_outer = true;
+                    } else {
+                        let was_delay = in_delay;
+                        prev_pc = pc;
+                        pc = next_pc;
+                        next_pc = pc.wrapping_add(4);
+                        in_delay = 0;
+                        done += 1;
+                        last_store_done = done;
+                        check_idle_after_step!(was_delay);
+                        if !stop_outer && done < rsp_chunk_end {
+                            continue 'outer;
+                        }
+                    }
+                }
+                SLOW_MULDIV => {
+                    let (imm, s, t) = unsafe {
+                        ((*slow_ctx).slow_aux, (*slow_ctx).slow_arg0, (*slow_ctx).slow_arg1)
+                    };
+                    let (h, l) = muldiv(imm, s, t);
+                    unsafe {
+                        (*slow_ctx).hi = h;
+                        (*slow_ctx).lo = l;
+                    }
+                    let was_delay = in_delay;
+                    prev_pc = pc;
+                    pc = next_pc;
+                    next_pc = pc.wrapping_add(4);
+                    in_delay = 0;
+                    done += 1;
+                    last_store_done = done;
+                    check_idle_after_step!(was_delay);
+                    if !stop_outer && done < rsp_chunk_end {
+                        continue 'outer;
+                    }
+                }
+                SLOW_COP0 => {
+                    let lo_w = unsafe { (*slow_ctx).slow_aux };
+                    let a = ((lo_w >> 8) & 31) as usize;
+                    let b = ((lo_w >> 16) & 31) as usize;
+                    let c = ((lo_w >> 24) & 31) as usize;
+                    let mut delay = next_pc;
+                    let mut next = delay.wrapping_add(4);
+                    let mut ok = true;
+                    let mut touch_store = false;
+                    if c == 0 {
+                        let v = ram_burst_cop0_mfc0(slow_ctx, b, done);
+                        if v == u64::MAX {
+                            ok = false;
+                        } else if a != 0 {
+                            gpr[a] = sext32(v);
+                        }
+                    } else {
+                        let r = ram_burst_cop0_mut(slow_ctx, gpr[a], b, c, done, in_delay != 0);
+                        if r == 0 {
+                            ok = false;
+                        } else {
+                            if c == 2 {
+                                if TLB {
+                                    unsafe { (*slow_ctx).pc_vpage = u64::MAX };
+                                    ld_vpage = u64::MAX;
+                                    st_vpage = u64::MAX;
+                                    pc_ic_vpage = u64::MAX;
+                                    if r == 2 {
+                                        unsafe {
+                                            let ctx = &mut *slow_ctx;
+                                            let tg = u64::from((*(*ctx.cart_ptr).tlb).v2s_flush_gen());
+                                            ctx.tlb_gen = tg;
+                                            (*ctx.ic_v2s_vpage).fill(u64::MAX);
+                                            *ctx.ic_v2s_gen = (tg << 32) | u64::from((*ctx.dirty).code_epoch());
+                                        }
+                                    }
+                                }
+                            } else if r != 1 {
+                                delay = r;
+                                next = r.wrapping_add(4);
+                            }
+                            if !(c == 1 && b == 12) {
+                                touch_store = true;
+                            }
+                        }
+                    }
+                    if !ok {
+                        stop_outer = true;
+                    } else {
+                        let was_delay = in_delay;
+                        prev_pc = pc;
+                        pc = delay;
+                        next_pc = next;
+                        in_delay = 0;
+                        done += 1;
+                        if touch_store {
+                            last_store_done = done;
+                        }
+                        check_idle_after_step!(was_delay);
+                        if !stop_outer && done < rsp_chunk_end {
+                            continue 'outer;
+                        }
+                    }
+                }
+                _ => {
                     stop_outer = true;
-                    break;
                 }
             }
         }
             if !RSP_CHUNKED {
-                break;
+                break 'outer;
             }
             let next_end = ram_burst_rsp_chunk_step(
                 unsafe { &mut *slow_ctx },
@@ -4620,21 +5011,18 @@ impl Machine {
                 stop_outer,
             );
             if next_end == 0 {
-                break;
+                break 'outer;
             }
             rsp_chunk_end = next_end;
         }
 
         if TLB {
-            tlb_regs.pc_vpage = pc_vpage;
-            tlb_regs.pc_ppage = pc_ppage;
+            tlb_regs.pc_vpage = self.burst_slow.pc_vpage;
+            tlb_regs.pc_ppage = self.burst_slow.pc_ppage;
             tlb_regs.ld_vpage = ld_vpage;
             tlb_regs.ld_ppage = ld_ppage;
             tlb_regs.st_vpage = st_vpage;
             tlb_regs.st_ppage = st_ppage;
-        }
-        if RSP && done > 0 {
-            unsafe { (*rsp_ptr).advance_dma_countdown(done) };
         }
         if RSP_CHUNKED {
             rsp_instrs = self.burst_slow.rsp_instrs;
@@ -4642,18 +5030,18 @@ impl Machine {
                 rsp_fault = Some(f);
             }
         }
-        let _ = (fpu_ptr, tlb_ptr, rsp_ptr, sys_ptr, video_ptr, profile_ptr);
-        if RSP || RSP_CHUNKED {
+        let _ = (fpu_ptr, rsp_ptr, sys_ptr, video_ptr, profile_ptr);
+        if RSP_CHUNKED {
             self.profile.rsp_steps += u64::from(rsp_instrs);
         }
         // A faulting RSP tick ends its step early (see `finish_rsp_fault_step`).
         let full = u64::from(done - u32::from(rsp_fault.is_some()));
         if done > 0 {
-            self.cpu.hi = hi;
-            self.cpu.lo = lo;
+            self.cpu.hi = self.burst_slow.hi;
+            self.cpu.lo = self.burst_slow.lo;
             self.cpu.pc = pc;
             self.cpu.next_pc = next_pc;
-            self.commit_burst_clocks(full, in_delay);
+            self.commit_burst_clocks(full, in_delay != 0);
         }
         let fault = rsp_fault.map(|(pc, rf)| self.finish_rsp_fault_step(pc, rf));
         (u64::from(done), prev_pc, fault)
@@ -6530,6 +6918,78 @@ mod cpu_jit_misc_tests {
             ref2.step().unwrap();
         }
         assert_eq!(m2.digest(), ref2.digest());
+    }
+
+    /// Regression test: in-burst `TLBWR` inside `ram_burst<TLB=true>` must selectively evict
+    /// `ICache` virtual-PC slots, reset local burst TLB page caches, and stay bit-exact with
+    /// single-stepping `Machine::step()`.
+    #[test]
+    fn ram_burst_tlb_in_burst_tlbwr_matches_single_step() {
+        const ENTRY: u32 = 0x8000_0400;
+        let mut rom = vec![0u8; 4096 + (1 << 20)];
+        rom[0..4].copy_from_slice(&0x8037_1240u32.to_be_bytes());
+        rom[8..12].copy_from_slice(&ENTRY.to_be_bytes());
+        let mtc0 = |rt: u32, rd: u32| (16 << 26) | (4 << 21) | (rt << 16) | (rd << 11);
+        let lw = |rt: u32, off: i32, rs: u32| (35 << 26) | (rs << 21) | (rt << 16) | ((off as u32) & 0xFFFF);
+        let sw = |rt: u32, off: i32, rs: u32| (43 << 26) | (rs << 21) | (rt << 16) | ((off as u32) & 0xFFFF);
+        let ori = |rt: u32, rs: u32, imm: u32| (13 << 26) | (rs << 21) | (rt << 16) | (imm & 0xFFFF);
+        let lui = |rt: u32, imm: u32| (15 << 26) | (rt << 16) | (imm & 0xFFFF);
+        let tlbwr: u32 = (16 << 26) | (16 << 21) | 6;
+        // Pre-populate RDRAM physical page 0x0002_0000 with 0x1122_3344 and 0x0002_2000 with 0x5566_7788.
+        // Map KUSEG 0x0010_0000 -> 0x0002_0000 (D=1,V=1,G=1), load it, then remap via TLBWR in-burst
+        // to 0x0002_2000 and load again!
+        let lo_a: u32 = ((0x0002_0000 >> 12) << 6) | 0x1F;
+        let lo_b: u32 = ((0x0002_2000 >> 12) << 6) | 0x1F;
+        let prog: [u32; 22] = [
+            // Setup KUSEG base $t0 = 0x0010_0000
+            lui(8, 0x0010),
+            // Write physical values via KSEG0
+            lui(9, 0x8002),
+            lui(10, 0x1122),
+            ori(10, 10, 0x3344),
+            sw(10, 0, 9),
+            lui(10, 0x5566),
+            ori(10, 10, 0x7788),
+            sw(10, 0x2000, 9),
+            // EntryLo0 = lo_a, EntryLo1 = lo_a, PageMask = 0, TLBWR (first mapping)
+            ori(11, 0, lo_a),
+            mtc0(11, tlb::ENTRY_LO0),
+            mtc0(11, tlb::ENTRY_LO1),
+            mtc0(0, tlb::PAGE_MASK),
+            tlbwr,
+            // Load from KUSEG 0x0010_0000 (caches ld_vpage = 0x0010_0000 -> 0x0002_0000)
+            lw(16, 0, 8),
+            // Remap via TLBWR to lo_b (must invalidate ld_vpage inside ram_burst!)
+            ori(12, 0, lo_b),
+            mtc0(12, tlb::ENTRY_LO0),
+            mtc0(12, tlb::ENTRY_LO1),
+            tlbwr,
+            // Load from KUSEG 0x0010_0000 again (must see 0x5566_7788, not stale 0x1122_3344!)
+            lw(17, 0, 8),
+            0,
+            (4 << 26) | 0xFFFF,
+            0,
+        ];
+        for (i, w) in prog.iter().enumerate() {
+            let off = 0x1000 + i * 4;
+            rom[off..off + 4].copy_from_slice(&w.to_be_bytes());
+        }
+        let mut fast = cartridge::load(&rom, 4).unwrap();
+        let mut slow = cartridge::load(&rom, 4).unwrap();
+        // Pre-seed EntryHi = 0x0010_0000 & Wired = 31 so TLBWR always targets slot 31 deterministically.
+        for m in [&mut fast, &mut slow] {
+            let tlb = &mut m.cartridge.as_deref_mut().unwrap().tlb;
+            tlb.write_reg(tlb::ENTRY_HI, 0x0010_0000);
+            tlb.write_reg(tlb::WIRED, 31);
+        }
+        let (done, _) = fast.run_ram_burst_tlb(20, false, u64::MAX);
+        assert_eq!(done, 20, "all 20 steps including two TLBWRs must retire in-burst");
+        for _ in 0..20 {
+            slow.step().unwrap();
+        }
+        assert_eq!(fast.cpu.gpr[16], 0x1122_3344);
+        assert_eq!(fast.cpu.gpr[17], 0x5566_7788);
+        assert_eq!(fast.digest(), slow.digest());
     }
 
     /// Regression test for the NMFE yielding (`rdp_begin_frame` + `rdp_step_chunk`) vs
