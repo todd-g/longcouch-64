@@ -5586,11 +5586,12 @@ fn inline_leaf_callee(
 const MAX_MLOOP_BLOCKS: usize = 12;
 
 /// Detect a contiguous single-header multi-block vector compute loop `k0..=k1`
-/// (`2..=3` blocks: `<= 80` instrs & `>= 6` vec ops; `4..=5` blocks: `<= 128` instrs & `>= 24`
-/// vec ops; `6..=12` blocks: `<= 200` instrs & `>= 40` vec ops, targeting heavy 3D lit vertex
-/// and audio compute loops extracted into dedicated Wasm functions) with no internal back-edges
-/// to `k0+1..=k1`, no `JR`/`JALR`, and only inlinable leaf `JAL` subroutines (e.g. Fast3D /
-/// F3DEX / F3DEX2 / Factor5 `mtx_mul`) inside the loop body.
+/// (`2..=3` blocks: `<= 80` instrs & `>= 6` vec ops; `4..=5` blocks: `<= 128` instrs & `>= 20`
+/// vec ops; `6..=12` blocks: `<= 128` instrs & `>= 18` vec ops or `<= 200` instrs & `>= 36`
+/// vec ops, targeting heavy 3D lit vertex and audio compute loops extracted into dedicated
+/// Wasm functions) with no internal back-edges to `k0+1..=k1`, no `JR`/`JALR`, and only
+/// inlinable leaf `JAL` subroutines (e.g. Fast3D / F3DEX / F3DEX2 / Factor5 `mtx_mul`)
+/// inside the loop body.
 fn find_multi_loop_end(blocks: &[Block], lut: &[i16; 1024], k0: usize) -> Option<(usize, usize)> {
     let n = blocks.len();
     if blocks[k0].len() == 0 {
@@ -7400,7 +7401,11 @@ fn detect_block_spin(blk: &Block) -> u32 {
         let rt = (w >> 16) & 31;
         (op == 5 && ((rs == reg && rt == 0) || (rs == 0 && rt == reg))) || (op == 7 && rs == reg)
     };
-    let _ = branch_pc;
+    // Callers only invoke `detect_block_spin` on proven self-loop blocks (`target_pc == blk.start_pc`).
+    debug_assert_eq!(
+        ((branch_pc + 1) as i32 + ((branch_word as i16) as i32)) & 1023,
+        blk.start_pc as i32
+    );
     match blk.body.len() {
         0 => {
             // Pattern 5: BEQ $0, $0 -> self; NOP
@@ -7458,13 +7463,9 @@ fn detect_block_spin(blk: &Block) -> u32 {
     }
 }
 
-/// True if any block outside `k0..=k1` has a direct static edge into `k0+1..=k1`.
-/// When true, `emit_extracted_loop` enables direct mid-loop entry via `L_BLK` (avoiding
-/// unpinned resume round-trips); when false, `emit_extracted_loop` omits the `L_BLK` branch
-/// inside `loop $mloop` and propagates full cross-block `FlowState` (`vco_zero`/`accl_zero`/`div_dp`).
+/// True if any block in `k0+1..=k1` has a double-precision reciprocal/rsqrt low-half op
+/// (`VRCPL`/`VRSQL`) whose cross-block `div_dp` state avoids a runtime branch.
 fn loop_uses_cross_flow(blocks: &[Block], k0: usize, k1: usize) -> bool {
-    // True if any block in `k0+1..=k1` has a double-precision reciprocal/rsqrt low-half op
-    // (`VRCPL`/`VRSQL`) whose cross-block `div_dp` state avoids a runtime branch.
     for blk in &blocks[(k0 + 1)..=k1] {
         for &w in &blk.body {
             if (w >> 26) == 0x12 && (w & (1 << 25)) != 0 && matches!(w & 63, 0x31 | 0x35) {
@@ -7475,6 +7476,10 @@ fn loop_uses_cross_flow(blocks: &[Block], k0: usize, k1: usize) -> bool {
     false
 }
 
+/// True if any block outside `k0..=k1` has a direct static edge into `k0+1..=k1`.
+/// When true, `emit_extracted_loop` enables direct mid-loop entry via `L_BLK` (avoiding
+/// unpinned resume round-trips); when false, `emit_extracted_loop` omits the `L_BLK` branch
+/// inside `loop $mloop` and propagates full cross-block `FlowState` (`vco_zero`/`accl_zero`/`div_dp`).
 fn loop_has_ext_in(blocks: &[Block], lut: &[i16; 1024], k0: usize, k1: usize) -> bool {
     if k0 >= k1 {
         return false;

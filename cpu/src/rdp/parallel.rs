@@ -2539,6 +2539,7 @@ impl RdpHostQueue {
                 }
                 0x30 | 0x33 | 0x34 => {
                     out.cmds = cmds_count;
+                    rdp.prims = prims;
                     self.canonical_batch_words = canon;
                     let w0 = (w0_64 >> 32) as u32;
                     let w1 = w0_64 as u32;
@@ -4283,5 +4284,33 @@ mod tests {
         assert_eq!(cuts1, cuts2, "GPU batch cut points must not depend on prior host history or invalidate()");
         assert_eq!(rdp1, rdp2, "RdpState mismatch between peers");
         assert_eq!(ram1, ram2, "RDRAM mismatch between peers");
+    }
+
+    #[test]
+    fn fast_drain_preserves_accepted_prims_before_tmem_upload_error() {
+        let mut ram = vec![0u8; 64 * 1024];
+        let mut rdp = RdpState::new();
+        let mut q = RdpHostQueue::new();
+        q.enabled = true;
+        q.gpu_mode = true;
+        let mut pend = [0u64; 21];
+        let mut plen = 0u8;
+
+        // Open batch with a valid color target, scissor, fill mode, 1 accepted FillRect,
+        // then an invalid RGBA16 image load into a 4-bit tile (rejected by `tmem::load`).
+        let list = [
+            cmd(0x3f10_0000 | (32 - 1), 0x1000),      // Set_Color_Image: RGBA16, width=32
+            cmd(0x2d00_0000, ((32 * 4) << 12) | (32 * 4)), // Set_Scissor 32x32
+            cmd(0x2f30_0000, 0),                      // Set_Other_Modes: FILL
+            cmd(0x3700_0000, 0xf801_f801),            // Set_Fill_Color
+            cmd(0x3600_0000 | ((15 * 4) << 12) | (15 * 4), 0), // Fill_Rectangle (prim #1)
+            cmd(0x3d10_0000 | (32 - 1), 0x2000),      // Set_Texture_Image: RGBA16 (size=2)
+            cmd(0x3500_0400, 0),                      // Set_Tile 0: RGBA4 (size=0 -> incompatible)
+            cmd(0x3400_0000, 0x0003_c03c),            // Load_Tile -> must error AFTER prim #1
+        ];
+        let bytes = words_to_be_bytes(&list);
+        let res = q.stream_bytes(&mut rdp, &mut ram, &bytes, &mut pend, &mut plen, false, 0);
+        assert!(res.is_err(), "incompatible RGBA16 load into 4-bit tile must return error");
+        assert_eq!(rdp.prims, 1, "accepted FillRect prim count must survive TMEM error");
     }
 }

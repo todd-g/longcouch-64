@@ -1331,37 +1331,32 @@ fn copy_page_aligned64(dst: &mut [u8], src: &[u8]) {
 }
 
 /// Clone a contiguous slice of clean `Option<Page>` slots into uninitialized `dst`.
-/// Uses Wasm SIMD128 `v128_any_true` to fast-copy 8 consecutive `None` slots (32 bytes
-/// of zeroed null-pointer niches) in two vector stores without branching per slot.
+/// Uses typed `Option::is_none()` checks and typed `None` writes (no raw layout assumptions)
+/// in an 8-way unrolled fast path so sparse ranges avoid per-slot `Rc::clone` overhead.
 #[inline(never)]
 unsafe fn clone_clean_slots(dst: *mut Option<Page>, src: &[Option<Page>]) {
     let mut i = 0usize;
     let len = src.len();
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    {
-        use core::arch::wasm32::{
-            i8x16_splat, v128, v128_any_true, v128_load, v128_or, v128_store,
-        };
-        const {
-            assert!(core::mem::size_of::<Option<Page>>() == 4);
-        }
-        let sp = src.as_ptr().cast::<u8>();
-        let dp = dst.cast::<u8>();
-        let zero = i8x16_splat(0);
-        while i + 8 <= len {
-            let v0 = v128_load(sp.add(i * 4) as *const v128);
-            let v1 = v128_load(sp.add(i * 4 + 16) as *const v128);
-            if !v128_any_true(v128_or(v0, v1)) {
-                v128_store(dp.add(i * 4) as *mut v128, zero);
-                v128_store(dp.add(i * 4 + 16) as *mut v128, zero);
-                i += 8;
-                continue;
-            }
+    while i + 8 <= len {
+        let s = src.get_unchecked(i..i + 8);
+        if s[0].is_none()
+            && s[1].is_none()
+            && s[2].is_none()
+            && s[3].is_none()
+            && s[4].is_none()
+            && s[5].is_none()
+            && s[6].is_none()
+            && s[7].is_none()
+        {
             for k in 0..8 {
-                dst.add(i + k).write(src.get_unchecked(i + k).clone());
+                dst.add(i + k).write(None);
             }
-            i += 8;
+        } else {
+            for k in 0..8 {
+                dst.add(i + k).write(s[k].clone());
+            }
         }
+        i += 8;
     }
     while i < len {
         dst.add(i).write(src.get_unchecked(i).clone());
@@ -2294,17 +2289,8 @@ fn set_jit_watched_merges_aliased_physical_pages() {
 
 #[test]
 fn pooled_pages_and_coalesced_restore_masked_are_bit_exact() {
-    // Verify Page niche optimization (Option<Page> stays pointer-sized and None is all-zero
-    // bytes, required by the SIMD128 `clone_clean_slots` fast path).
+    // Verify Page keeps Rc's NonNull niche so Option<Page> remains pointer-sized.
     assert_eq!(core::mem::size_of::<Option<Page>>(), core::mem::size_of::<Rc<[u8; PAGE]>>());
-    let none_slot: Option<Page> = None;
-    let none_bytes = unsafe {
-        core::slice::from_raw_parts(
-            (&none_slot as *const Option<Page>).cast::<u8>(),
-            core::mem::size_of::<Option<Page>>(),
-        )
-    };
-    assert!(none_bytes.iter().all(|&b| b == 0), "Option<Page>::None must be all-zero bytes");
 
     // Exercise copy_if_nonzero at every boundary (all-zero, byte 0, byte 63, 64, 2048, 4095),
     // seeding the pool with dirty 0xAA buffers so stale-prefix zeroing on reuse is verified.

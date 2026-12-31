@@ -4,7 +4,7 @@
 //! VR4300 JIT (`P2-B`) and unit/integration tests, plus the shared
 //! `safe_store_map` guard-zeroing helper used by the interpreter burst helpers.
 
-#![allow(dead_code)]
+#![cfg_attr(not(any(test, target_arch = "wasm32")), allow(dead_code))]
 
 use crate::{rsp, vr4300_jit, Machine};
 
@@ -1093,4 +1093,3 @@ mod tests {
         m.cartridge.as_deref_mut().unwrap().rsp.put_imem_cache(cache);
     }
 }
-

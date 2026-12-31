@@ -314,3 +314,160 @@ runResidency(core, { yielding: true, smc: 25005 });
 runResidency(core, { yielding: true, smc: 25030 });
 assert.deepEqual(runResidency(core, { running: false, park: true, yielding: true }),
   runResidency(core, { running: false, park: true }));
+
+// Regression (P0-1): RSP JIT soft-cap exit in `run_ahead_dyn` must never commit a Class B
+// `SP_RD_LEN` DMA landing one tick early when the landing coincides with a JIT block leader
+// whose block exceeds the remaining speculative budget.
+function runRspDmaSoftCapBoundary(core) {
+  const rom = Buffer.alloc(4096 + (1 << 20));
+  rom.writeUInt32BE(0x80371240);
+  rom.writeUInt32BE(0x80001000, 8);
+  const code = [0x3c08a440];
+  const write = (off, val) => code.push(0x3c090000 | (val >>> 16), 0x35290000 | (val & 65535), 0xad090000 | off);
+  for (const [off, val] of [[0, 0x303], [4, 0x4000], [8, 16], [12, 0x3ff], [28, 1023],
+    [36, 16], [40, 32], [48, 1024], [52, 1024], [24, 63]]) write(off, val);
+  // Seed RDRAM 0x20000..0x20110 so DMA transfers non-zero words into DMEM.
+  code.push(0x3c088002);
+  write(0, 0x12345678);
+  write(264, 0xdeadbeef);
+  // RSP IMEM: 64-instruction loop (PC 0..63); at PC 29 issue a 272-byte SP_RD_LEN DMA
+  // (len = 0x10f -> dma_remaining = 35 -> lands right at PC 0, the 64-instr JIT block leader).
+  code.push(0x3c08a400);
+  const imem = new Array(64).fill(0);
+  imem[0] = 0x34010000;  // ORI r1, r0, 0 (DMEM 0)
+  imem[1] = 0x3c020002;  // LUI r2, 0x0002 (RDRAM 0x20000)
+  imem[2] = 0x3403010f;  // ORI r3, r0, 0x10f (272 bytes)
+  imem[27] = 0x40810000; // MTC0 r1, SP_MEM_ADDR
+  imem[28] = 0x40820800; // MTC0 r2, SP_DRAM_ADDR
+  imem[29] = 0x40831000; // MTC0 r3, SP_RD_LEN
+  imem[62] = 0x1000ffc1; // BEQ r0, r0, 0 (self-loop of 64 instrs)
+  imem[63] = 0x24840001; // ADDIU r4, r4, 1 (delay slot)
+  for (let i = 0; i < imem.length; i++) if (imem[i]) write(4096 + i * 4, imem[i]);
+  // Unhalt RSP (`SP_STATUS = CLEAR_HALT = 1`) and poll `SP_STATUS` in the CPU loop's delay slot.
+  code.push(0x3c08a404, 0x34090001, 0xad090010, 0x3c108002);
+  code.push(
+    0x26310001, // ADDIU s1, s1, 1
+    0x022a8821, // ADDU s1, s1, t2 (mix prior SP_STATUS read)
+    0xae110004, // SW s1, 4(s0)
+    0x1000fffc, // BEQ r0, r0, loop
+    0x8d0a0010, // LW t2, SP_STATUS(t0) (delay slot poll!)
+  );
+  code.forEach((w, i) => rom.writeUInt32BE(w >>> 0, 4096 + 4 * i));
+
+  const buf = core.oc_checkpoint_alloc_sized(rom.length);
+  new Uint8Array(core.memory.buffer, buf, rom.length).set(rom);
+  const withJit = core.oc_load_cart(buf, rom.length, 4);
+  const noJit = core.oc_load_cart(buf, rom.length, 4);
+  core.oc_checkpoint_free_sized(buf, rom.length);
+  const table = core.__indirect_function_table;
+  const rspMods = new Map();
+  let attachedRsp = false;
+  try {
+    for (let f = 0; f < 6; f++) {
+      const h = core.oc_rsp_jit_pending_hash(withJit);
+      if (h !== 0n) {
+        if (!rspMods.has(h)) {
+          const n = core.oc_rsp_jit_emit(withJit);
+          assert(n > 0);
+          const ptr = core.oc_rsp_jit_buf_ptr(withJit);
+          const mod = new WebAssembly.Module(new Uint8Array(core.memory.buffer, ptr, n));
+          const inst = new WebAssembly.Instance(mod, { e: { m: core.memory, h: core.oc_rsp_jit_helper } });
+          const idx = table.grow(1);
+          table.set(idx, inst.exports.run);
+          rspMods.set(h, idx);
+        }
+        core.oc_rsp_jit_attach(withJit, rspMods.get(h));
+        attachedRsp = true;
+      }
+      assert.equal(core.oc_step_frame(withJit, 0, 500_000), core.oc_step_frame(noJit, 0, 500_000));
+      assert.equal(core.oc_sync_digest(withJit), core.oc_sync_digest(noJit), `RSP DMA soft-cap frame ${f}`);
+      assert.equal(core.oc_digest(withJit), core.oc_digest(noJit), `RSP DMA soft-cap digest frame ${f}`);
+    }
+    assert(attachedRsp, 'expected RSP JIT to attach for soft-cap DMA boundary test');
+  } finally {
+    core.oc_free(withJit);
+    core.oc_free(noJit);
+  }
+}
+
+// Regression (P1-1): late TLB activation after a non-TLB VR4300 JIT module has attached
+// must trigger a TLB-aware re-profile and resume executing Wasm JIT steps with exact parity.
+function runLateTlbReprofile(core) {
+  const rom = Buffer.alloc(4096 + (1 << 20));
+  rom.writeUInt32BE(0x80371240);
+  rom.writeUInt32BE(0x80001000, 8);
+  const code = [0x3c08a440];
+  const write = (off, val) => code.push(0x3c090000 | (val >>> 16), 0x35290000 | (val & 65535), 0xad090000 | off);
+  for (const [off, val] of [[0, 0x303], [4, 0x4000], [8, 16], [12, 0x3ff], [28, 1023],
+    [36, 16], [40, 32], [48, 1024], [52, 1024], [24, 63]]) write(off, val);
+  // Enable CU1/FR=1, run a tight KSEG0 loop; once iteration counter s2 hits 32_768 (~frame 8,
+  // after initial non-TLB JIT attaches at frame 5), install one valid TLBWI mapping.
+  code.push(0x3c082400, 0x40886000, 0x3c108002, 0x34120000, 0x34148000); // s2=0, s4=0x8000
+  const loopHead = code.length;
+  code.push(
+    0x26310001, // ADDIU s1, s1, 1
+    0x26520001, // ADDIU s2, s2, 1
+    0xae110000, // SW s1, 0(s0)
+    0x1654000a, // BNE s2, s4, skip_tlb (10 instrs ahead)
+    0x00000000, // NOP
+    0x40800000, // MTC0 zero, Index (0)
+    0x40802800, // MTC0 zero, PageMask (5)
+    0x3c0b0010, // LUI t3, 0x0010
+    0x408b5000, // MTC0 t3, EntryHi (10)
+    0x340c0817, // ORI t4, zero, 0x0817 (PFN 0x20, D=1, V=1, G=1)
+    0x408c1000, // MTC0 t4, EntryLo0 (2)
+    0x40801800, // MTC0 zero, EntryLo1 (3)
+    0x42000002, // TLBWI
+    0x8d6d0000, // LW t5, 0(t3) — touch mapped KUSEG 0x00100000 so `has_active_mappings()` becomes true
+    0x00000000, // NOP
+    0x10000000 | ((loopHead - (code.length + 15) - 1) & 65535), // BEQ r0, r0, loopHead
+    0x26310003, // ADDIU s1, s1, 3
+  );
+  code.forEach((w, i) => rom.writeUInt32BE(w >>> 0, 4096 + 4 * i));
+
+  const buf = core.oc_checkpoint_alloc_sized(rom.length);
+  new Uint8Array(core.memory.buffer, buf, rom.length).set(rom);
+  const fast = core.oc_load_cart(buf, rom.length, 4);
+  const slow = core.oc_load_cart(buf, rom.length, 4);
+  core.oc_checkpoint_free_sized(buf, rom.length);
+  const table = core.__indirect_function_table;
+  const modules = new Map();
+  let stepsBeforeTlb = 0;
+  let stepsAtFrame16 = 0;
+  try {
+    for (let f = 0; f < 24; f++) {
+      const h = core.oc_cpu_jit_pending_hash(fast);
+      if (h !== 0n) {
+        if (!modules.has(h)) {
+          const n = core.oc_cpu_jit_emit(fast);
+          assert(n > 0);
+          const ptr = core.oc_cpu_jit_buf_ptr(fast);
+          const mod = new WebAssembly.Module(new Uint8Array(core.memory.buffer, ptr, n));
+          const inst = new WebAssembly.Instance(mod, { e: {
+            m: core.memory, f: core.oc_cpu_jit_fpu, d: core.oc_cpu_jit_muldiv,
+            s: core.oc_cpu_jit_store_slow, x: core.oc_cpu_jit_misc, r: core.oc_cpu_jit_rsp_refill,
+          } });
+          const idx = table.grow(1);
+          table.set(idx, inst.exports.run);
+          modules.set(h, idx);
+        }
+        assert(core.oc_cpu_jit_attach(fast, modules.get(h)));
+      }
+      assert.equal(core.oc_step_frame(fast, 0, 500_000), core.oc_step_frame(slow, 0, 500_000));
+      assert.equal(core.oc_sync_digest(fast), core.oc_sync_digest(slow), `late-TLB frame ${f}`);
+      if (f === 6) stepsBeforeTlb = Number(core.oc_cpu_jit_diag(fast, 2));
+      if (f === 16) stepsAtFrame16 = Number(core.oc_cpu_jit_diag(fast, 2));
+    }
+    const finalSteps = Number(core.oc_cpu_jit_diag(fast, 2));
+    assert(stepsBeforeTlb > 0, 'must execute non-TLB JIT before TLB activation');
+    assert(modules.size >= 2, `expected TLB-aware reprofile module (got ${modules.size})`);
+    assert(finalSteps > stepsAtFrame16 + 50_000, `expected JIT execution to resume after late TLB (${stepsAtFrame16} -> ${finalSteps})`);
+  } finally {
+    core.oc_free(fast);
+    core.oc_free(slow);
+  }
+}
+
+runRspDmaSoftCapBoundary(core);
+runLateTlbReprofile(core);
+console.log('review regression checks (RSP DMA soft-cap boundary, late-TLB reprofile) passed');

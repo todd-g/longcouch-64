@@ -4122,10 +4122,12 @@ export function createWebGl2RdpRenderer(
             ? ((usageFlags & 1) !== 0 ? 1 << t0 : 0) | ((usageFlags & 2) !== 0 ? 1 << ((t0 + 1) & 7) : 0)
             : 1 << t0;
     if (curTmemRow >= 0 && curTmemRowValidMask === -1) {
-      const fastSingleTile = (neededMask & (neededMask - 1)) === 0 ? singleTileRow[t0] : -1;
+      const singleTile =
+        neededMask !== 0 && (neededMask & (neededMask - 1)) === 0 ? 31 - Math.clz32(neededMask) : -1;
+      const fastSingleTile = singleTile >= 0 ? singleTileRow[singleTile] : -1;
       if (fastSingleTile >= 0) return fastSingleTile;
       if (curTileSetRow >= 0 && (curTileSetValidMask & neededMask) === neededMask) {
-        if ((neededMask & (neededMask - 1)) === 0) singleTileRow[t0] = curTileSetRow;
+        if (singleTile >= 0) singleTileRow[singleTile] = curTileSetRow;
         return curTileSetRow;
       }
     }

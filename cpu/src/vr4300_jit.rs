@@ -31,8 +31,6 @@ pub const MAX_JIT_PAGES: usize = 64;
 
 /// Maximum hot basic blocks compiled into one L1i-resident Wasm module (`<= 256` blocks;
 /// `<= 128` emits a single dispatch function, `129..=256` uses 2 chunks + trampoline).
-/// Maximum hot basic blocks compiled into one L1i-resident Wasm module (`<= 256` blocks;
-/// `<= 128` emits a single dispatch function, `129..=256` uses 2 chunks + trampoline).
 const MAX_JIT_BLOCKS: usize = 256;
 
 /// Number of basic blocks per Wasm chunk function (`2^CHUNK_SHIFT` = 128 blocks -> single function).
@@ -305,6 +303,7 @@ fn merge_surviving_plan(plan: &mut PendingPlan, prev: &PendingPlan) {
         added = true;
     }
     if added {
+        plan.has_tlb |= plan.pages.iter().any(|p| p.is_kuseg);
         shell_sort_by(&mut plan.blocks, |a, b| a.start_vpc < b.start_vpc);
         plan.blocks.dedup_by_key(|b| b.start_vpc);
         plan.block_vpcs = plan.blocks.iter().map(|b| b.start_vpc).collect();
@@ -394,11 +393,11 @@ pub struct Vr4300Jit {
     pub rsp_cache_ptr: usize,
     pub rsp_rem_cap: u32,
     pub wasm_done: u32,
-    pub rsp_debt: u32,
     pub wasm_committed: u32,
     pub rsp_chunk_rem: u32,
     pub bridge_done: u32,
     pub bridge_mask: u64,
+    tlb_reprofile_tried: bool,
     /// Direct-mapped virtual-PC lookup table + inline KUSEG data-TLB cache block.
     pub lut: Box<JitLutBlock>,
     pub buf: Vec<u8>,
@@ -477,11 +476,11 @@ impl Vr4300Jit {
             rsp_cache_ptr: 0,
             rsp_rem_cap: 0,
             wasm_done: 0,
-            rsp_debt: 0,
             wasm_committed: 0,
             rsp_chunk_rem: 0,
             bridge_done: 0,
             bridge_mask: 0,
+            tlb_reprofile_tried: false,
             lut: JitLutBlock::new_boxed(),
             buf: Vec::new(),
             hits: 0,
@@ -1156,6 +1155,24 @@ impl Vr4300Jit {
         if !self.collecting && self.pending_hash == 0 && self.fn_idx != 0 {
             self.frames_since_reprofile = self.frames_since_reprofile.saturating_add(1);
             if self.reprofile_attempts < MAX_REPROFILE_ATTEMPTS {
+                // Late TLB activation: a module compiled without TLB guards cannot execute once
+                // TLB mappings appear (and `can_enter_cpu_jit` skips `lookup_vpc`, so miss-based
+                // detection would never fire). Trigger a TLB-aware re-profile immediately once,
+                // then gate retries on the existing reprofile cooldown.
+                if self.tlb_seen
+                    && !self.active_has_tlb
+                    && (!self.tlb_reprofile_tried
+                        || self.frames_since_reprofile >= self.reprofile_cooldown)
+                {
+                    self.tlb_reprofile_tried = true;
+                    self.win_misses = 0;
+                    self.win_hits_base = self.hits;
+                    self.win_steps_base = self.jit_steps;
+                    self.frames_since_reprofile = 0;
+                    self.reprofile_attempts = self.reprofile_attempts.saturating_add(1);
+                    self.reset_profiler_with(REPROFILE_FRAMES);
+                    return self.collecting;
+                }
                 if self.hits == 0
                     && self.frames_since_reprofile >= 4
                     && self.win_misses >= 8_000
@@ -1346,6 +1363,12 @@ impl Vr4300Jit {
         // so flat RSP-bound 3D profiles never churn Wasm compilation or watch transient overlays.
         if self.fn_idx != 0 {
             let already_covered = self.last_plan.as_ref().is_some_and(|(cur, _)| {
+                if cur.has_tlb != plan.has_tlb
+                    || cur.has_rdp_guard != plan.has_rdp_guard
+                    || cur.fpu_fr != plan.fpu_fr
+                {
+                    return false;
+                }
                 let mut shared = 0usize;
                 let mut i = 0usize;
                 let mut j = 0usize;
@@ -1504,11 +1527,17 @@ pub(crate) fn attach(
             self.lut.data_tlb_cache.fill(0xFFFF_FFFFu64);
             self.lut.data_tlb_count = 0;
         }
+        let any_kuseg = plan.pages.iter().any(|p| p.is_kuseg);
+        debug_assert!(
+            plan.has_tlb || !any_kuseg,
+            "VR4300 JIT plan has KUSEG pages without has_tlb"
+        );
         self.active_pages = plan.pages;
         self.active_blocks = blocks.len() as u32;
         self.active_fpu_fr = plan.fpu_fr;
         self.active_has_rdp_guard = plan.has_rdp_guard;
-        self.active_has_tlb = plan.has_tlb;
+        self.active_has_tlb = plan.has_tlb || any_kuseg;
+        self.tlb_reprofile_tried = false;
         self.active_prefer_idle = plan.prefer_idle;
         self.active_hash = saved_hash;
         self.pending_hash = 0;
@@ -10833,6 +10862,48 @@ mod tests {
         merge_surviving_plan(&mut plan_b, &plan_a);
         assert_eq!(plan_b.pages.len(), 2);
         assert_eq!(plan_b.block_vpcs, vec![0xFFFF_FFFF_8000_0000, 0xFFFF_FFFF_8000_1000]);
+
+        // Regression (P0-2): merging a surviving KUSEG page into a KSEG0-only plan MUST set
+        // `has_tlb = true` so the re-emitted module never executes unmapped KUSEG code.
+        let plan_kuseg = plan_for_test(
+            &ram,
+            true,
+            false,
+            !0x1FFF,
+            vec![JitPageMeta { vpage: 0x0000_0000_0010_0000, ppage: 0, is_kuseg: true }],
+            vec![0x0000_0000_0010_0000],
+        );
+        let mut plan_kseg_only = plan_for_test(
+            &ram,
+            true,
+            false,
+            !0x1FFF,
+            vec![JitPageMeta { vpage: 0xFFFF_FFFF_8000_1000, ppage: 4096, is_kuseg: false }],
+            vec![0xFFFF_FFFF_8000_1000],
+        );
+        assert!(!plan_kseg_only.has_tlb);
+        merge_surviving_plan(&mut plan_kseg_only, &plan_kuseg);
+        assert!(plan_kseg_only.has_tlb, "merged KUSEG page must propagate has_tlb");
+        assert!(plan_kseg_only.pages.iter().any(|p| p.is_kuseg));
+
+        // Regression (P1-1): late TLB activation on an attached non-TLB module must trigger
+        // re-profiling immediately once, then respect cooldown on subsequent frames.
+        {
+            let mut tlb_jit = Vr4300Jit::new();
+            let d = crate::pages::DirtyPages::new(ram.len());
+            let mut ic = crate::pages::ICache::new();
+            tlb_jit.pending_hash = hash_plan(&ram, &plan_a);
+            tlb_jit.pending_plan = Some(plan_a.clone());
+            assert!(tlb_jit.attach(2, &ram, &d, &mut ic));
+            assert!(!tlb_jit.active_has_tlb);
+            assert!(!tlb_jit.on_frame_begin(&ram, true, false));
+            tlb_jit.tlb_seen = true;
+            assert!(
+                tlb_jit.on_frame_begin(&ram, true, false),
+                "late TLB activation must immediately start re-profiling"
+            );
+            assert!(tlb_jit.collecting);
+        }
 
         // Verify direct_entry gating in lookup_vpc + deterministic miss accumulation + boot grace.
         let mut jit = Vr4300Jit::new();

@@ -2486,5 +2486,58 @@ test('WebGL2 TMEM chunk interning and multi-tile compare detect exact single-bit
   assert.equal(mtTileRow(3), mtTileRow(0), 'reverting 2-cycle T0+T1 descriptors must reuse original multi-tile row');
   assert.notEqual(mtTileRow(5), mtTileRow(4), '8-tile LOD tile-7 mutation must allocate a distinct full-set row');
   assert.equal(mtTileRow(6), mtTileRow(4), 'reverting 8-tile LOD tile-7 descriptor must reuse original full-set row');
+
+  // 4) Regression (P1-2): 2-cycle TEXEL1-only draws require `(t0 + 1) & 7`, NOT `t0`.
+  //    Verify both ordering directions and tile 7 wrapping to tile 0 never poison `singleTileRow`.
+  mock.clearOps();
+  // Pure 1-cycle TEXEL0 (no LOD_FRACTION: ac1=7, aa1=7, ab1=7, ad1=7, b1=15, c1=31, d1=7, a1=1).
+  const comb1cT0 =
+    (BigInt((((15 << 20) | (31 << 15) | (7 << 12) | (7 << 9) | (1 << 5) | 31) >>> 0)) << 32n) |
+    BigInt((((15 << 28) | (15 << 24) | (7 << 21) | (7 << 18) | (7 << 15) | (7 << 12) | (7 << 9) | (7 << 6) | (7 << 3) | 7) >>> 0));
+  // Pure 2-cycle TEXEL1-only (cycle 0 samples TEXEL1 in d0=2/ad0=2; cycle 1 passes COMBINED, ac0=ac1=7 so no LOD).
+  const comb2cTexel1Only =
+    (BigInt((((15 << 20) | (31 << 15) | (7 << 12) | (7 << 9) | (15 << 5) | 31) >>> 0)) << 32n) |
+    BigInt((((15 << 28) | (15 << 24) | (7 << 21) | (7 << 18) | (2 << 15) | (7 << 12) | (2 << 9) | (0 << 6) | (7 << 3) | 0) >>> 0));
+  const om1c = BigInt(((0x2f << 24) | (0 << 20)) >>> 0) << 32n;
+  const setComb = (c: bigint): bigint => ((0x3cn << 56n) | (c & 0x00ff_ffff_ffff_ffffn));
+  const triTile = (tile: number): bigint[] => {
+    const w = nonShadedTriangleWords(10, 30, 10, 30);
+    w[0] = (w[0] & ~(7n << 48n)) | (BigInt(tile & 7) << 48n);
+    return w;
+  };
+  const texel1Words: bigint[] = [
+    ...pktInitState({ cycleMode: 0, combine: comb1cT0, includeTmem: true }),
+    setTile(0, 4, 0, 4, 4),
+    setTileSize(0, 0, 0, 15 << 2, 15 << 2),
+    setTile(1, 8, 16, 4, 4),
+    setTileSize(1, 0, 0, 31 << 2, 31 << 2),
+    setTile(7, 12, 32, 4, 4),
+    setTileSize(7, 0, 0, 23 << 2, 23 << 2),
+    // Sequence A: 1-cycle tile 1 -> 2-cycle TEXEL1 base 0 (needs tile 1) -> 1-cycle tile 0 (needs tile 0!)
+    om1c,
+    setComb(comb1cT0),
+    ...triTile(1),
+    om2c,
+    setComb(comb2cTexel1Only),
+    ...triTile(0),
+    om1c,
+    setComb(comb1cT0),
+    ...triTile(0),
+    // Sequence B (tile 7 wrapping to 0): 2-cycle TEXEL1 base 7 (needs tile 0) -> 1-cycle tile 7 (needs tile 7!)
+    om2c,
+    setComb(comb2cTexel1Only),
+    ...triTile(7),
+    om1c,
+    setComb(comb1cT0),
+    ...triTile(7),
+  ];
+  r.executeBatch(makePacket(texel1Words), 0x300000, 0, false, 320, 240);
+  r.flush!();
+  const pT1 = mock.primUploads[0].data;
+  const t1Row = (i: number) => pT1[i * 60 + 10];
+  assert.equal(t1Row(1), t1Row(0), '2-cycle TEXEL1 base 0 must reuse tile 1 row');
+  assert.notEqual(t1Row(2), t1Row(0), '1-cycle tile 0 after 2-cycle TEXEL1 base 0 must NOT reuse tile 1 row');
+  assert.equal(t1Row(3), t1Row(2), '2-cycle TEXEL1 base 7 wraps to tile 0 and must reuse tile 0 row');
+  assert.notEqual(t1Row(4), t1Row(2), '1-cycle tile 7 after 2-cycle TEXEL1 base 7 must NOT reuse tile 0 row');
   r.close();
 });

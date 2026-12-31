@@ -2287,7 +2287,11 @@ impl Machine {
                 self.safe_burst_steps(budget - self.par_frame.calls)
             };
             if max_burst > 0 {
-                if self.cpu_jit_collecting && self.cartridge.is_some() && self.cpu_jit.is_initial_profile() {
+                if self.cpu_jit_collecting
+                    && self.cartridge.is_some()
+                    && (self.cpu_jit.is_initial_profile()
+                        || (self.cpu_jit.tlb_seen && !self.cpu_jit.active_has_tlb))
+                {
                     max_burst = max_burst.min(64);
                 }
                 #[cfg(target_arch = "wasm32")]
@@ -3491,7 +3495,11 @@ impl Machine {
         let init_status = self.system.as_ref().map_or(0, |s| s.status);
         let cu1_init = (init_status & cop0::CU1 != 0) || (init_status == cop0::STATUS_RESET);
         let fpu_fr = (init_status & cop0::FR != 0) || (init_status == cop0::STATUS_RESET);
-        if !cu1_init || self.cpu_jit.active_fpu_fr != fpu_fr {
+        if !cu1_init
+            || self.cpu_jit.active_fpu_fr != fpu_fr
+            || (!self.cpu_jit.active_has_tlb
+                && self.cartridge.as_deref().is_some_and(|c| c.tlb.has_active_mappings()))
+        {
             return (0, self.cpu.pc);
         }
         if !self.cpu_jit.check_pages_clean(&self.dirty) {
@@ -3928,7 +3936,11 @@ impl Machine {
                 self.safe_burst_steps(budget - calls)
             };
             if max_burst > 0 {
-                if self.cpu_jit_collecting && self.cartridge.is_some() && self.cpu_jit.is_initial_profile() {
+                if self.cpu_jit_collecting
+                    && self.cartridge.is_some()
+                    && (self.cpu_jit.is_initial_profile()
+                        || (self.cpu_jit.tlb_seen && !self.cpu_jit.active_has_tlb))
+                {
                     max_burst = max_burst.min(64);
                 }
                 #[cfg(target_arch = "wasm32")]
@@ -4558,7 +4570,9 @@ impl Machine {
         let can_enter_jit = self.cpu_jit_active
             && cu1_init
             && self.cpu_jit.active_fpu_fr == fpu_fr
-            && (!(RDP_GUARD && rdp_active) || self.cpu_jit.active_has_rdp_guard);
+            && (!(RDP_GUARD && rdp_active) || self.cpu_jit.active_has_rdp_guard)
+            && (self.cpu_jit.active_has_tlb
+                || !cart_ref.as_deref().is_some_and(|c| c.tlb.has_active_mappings()));
         let max_steps = max_steps.min(u32::MAX as u64 - 1) as u32;
         if (TLB || RSP_CHUNKED) && cart_ref.is_none() {
             return (0, pc, None);

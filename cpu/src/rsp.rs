@@ -2629,33 +2629,68 @@ pub struct Rsp {
 
 impl PartialEq for Rsp {
     fn eq(&self, other: &Self) -> bool {
-        self.pc == other.pc
-            && self.next_pc == other.next_pc
-            && self.status == other.status
-            && self.semaphore == other.semaphore
-            && self.vco == other.vco
-            && self.vcc == other.vcc
-            && self.vce == other.vce
-            && self.mem_addr == other.mem_addr
-            && self.dram_addr == other.dram_addr
-            && self.dma_len == other.dma_len
-            && self.dma_dir == other.dma_dir
-            && self.dma_remaining == other.dma_remaining
-            && self.latch_mem_addr == other.latch_mem_addr
-            && self.latch_dram_addr == other.latch_dram_addr
-            && self.pending_mem_addr == other.pending_mem_addr
-            && self.pending_dram_addr == other.pending_dram_addr
-            && self.pending_len == other.pending_len
-            && self.pending_dir == other.pending_dir
-            && self.div_in == other.div_in
-            && self.div_out == other.div_out
-            && self.div_dp == other.div_dp
-            && self.gpr == other.gpr
-            && self.acc_hi_md == other.acc_hi_md
-            && self.acc_lo == other.acc_lo
-            && self.vpr == other.vpr
-            && self.dmem == other.dmem
-            && self.imem == other.imem
+        let Self {
+            pc,
+            next_pc,
+            status,
+            semaphore,
+            vco,
+            vcc,
+            vce,
+            mem_addr,
+            dram_addr,
+            dma_len,
+            dma_dir,
+            dma_remaining,
+            latch_mem_addr,
+            latch_dram_addr,
+            pending_mem_addr,
+            pending_dram_addr,
+            pending_len,
+            pending_dir,
+            div_in,
+            div_out,
+            div_dp,
+            gpr,
+            acc_hi_md,
+            acc_lo,
+            vpr,
+            dmem,
+            imem,
+            // Transient host-only caches and RSP-ahead pacing state; never serialized or compared.
+            imem_cache: _,
+            dpc_regs: _,
+            pace_guards: _,
+            pace_guard_n: _,
+            burst_ahead: _,
+        } = self;
+        *pc == other.pc
+            && *next_pc == other.next_pc
+            && *status == other.status
+            && *semaphore == other.semaphore
+            && *vco == other.vco
+            && *vcc == other.vcc
+            && *vce == other.vce
+            && *mem_addr == other.mem_addr
+            && *dram_addr == other.dram_addr
+            && *dma_len == other.dma_len
+            && *dma_dir == other.dma_dir
+            && *dma_remaining == other.dma_remaining
+            && *latch_mem_addr == other.latch_mem_addr
+            && *latch_dram_addr == other.latch_dram_addr
+            && *pending_mem_addr == other.pending_mem_addr
+            && *pending_dram_addr == other.pending_dram_addr
+            && *pending_len == other.pending_len
+            && *pending_dir == other.pending_dir
+            && *div_in == other.div_in
+            && *div_out == other.div_out
+            && *div_dp == other.div_dp
+            && *gpr == other.gpr
+            && *acc_hi_md == other.acc_hi_md
+            && *acc_lo == other.acc_lo
+            && *vpr == other.vpr
+            && *dmem == other.dmem
+            && *imem == other.imem
     }
 }
 impl Eq for Rsp {}
@@ -3681,16 +3716,6 @@ impl Rsp {
         Ok(out)
     }
 
-    /// Zero-`sret`, zero-`CartDpc` fast path for the two dominant non-quiet RSP ticks inside
-    /// `ram_burst` and `fold_trivial_spin`:
-    /// - `MTC0 c2/c3` (`SP_RD_LEN`/`SP_WR_LEN`) starting or queuing a single-row DMA -> executes
-    ///   the `MTC0` tick and returns `1`.
-    /// - `dma_remaining == 1` completing a single-row non-wrapping DMEM DMA on a guaranteed-quiet
-    ///   instruction (`safe_steps_from > 0`) -> completes ONLY the DMA (leaving the quiet RSP
-    ///   instruction to coalesce into the next RSP JIT chunk so the RSP stays on its JIT block
-    ///   leader instead of stepping 1 tick off-leader!) and returns `2` (`ToRsp`) or `3` (`ToDram`,
-    ///   after marking `dirty`).
-    /// Returns `0` (leaving all state untouched) to fall back to `Cartridge::tick_rsp_only`.
     /// Shared Class B check: if `dma_remaining == 1` is a single-row non-wrapping DMEM `ToRsp`
     /// landing on a quiet instruction with in-bounds RDRAM source, returns `Some((off, dram, len))`.
     #[inline(never)]
@@ -4628,8 +4653,29 @@ impl Rsp {
         let mut ticks = 0u32;
         let mut landings = 0u32;
         while ticks < max {
+            let mut landed_this_iter = false;
             // Step 1: Class B guarded landing when `dma_remaining == 1`.
             if self.dma_remaining == 1 {
+                // If a soft-cap stop would immediately decline the JIT block at `self.pc`,
+                // stop BEFORE landing the DMA so the landing and its paired instruction remain
+                // strictly atomic (never committing a DMA one tick early).
+                #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+                if !exact_cap && ticks >= 32 {
+                    let jit_fn_idx = cache.jit_fn.load(std::sync::atomic::Ordering::Relaxed);
+                    if jit_fn_idx != 0 {
+                        let pc_i = (self.pc as usize >> 2) & 1023;
+                        let next_i = (self.next_pc as usize >> 2) & 1023;
+                        if next_i == ((pc_i + 1) & 1023)
+                            && u32::from(cache.jit_blen[pc_i]) > max - ticks
+                        {
+                            return AheadRun {
+                                ticks,
+                                landings,
+                                stop: AheadStop::Cap,
+                            };
+                        }
+                    }
+                }
                 let Some((off, dram, len)) = self.class_b_params(ram.len(), cache) else {
                     return AheadRun {
                         ticks,
@@ -4673,7 +4719,9 @@ impl Rsp {
                     self.pace_guard_n = (cur_n + 1) as u8;
                 }
                 landings += 1;
-                // The landing tick's own quiet instruction executes immediately in Step 2.
+                landed_this_iter = true;
+                // The landing tick's own quiet instruction MUST execute immediately in Step 2;
+                // no soft-cap exit may return with `n == 0` while `landed_this_iter` is true.
             }
 
             // Step 2: Quiet stretch up to remaining budget or `dma_remaining - 1`.
@@ -4696,7 +4744,7 @@ impl Rsp {
                         if bl <= q {
                             let new_rem = self.run_jit_inner(jit_fn_idx, q, cache);
                             n = q - new_rem;
-                        } else if !exact_cap && q == rem && ticks >= 32 {
+                        } else if !landed_this_iter && !exact_cap && q == rem && ticks >= 32 {
                             return AheadRun {
                                 ticks,
                                 landings,
@@ -4706,7 +4754,7 @@ impl Rsp {
                     }
                 }
                 if n == 0 {
-                    let soft_stop = !exact_cap && q == rem && ticks >= 32;
+                    let soft_stop = !landed_this_iter && !exact_cap && q == rem && ticks >= 32;
                     n = self.step_fast_to_jit(cache, q, true, soft_stop);
                     if n < q {
                         let tail = q - n;
@@ -4718,7 +4766,11 @@ impl Rsp {
                                 if bl <= tail {
                                     let new_rem = self.run_jit_inner(jit_fn_idx, tail, cache);
                                     n += tail - new_rem;
-                                } else if !exact_cap && q == rem && ticks + n >= 32 {
+                                } else if (!landed_this_iter || n > 0)
+                                    && !exact_cap
+                                    && q == rem
+                                    && ticks + n >= 32
+                                {
                                     if n > 0 {
                                         self.advance_dma_countdown(n);
                                         ticks += n;
@@ -4740,7 +4792,8 @@ impl Rsp {
                     let pc_i = (self.pc as usize >> 2) & 1023;
                     let next_i = (self.next_pc as usize >> 2) & 1023;
                     let tail = q - n;
-                    if !exact_cap
+                    if (!landed_this_iter || n > 0)
+                        && !exact_cap
                         && q == rem
                         && ticks + n >= 32
                         && next_i == ((pc_i + 1) & 1023)
@@ -4763,6 +4816,7 @@ impl Rsp {
                     n += self.run_quiet_core(u64::from(q - n), cache, true, false) as u32;
                 }
             }
+            debug_assert!(!landed_this_iter || n > 0, "Class B DMA landing must charge at least 1 tick");
             if n > 0 {
                 self.advance_dma_countdown(n);
                 ticks += n;
