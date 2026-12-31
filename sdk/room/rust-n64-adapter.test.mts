@@ -1754,3 +1754,76 @@ test('double close is idempotent, post-close APIs reject cleanly, and importChec
     halted.close();
   }
 });
+
+test('silent AI DMA returns audio: null without PCM allocation and steady-state frames reuse MachinePicture', async () => {
+  // Synthetic cartridge that DMAs 8 all-zero stereo frames (silent AI DMA) on frame 0.
+  const rom = new Uint8Array(0x1000 + (1 << 20));
+  const dv = new DataView(rom.buffer);
+  dv.setUint32(0, 0x80371240, false);
+  dv.setUint32(8, 0x80001000, false);
+
+  const code: number[] = [];
+  const lui = (rt: number, imm: number) => code.push(((15 << 26) | (rt << 16) | (imm & 0xffff)) >>> 0);
+  const ori = (rt: number, rs: number, imm: number) =>
+    code.push(((13 << 26) | (rs << 21) | (rt << 16) | (imm & 0xffff)) >>> 0);
+  const sw = (rt: number, off: number, base: number) =>
+    code.push(((43 << 26) | (base << 21) | (rt << 16) | (off & 0xffff)) >>> 0);
+  const j = (addr: number) => code.push(((2 << 26) | ((addr >>> 2) & 0x03ffffff)) >>> 0);
+
+  const [vi, ai, tmp] = [8, 9, 10];
+  lui(vi, 0xa440);
+  for (const [off, val] of [
+    [0x00, 0x303],
+    [0x04, 0x00004000],
+    [0x08, 16],
+    [0x0c, 0x3ff],
+    [0x1c, 31],
+    [0x24, 16],
+    [0x28, 32],
+    [0x30, 0x400],
+    [0x34, 0x400],
+    [0x18, 35],
+  ]) {
+    lui(tmp, val >>> 16);
+    ori(tmp, tmp, val & 0xffff);
+    sw(tmp, off, vi);
+  }
+  lui(ai, 0xa450);
+  ori(tmp, 0, 1);
+  sw(tmp, 0x08, ai);
+  ori(tmp, 0, 20);
+  sw(tmp, 0x10, ai);
+  ori(tmp, 0, 15);
+  sw(tmp, 0x14, ai);
+  ori(tmp, 0, 0x2000);
+  sw(tmp, 0x00, ai);
+  ori(tmp, 0, 32);
+  sw(tmp, 0x04, ai); // 8 silent (all-zero) stereo frames at 0x2000
+  const loopAddr = 0x80001000 + code.length * 4;
+  j(loopAddr);
+  code.push(0);
+  for (let i = 0; i < code.length; i++) dv.setUint32(0x1000 + i * 4, code[i]!, false);
+
+  const machine = await openRustN64Machine({
+    wasm: wasmBytes,
+    rom,
+    format: 'cartridge',
+    ramMiB: 4,
+    gameId: 'silent-ai-test',
+    contentId: 'silent-ai-v1',
+    activeSlots: [0],
+    localSlot: 0,
+    delay: 0,
+    rdpWorkers: 0,
+  });
+  try {
+    const f1 = machine.step({ pads: { 0: ZERO_INPUT } });
+    assert.equal(f1.audio, null, 'all-zero silent AI DMA should return audio: null');
+    assert.ok(f1.picture);
+    const f2 = machine.step({ pads: { 0: ZERO_INPUT } });
+    assert.equal(f2.audio, null);
+    assert.equal(f2.picture, f1.picture, 'steady-state frame with unchanged dimensions should reuse MachinePicture');
+  } finally {
+    machine.close();
+  }
+});

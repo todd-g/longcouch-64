@@ -1,10 +1,14 @@
-import { openRustN64Machine, padInputToN64Word } from '@longcouch/n64';
+import { createWebGl2RdpRenderer, openRustN64Machine, padInputToN64Word } from '@longcouch/n64';
 import { controllerLayout, gate, playerPad } from './controls.mjs';
 
 const $ = id => document.getElementById(id);
 const bytes = text => Uint8Array.from(atob(text), c => c.charCodeAt(0));
+const gpuParam = new URLSearchParams(location.search).get('gpu');
+let wantGpu = gpuParam === '1' || gpuParam === 'true' || gpuParam === 'webgl2';
 let wasm;
-const canvas = document.querySelector('canvas');
+let canvas = document.querySelector('canvas');
+let canvasKind = null;
+let gpuRenderer = null;
 let machine, current, paused = false, busy = false, audio, nextSound = 0, last = 0, debt = 0;
 const keys = new Set(), touches = new Map(), taps = new Set();
 const stick = $('stick'), cap = $('cap');
@@ -72,34 +76,142 @@ function play(chunk) {
   source.start(start);
   nextSound = start + buffer.duration;
 }
-async function load(file) {
+function makeCanvas() {
+  const next = document.createElement('canvas');
+  next.width = 160;
+  next.height = 120;
+  next.setAttribute('aria-label', canvas.getAttribute('aria-label') || 'Emulator video');
+  return next;
+}
+function syncRendererUi() {
+  const active = Boolean(gpuRenderer);
+  $('renderer').textContent = active ? 'WebGL2 2x' : 'Software';
+  $('renderer').setAttribute('aria-pressed', String(active));
+}
+async function fallbackToSoftware(reason) {
+  if (!machine || !gpuRenderer || busy) return;
+  wantGpu = false;
+  busy = true;
+  $('load').disabled = $('change').disabled = $('renderer').disabled = true;
+  const wasPaused = paused;
+  const savedFrame = machine.frame;
+  let cp = null;
+  try { cp = machine.exportCheckpointBytes(); } catch {}
+  try {
+    machine.close();
+    machine = null;
+    const prevCanvas = canvas;
+    const nextCanvas = makeCanvas();
+    prevCanvas.replaceWith(nextCanvas);
+    canvas = nextCanvas;
+    gpuRenderer.close({ loseContext: true });
+    gpuRenderer = null;
+    canvasKind = '2d';
+    const next = await openRustN64Machine({
+      wasm, rom: current.data, format: 'cartridge', ramMiB: 8,
+      activeSlots: [0], delay: 0, rdpWorkers: 0, stepBudget: 48000000, hashInterval: 60,
+      gameId: 'local', contentId: current.name, canvas,
+    });
+    if (cp) next.importCheckpointBytes(cp, savedFrame);
+    machine = next;
+    syncRendererUi();
+    $('announcement').textContent = reason;
+    pause(wasPaused || document.hidden);
+  } catch (e) {
+    pause(true);
+    error(e);
+  } finally {
+    busy = false;
+    $('load').disabled = $('change').disabled = $('renderer').disabled = false;
+  }
+}
+async function load(file, { preserveState = false } = {}) {
   if (busy) return;
   busy = true;
   $('error').hidden = true;
-  $('load').disabled = $('change').disabled = true;
+  $('load').disabled = $('change').disabled = $('renderer').disabled = true;
   $('status').textContent = 'Loading…';
+  const wasPaused = paused;
+  let nextGpu = null;
+  let swappedCanvas = false;
+  const prevCanvas = canvas;
+  const prevKind = canvasKind;
   try {
     const image = file ? await cartridge(file) : current;
     wasm ??= await WebAssembly.compile(bytes(CORE_BYTES));
+    const savedFrame = preserveState && machine ? machine.frame : 0;
+    const savedCp = preserveState && machine ? machine.exportCheckpointBytes() : null;
+    let targetCanvas = canvas;
+    let targetKind = '2d';
+    if (wantGpu) {
+      if (canvasKind !== null) {
+        targetCanvas = makeCanvas();
+        prevCanvas.replaceWith(targetCanvas);
+        canvas = targetCanvas;
+        swappedCanvas = true;
+      }
+      nextGpu = createWebGl2RdpRenderer(targetCanvas, { qualityTier: 0 });
+      if (nextGpu) {
+        targetKind = 'webgl2';
+      } else {
+        // Graceful fallback to Software RDP if WebGL2 is unavailable or shader init failed.
+        wantGpu = false;
+        const swCanvas = makeCanvas();
+        targetCanvas.replaceWith(swCanvas);
+        targetCanvas = swCanvas;
+        canvas = swCanvas;
+        swappedCanvas = true;
+        targetKind = '2d';
+        $('announcement').textContent = 'WebGL2 unavailable · Using Software RDP';
+      }
+    } else if (canvasKind === 'webgl2') {
+      targetCanvas = makeCanvas();
+      prevCanvas.replaceWith(targetCanvas);
+      canvas = targetCanvas;
+      swappedCanvas = true;
+      targetKind = '2d';
+    }
     const next = await openRustN64Machine({
       wasm, rom: image.data, format: 'cartridge', ramMiB: 8,
       activeSlots: [0], delay: 0, rdpWorkers: 0, stepBudget: 48000000, hashInterval: 60,
-      gameId: 'local', contentId: image.name, canvas,
+      gameId: 'local', contentId: image.name, canvas: targetCanvas,
+      ...(nextGpu ? { rdpGpuRenderer: nextGpu, rdpQualityTier: 0 } : {}),
     });
+    if (savedCp) next.importCheckpointBytes(savedCp, savedFrame);
+    const oldGpu = gpuRenderer;
     machine?.close();
+    oldGpu?.close({ loseContext: swappedCanvas });
     machine = next;
+    gpuRenderer = nextGpu;
+    canvasKind = targetKind;
     current = image;
-    soundOff();
+    if (nextGpu) {
+      const boundGpu = nextGpu;
+      targetCanvas.addEventListener('webglcontextlost', ev => {
+        ev.preventDefault();
+        if (gpuRenderer === boundGpu) {
+          void fallbackToSoftware('WebGL2 context lost · Switched to Software');
+        }
+      }, { once: true });
+    }
+    syncRendererUi();
+    if (!preserveState) soundOff();
     $('welcome').hidden = true;
     $('change').hidden = $('pad').hidden = document.querySelector('nav').hidden = false;
-    pause(document.hidden);
+    pause(preserveState ? (wasPaused || document.hidden) : document.hidden);
     updateHint();
   } catch (e) {
+    nextGpu?.close({ loseContext: true });
+    if (swappedCanvas && canvas !== prevCanvas) {
+      canvas.replaceWith(prevCanvas);
+      canvas = prevCanvas;
+      canvasKind = prevKind;
+    }
     error(e);
     if (!machine) $('status').textContent = 'Local player';
   } finally {
     busy = false;
-    $('load').disabled = $('change').disabled = false;
+    $('load').disabled = $('change').disabled = $('renderer').disabled = false;
   }
 }
 $('load').onclick = $('change').onclick = () => $('file').click();
@@ -122,6 +234,11 @@ async function cartridge(file) {
 }
 $('pause').onclick = () => pause(!paused);
 $('reset').onclick = () => load();
+$('renderer').onclick = () => {
+  if (!current || busy) return;
+  wantGpu = !gpuRenderer;
+  void load(undefined, { preserveState: true });
+};
 for (const button of document.querySelectorAll('button,summary')) button.addEventListener('click', e => {
   if (e.detail) button.blur();
 });
@@ -232,7 +349,11 @@ function tick(now) {
       }
     } catch (e) { pause(true); error(e); }
   }
-  if (machine && !busy) $('status').textContent = 'Local ROM · ' + (paused ? 'Paused' : 'Frame ' + machine.frame);
+  if (machine && !busy) {
+    $('status').textContent =
+      (gpuRenderer ? 'Local ROM · WebGL2 · ' : 'Local ROM · ') +
+      (paused ? 'Paused' : 'Frame ' + machine.frame);
+  }
   requestAnimationFrame(tick);
 }
 requestAnimationFrame(tick);

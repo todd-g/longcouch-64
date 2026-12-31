@@ -6,7 +6,7 @@ import test from 'node:test';
 import { ZERO_INPUT, type PadInput, type Slot } from '../pad.ts';
 import { cartridgeImage } from '../../sunset/cartridge.mjs';
 import { createWebGl2RdpRenderer, openRustN64Machine } from '../../dist/n64.mjs';
-import { openRustRdpPool } from './rust-rdp-pool.mts';
+import { openRustRdpPool, type ParallelRdpHostExports } from './rust-rdp-pool.mts';
 
 const ROOT = join(import.meta.dirname, '../..');
 const wasmBytes = readFileSync(join(ROOT, 'dist/longcouch_64.wasm'));
@@ -947,4 +947,221 @@ test('openRustRdpPool handles init failures, worker crashes, error propagation, 
     () => pool.stepFrame({} as never, 0, 0, 1000, true),
     /closed/i,
   );
+});
+
+test('openRustRdpPool handles oversized (>2 MiB) single & multi-push SAB command streams and exact 2 MiB boundary cleanly', async () => {
+  const RAM_BYTES = 4 * 1024 * 1024;
+  const FB_W = 64;
+  const FB_ROWS = 32;
+  const FB_PIXELS = FB_W * FB_ROWS;
+  const FB_BYTES = FB_PIXELS * 2;
+  const C_BASE = 0x100000;
+  const CMD_CAP = 2 * 1024 * 1024;
+
+  // Color constants in RGBA5551 (repeated 32-bit fill word)
+  const BLUE = 0x003f;
+  const RED = 0xf801;
+  const GREEN = 0x07c1;
+  const YELLOW = 0xffc1;
+  const CYAN = 0x07ff;
+  const MAGENTA = 0xf83f;
+
+  const setFillColorWord = (c16: number): bigint =>
+    (0x37n << 56n) | BigInt((((c16 & 0xffff) << 16) | (c16 & 0xffff)) >>> 0);
+
+  const makeInitWithColorImage = (fill16: number, includeTmem = false): bigint[] => {
+    const words = pktInit({
+      cycleMode: 3,
+      scXhi: FB_W,
+      scYhi: FB_ROWS,
+      fill: (((fill16 & 0xffff) << 16) | (fill16 & 0xffff)) >>> 0,
+      includeTmem,
+    });
+    // regs[11] = color_image: RGBA5551 (size=2 at bit 51), width-1 at bit 32, dram_addr = C_BASE
+    words[1 + 11] = (0x3fn << 56n) | (2n << 51n) | (BigInt(FB_W - 1) << 32n) | BigInt(C_BASE);
+    return words;
+  };
+
+  // Pad a word stream up to at least `minBytes` using valid 542-word PKT_INIT_STATE(includeTmem=1) packets.
+  const padWordsToBytes = (dst: bigint[], minBytes: number, initBlock: bigint[]): void => {
+    const targetWords = Math.ceil(minBytes / 8);
+    while (dst.length < targetWords) {
+      for (let i = 0; i < initBlock.length; i++) dst.push(initBlock[i]!);
+    }
+  };
+
+  // Build a minimal real WebAssembly.Memory-backed ParallelRdpHostExports harness feeding scripted chunks
+  // into real `longcouch_64.wasm` workers!
+  const makeHostHarness = (chunks: Array<{ kind: 1 | 2; needInitFb: boolean; bytes: Uint8Array }>, opts: {
+    uniformInit?: boolean;
+    fillWord?: number;
+  }) => {
+    const totalQueueBytes = chunks.reduce((a, c) => a + c.bytes.byteLength, 0);
+    const totalMemBytes = RAM_BYTES + FB_PIXELS + totalQueueBytes + 65536;
+    const pages = Math.ceil(totalMemBytes / 65536);
+    const memory = new WebAssembly.Memory({ initial: pages });
+    const memU8 = new Uint8Array(memory.buffer);
+    const hiddenTmpPtr = RAM_BYTES;
+    const queueBasePtr = RAM_BYTES + FB_PIXELS + 4096;
+    const hidden = new Uint8Array(RAM_BYTES >>> 1).fill(3);
+
+    if (opts.uniformInit) {
+      const dv = new DataView(memory.buffer, C_BASE, FB_BYTES);
+      for (let i = 0; i < FB_BYTES; i += 2) dv.setUint16(i, opts.fillWord ?? BLUE, false);
+    } else {
+      // Non-uniform pattern: row y filled with (0x0001 | ((y & 31) << 1))
+      const dv = new DataView(memory.buffer, C_BASE, FB_BYTES);
+      for (let y = 0; y < FB_ROWS; y++) {
+        const px = (0x0001 | ((y & 31) << 1)) & 0xffff;
+        for (let x = 0; x < FB_W; x++) dv.setUint16((y * FB_W + x) * 2, px, false);
+      }
+    }
+
+    let stepIdx = 0;
+    let curChunk: { kind: 1 | 2; needInitFb: boolean; bytes: Uint8Array } | null = null;
+    let curQueueLen = 0;
+    let syncDoneArgs: [number, number, number, number] | null = null;
+
+    const ex: ParallelRdpHostExports = {
+      memory,
+      oc_ram_ptr: () => 0,
+      oc_ram_ptr_mut: () => 0,
+      oc_ram_bytes: () => RAM_BYTES,
+      oc_rdp_parallel_enable: () => 1,
+      oc_rdp_begin_frame: () => 0,
+      oc_rdp_step_chunk: () => {
+        if (stepIdx >= chunks.length) return 0; // CHUNK_DONE
+        curChunk = chunks[stepIdx++]!;
+        memU8.set(curChunk.bytes, queueBasePtr);
+        curQueueLen = curChunk.bytes.byteLength;
+        return curChunk.kind;
+      },
+      oc_rdp_frame_steps: () => 1234n,
+      oc_rdp_queue_ptr: () => queueBasePtr,
+      oc_rdp_queue_len: () => curQueueLen,
+      oc_rdp_queue_clear: () => { curQueueLen = 0; },
+      oc_rdp_batch_meta: (_m, field) => {
+        if (field === 0) return C_BASE;
+        if (field === 1) return 0;
+        if (field === 2) return 0;
+        if (field === 3) return FB_W;
+        if (field === 4) return FB_ROWS;
+        if (field === 5) return curChunk?.needInitFb ? 1 : 0;
+        return 0;
+      },
+      oc_rdp_hidden_tmp_ptr: () => hiddenTmpPtr,
+      oc_rdp_hidden_is_default: () => (opts.uniformInit ? 1 : 0),
+      oc_rdp_ram_is_uniform_u32: () => (opts.uniformInit ? 1 : 0),
+      oc_rdp_copy_hidden_out: (_m, baseWord, count) => {
+        memU8.set(hidden.subarray(baseWord, baseWord + count), hiddenTmpPtr);
+      },
+      oc_rdp_copy_hidden_in: (_m, baseWord, count) => {
+        hidden.set(memU8.subarray(hiddenTmpPtr, hiddenTmpPtr + count), baseWord);
+      },
+      oc_rdp_sync_done: (_m, cLo, cHi, zLo, zHi) => {
+        syncDoneArgs = [cLo, cHi, zLo, zHi];
+      },
+    };
+    const readPixel = (x: number, y: number): number =>
+      new DataView(memory.buffer, C_BASE + (y * FB_W + x) * 2, 2).getUint16(0, false);
+    return { ex, readPixel, getSyncDone: () => syncDoneArgs };
+  };
+
+  const pool = await openRustRdpPool({
+    wasmBytes,
+    ramBytes: RAM_BYTES,
+    workers: 2,
+  });
+  assert.ok(pool);
+
+  try {
+    // 1. Single oversized (>2 MiB) chunk with uniform-fill initial FB:
+    //    - Before 2 MiB boundary: fill rows 0..7 RED
+    //    - After 2 MiB boundary: fill rows 8..15 GREEN, overwrite rows 0..3 YELLOW
+    //    - Untouched rows 16..31 must retain uniform BLUE (tests uniform SAB backfill!)
+    const padInit = makeInitWithColorImage(RED, true);
+    const singleWords: bigint[] = [
+      ...makeInitWithColorImage(RED, true),
+      fillRectWord(0, 0, FB_W - 1, 7),
+    ];
+    padWordsToBytes(singleWords, CMD_CAP + 64 * 1024, padInit);
+    singleWords.push(
+      setFillColorWord(GREEN),
+      fillRectWord(0, 8, FB_W - 1, 15),
+      setFillColorWord(YELLOW),
+      fillRectWord(0, 0, FB_W - 1, 3),
+    );
+    const singleBytes = makePacket(singleWords);
+    assert.ok(singleBytes.byteLength > CMD_CAP, 'single chunk must exceed 2 MiB CMD_BYTES');
+
+    const h1 = makeHostHarness(
+      [{ kind: 2, needInitFb: true, bytes: singleBytes }],
+      { uniformInit: true, fillWord: BLUE },
+    );
+    assert.equal(pool.stepFrame(h1.ex, 1, 0, 1000, true), 1234n);
+    assert.equal(h1.readPixel(10, 1), YELLOW, 'rows 0..3 overwritten post-split must be YELLOW');
+    assert.equal(h1.readPixel(10, 5), RED, 'rows 4..7 written pre-split must remain RED');
+    assert.equal(h1.readPixel(10, 12), GREEN, 'rows 8..15 written post-split must be GREEN');
+    assert.equal(h1.readPixel(10, 20), BLUE, 'untouched rows 16..31 must keep uniform BLUE');
+    assert.ok(h1.getSyncDone() !== null && h1.getSyncDone()![1] > 0);
+
+    // 2. Multi-push stream crossing 2 MiB (three ~900 KiB chunks = ~2.7 MiB total) on non-uniform FB:
+    const chunkA = [...makeInitWithColorImage(RED, true), fillRectWord(0, 0, FB_W - 1, 7)];
+    padWordsToBytes(chunkA, 900 * 1024, padInit);
+    const chunkB = [setFillColorWord(CYAN), fillRectWord(0, 8, FB_W - 1, 15)];
+    padWordsToBytes(chunkB, 900 * 1024, makeInitWithColorImage(CYAN, true));
+    const chunkC = [setFillColorWord(MAGENTA), fillRectWord(0, 16, FB_W - 1, 23)];
+    padWordsToBytes(chunkC, 900 * 1024, makeInitWithColorImage(MAGENTA, true));
+
+    const h2 = makeHostHarness(
+      [
+        { kind: 1, needInitFb: true, bytes: makePacket(chunkA) },
+        { kind: 1, needInitFb: false, bytes: makePacket(chunkB) },
+        { kind: 2, needInitFb: false, bytes: makePacket(chunkC) },
+      ],
+      { uniformInit: false },
+    );
+    assert.equal(pool.stepFrame(h2.ex, 1, 0, 1000, true), 1234n);
+    assert.equal(h2.readPixel(5, 2), RED, 'push 1 strip must be RED');
+    assert.equal(h2.readPixel(5, 10), CYAN, 'push 2 strip must be CYAN');
+    assert.equal(h2.readPixel(5, 18), MAGENTA, 'push 3 strip must be MAGENTA');
+    assert.equal(h2.readPixel(5, 26), (0x0001 | ((26 & 31) << 1)) & 0xffff, 'untouched non-uniform row must persist');
+
+    // 3. Exact 2 MiB boundary (2,097,152 bytes exactly) succeeds cleanly without extra split!
+    const exactWords: bigint[] = [...makeInitWithColorImage(GREEN, false), fillRectWord(0, 0, FB_W - 1, 7)];
+    const exactTargetWords = CMD_CAP / 8;
+    while (exactWords.length < exactTargetWords) exactWords.push(0n); // valid 1-word NOP (op=0x00)
+    const exactBytes = makePacket(exactWords);
+    assert.equal(exactBytes.byteLength, CMD_CAP);
+    const h3 = makeHostHarness(
+      [{ kind: 2, needInitFb: true, bytes: exactBytes }],
+      { uniformInit: true, fillWord: BLUE },
+    );
+    assert.equal(pool.stepFrame(h3.ex, 1, 0, 1000, true), 1234n);
+    assert.equal(h3.readPixel(3, 3), GREEN, 'exact 2 MiB boundary draw must succeed');
+    assert.equal(h3.readPixel(3, 12), BLUE, 'exact 2 MiB boundary untouched row must remain BLUE');
+
+    // 4. Malformed oversized command stream (>2 MiB with invalid opcode) throws RangeError cleanly
+    //    without hanging workers, and the pool remains healthy for subsequent batches!
+    const badOversized = new Uint8Array(CMD_CAP + 16);
+    // Write invalid RDP opcode 0x01 in first word's op field (bits 56..61)
+    badOversized[7] = 0x01;
+    const hBad = makeHostHarness(
+      [{ kind: 2, needInitFb: true, bytes: badOversized }],
+      { uniformInit: true, fillWord: BLUE },
+    );
+    assert.throws(
+      () => pool.stepFrame(hBad.ex, 1, 0, 1000, true),
+      RangeError,
+      'malformed oversized stream must reject atomically with RangeError',
+    );
+    const hAfter = makeHostHarness(
+      [{ kind: 2, needInitFb: true, bytes: makePacket([...makeInitWithColorImage(YELLOW, false), fillRectWord(0, 0, FB_W - 1, 7)]) }],
+      { uniformInit: true, fillWord: BLUE },
+    );
+    assert.equal(pool.stepFrame(hAfter.ex, 1, 0, 1000, true), 1234n);
+    assert.equal(hAfter.readPixel(0, 0), YELLOW, 'pool must remain usable after malformed oversized rejection');
+  } finally {
+    pool.close();
+  }
 });

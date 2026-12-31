@@ -44,6 +44,86 @@ const CHUNK_DONE = 0;
 const CHUNK_PUSH = 1;
 const CHUNK_SYNC = 2;
 
+const PKT_RAW = 0;
+const PKT_TMEM_PATCH = 1;
+const PKT_INIT_STATE = 2;
+const INIT_REG_WORDS = 29;
+const TMEM_PACKED_WORDS = 512;
+const FB_TO_TMEM_WORDS = 6;
+
+// Exact command word counts matching `cpu/src/rdp.rs::command_words` (0 = invalid opcode).
+const RDP_COMMAND_WORDS = new Uint8Array(64);
+RDP_COMMAND_WORDS[0x00] = 1;
+RDP_COMMAND_WORDS[0x08] = 4;
+RDP_COMMAND_WORDS[0x09] = 6;
+RDP_COMMAND_WORDS[0x0a] = 12;
+RDP_COMMAND_WORDS[0x0b] = 14;
+RDP_COMMAND_WORDS[0x0c] = 12;
+RDP_COMMAND_WORDS[0x0d] = 14;
+RDP_COMMAND_WORDS[0x0e] = 20;
+RDP_COMMAND_WORDS[0x0f] = 22;
+RDP_COMMAND_WORDS[0x24] = 2;
+RDP_COMMAND_WORDS[0x25] = 2;
+for (let op = 0x26; op <= 0x30; op++) RDP_COMMAND_WORDS[op] = 1;
+for (let op = 0x32; op <= 0x3f; op++) RDP_COMMAND_WORDS[op] = 1;
+
+/**
+ * Partition an oversized encoded RDP packet buffer into exact packet-boundary slice end offsets,
+ * each slice `<= maxChunkBytes`. Validates alignment, opcodes, and packet bounds atomically before
+ * dispatching any slice to workers.
+ */
+function planPacketSplits(bytes: Uint8Array, maxChunkBytes: number): number[] {
+  const totalBytes = bytes.byteLength;
+  if (totalBytes === 0) return [];
+  if (totalBytes <= maxChunkBytes) return [totalBytes];
+  if ((totalBytes & 7) !== 0) {
+    throw new RangeError(`Parallel RDP oversized command stream (${totalBytes} bytes) is not 8-byte aligned`);
+  }
+  const dv = new DataView(bytes.buffer, bytes.byteOffset, totalBytes);
+  const ends: number[] = [];
+  let sliceStart = 0;
+  let pos = 0;
+  while (pos < totalBytes) {
+    const lo = dv.getUint32(pos, true);
+    const hi = dv.getUint32(pos + 4, true);
+    const tag = hi >>> 30;
+    let words: number;
+    if (tag === PKT_RAW) {
+      const op = (hi >>> 24) & 0x3f;
+      words = RDP_COMMAND_WORDS[op]!;
+      if (words === 0) {
+        throw new RangeError(
+          `Parallel RDP oversized command stream has invalid opcode 0x${op.toString(16)} at byte ${pos}`,
+        );
+      }
+    } else if (tag === PKT_TMEM_PATCH) {
+      const count = lo & 0xfff;
+      words = 2 + ((count + 3) >>> 2);
+    } else if (tag === PKT_INIT_STATE) {
+      words = 1 + INIT_REG_WORDS + ((lo & 1) !== 0 ? TMEM_PACKED_WORDS : 0);
+    } else {
+      // PKT_FB_TO_TMEM (tag === 3)
+      words = FB_TO_TMEM_WORDS;
+    }
+    const nextPos = pos + words * 8;
+    if (nextPos > totalBytes) {
+      throw new RangeError(`Parallel RDP oversized command stream is truncated at byte ${pos}`);
+    }
+    if (nextPos - sliceStart > maxChunkBytes) {
+      if (pos === sliceStart) {
+        throw new RangeError(
+          `Parallel RDP single packet (${words * 8} bytes) exceeds SAB capacity (${maxChunkBytes})`,
+        );
+      }
+      ends.push(pos);
+      sliceStart = pos;
+    }
+    pos = nextPos;
+  }
+  if (pos > sliceStart) ends.push(pos);
+  return ends;
+}
+
 export interface ParallelRdpHostExports {
   readonly memory: WebAssembly.Memory;
   oc_ram_ptr(m: number): number;
@@ -349,6 +429,155 @@ export async function openRustRdpPool(options: OpenRustRdpPoolOptions): Promise<
   let totalPushes = 0;
   let totalSyncs = 0;
 
+  let activeFbW = 0;
+  let activeBatchRows = 0;
+  let activeHasZ = false;
+  let activeHfbDefault = false;
+  let activeHzbDefault = false;
+  let activeFbUniform = false;
+  let activeZbUniform = false;
+  let activeFillC = 0;
+  let activeFillZ = 0;
+  let accumDcLo = 0;
+  let accumDcHi = 0;
+  let accumDzLo = 0;
+  let accumDzHi = 0;
+
+  function workerFailureError(): Error {
+    return new Error(
+      workerError
+        ? `Parallel RDP worker failed: ${workerError}`
+        : 'Parallel RDP worker reported an execution error',
+    );
+  }
+
+  function waitForAllWorkers(): void {
+    const deadline = Date.now() + 10_000;
+    while (true) {
+      if (closed) throw new Error('Parallel RDP pool is closed');
+      const done = Atomics.load(ctrl, CTRL_DONE_COUNT);
+      if (done >= workers) return;
+      if (Atomics.load(ctrl, CTRL_ERR_FLAG) !== 0) {
+        throw workerFailureError();
+      }
+      if (canAtomicsWait) {
+        const res = Atomics.wait(ctrl, CTRL_DONE_COUNT, done, 5000);
+        if (res === 'timed-out' && Date.now() > deadline) {
+          throw new Error('Parallel RDP worker sync timed out');
+        }
+      } else if (Date.now() > deadline) {
+        throw new Error('Parallel RDP worker sync timed out');
+      }
+    }
+  }
+
+  function wakeWorkers(): void {
+    Atomics.add(ctrl, CTRL_WAKE_SEQ, 1);
+    Atomics.notify(ctrl, CTRL_WAKE_SEQ);
+  }
+
+  function collectWorkerDirtyMasks(): void {
+    for (let i = 0; i < workers; i++) {
+      const base = CTRL_DIRTY_BASE + i * 4;
+      accumDcLo |= Atomics.load(ctrl, base);
+      accumDcHi |= Atomics.load(ctrl, base + 1);
+      accumDzLo |= Atomics.load(ctrl, base + 2);
+      accumDzHi |= Atomics.load(ctrl, base + 3);
+    }
+  }
+
+  function backfillUniformRam(sabBuf: Uint8Array, dirtyLo: number, dirtyHi: number, fillU32: number): void {
+    const rowBytes = activeFbW * 2;
+    const numStrips = Math.ceil(activeBatchRows / STRIP_ROWS);
+    const b0 = fillU32 & 0xff;
+    const b1 = (fillU32 >>> 8) & 0xff;
+    const b2 = (fillU32 >>> 16) & 0xff;
+    const b3 = (fillU32 >>> 24) & 0xff;
+    for (let s = 0; s < numStrips; s++) {
+      const bitIdx = s < 63 ? s : 63;
+      const dirty = bitIdx < 32 ? (dirtyLo & (1 << bitIdx)) !== 0 : (dirtyHi & (1 << (bitIdx - 32))) !== 0;
+      if (dirty) continue;
+      const r0 = s * STRIP_ROWS;
+      const r1 = Math.min(r0 + STRIP_ROWS, activeBatchRows);
+      const offB = r0 * rowBytes;
+      const endB = r1 * rowBytes;
+      if ((offB & 3) === 0 && (endB & 3) === 0) {
+        new Uint32Array(sabBuf.buffer, sabBuf.byteOffset + offB, (endB - offB) >>> 2).fill(fillU32 >>> 0);
+      } else {
+        for (let p = offB; p < endB; p += 4) {
+          sabBuf[p] = b0;
+          if (p + 1 < endB) sabBuf[p + 1] = b1;
+          if (p + 2 < endB) sabBuf[p + 2] = b2;
+          if (p + 3 < endB) sabBuf[p + 3] = b3;
+        }
+      }
+    }
+  }
+
+  function backfillDefaultHidden(sabBuf: Uint8Array, dirtyLo: number, dirtyHi: number): void {
+    const numStrips = Math.ceil(activeBatchRows / STRIP_ROWS);
+    for (let s = 0; s < numStrips; s++) {
+      const bitIdx = s < 63 ? s : 63;
+      const dirty = bitIdx < 32 ? (dirtyLo & (1 << bitIdx)) !== 0 : (dirtyHi & (1 << (bitIdx - 32))) !== 0;
+      if (dirty) continue;
+      const r0 = s * STRIP_ROWS;
+      const r1 = Math.min(r0 + STRIP_ROWS, activeBatchRows);
+      sabBuf.fill(3, r0 * activeFbW, r1 * activeFbW);
+    }
+  }
+
+  /**
+   * Drain workers on the current `sabCmds[0..cmdWrite)` chunk, persist dirty strips to SAB,
+   * materialize any skipped uniform/default initial strips once, and reset `cmdWrite = 0` so
+   * another chunk can be streamed in the same RDP batch without exceeding `CMD_BYTES`.
+   */
+  function intermediateSyncBarrier(): void {
+    Atomics.store(ctrl, CTRL_DONE_COUNT, 0);
+    syncGen = (syncGen + 1) | 0;
+    if (syncGen === 0) syncGen = 1;
+    Atomics.store(ctrl, CTRL_SYNC_GEN, syncGen);
+    wakeWorkers();
+
+    waitForAllWorkers();
+    if (Atomics.load(ctrl, CTRL_ERR_FLAG) !== 0) {
+      throw workerFailureError();
+    }
+
+    collectWorkerDirtyMasks();
+
+    if (activeFbUniform) {
+      backfillUniformRam(sabFb, accumDcLo, accumDcHi, activeFillC);
+      activeFbUniform = false;
+    }
+    if (activeHfbDefault) {
+      backfillDefaultHidden(sabHfb, accumDcLo, accumDcHi);
+      activeHfbDefault = false;
+    }
+    if (activeHasZ) {
+      if (activeZbUniform) {
+        backfillUniformRam(sabZb, accumDzLo, accumDzHi, activeFillZ);
+        activeZbUniform = false;
+      }
+      if (activeHzbDefault) {
+        backfillDefaultHidden(sabHzb, accumDzLo, accumDzHi);
+        activeHzbDefault = false;
+      }
+    }
+    cmdWrite = 0;
+  }
+
+  function startContinuationChunk(src: Uint8Array, start: number, end: number, wake: boolean): void {
+    const sliceLen = end - start;
+    sabCmds.set(src.subarray(start, end), 0);
+    cmdWrite = sliceLen;
+    Atomics.store(ctrl, CTRL_H_FLAGS, 0);
+    Atomics.store(ctrl, CTRL_CMD_WRITE, cmdWrite | 0);
+    batchId = (batchId + 1) | 0;
+    if (batchId === 0) batchId = 1;
+    Atomics.store(ctrl, CTRL_BATCH_ID, batchId);
+    if (wake) wakeWorkers();
+  }
+
   function pushStaged(ex: ParallelRdpHostExports, handle: number, wake: boolean): void {
     const needInitFb = ex.oc_rdp_batch_meta(handle, 5) !== 0;
     const len = ex.oc_rdp_queue_len(handle) >>> 0;
@@ -365,9 +594,17 @@ export async function openRustRdpPool(options: OpenRustRdpPoolOptions): Promise<
         ex.oc_rdp_queue_clear(handle);
         throw new RangeError(`Parallel RDP batch framebuffer (${fbW}x${batchRows}) exceeds SAB capacity`);
       }
+
+      // Plan packet-boundary splits before modifying SAB or waking workers when oversized.
+      let splits: number[] | null = null;
       if (len > CMD_BYTES) {
-        ex.oc_rdp_queue_clear(handle);
-        throw new RangeError(`Parallel RDP command batch (${len} bytes) exceeds SAB capacity (${CMD_BYTES})`);
+        const qPtrCheck = ex.oc_rdp_queue_ptr(handle) >>> 0;
+        try {
+          splits = planPacketSplits(new Uint8Array(ex.memory.buffer, qPtrCheck, len), CMD_BYTES);
+        } catch (err) {
+          ex.oc_rdp_queue_clear(handle);
+          throw err;
+        }
       }
 
       // Copy Host hidden bits into SAB only when non-default (allocates hidden_tmp BEFORE reading hRam view).
@@ -411,78 +648,102 @@ export async function openRustRdpPool(options: OpenRustRdpPoolOptions): Promise<
         }
       }
 
-      // Copy first chunk of commands at offset 0 of sabCmds.
-      cmdWrite = 0;
-      if (len > 0) {
-        const qPtr = ex.oc_rdp_queue_ptr(handle);
-        sabCmds.set(new Uint8Array(ex.memory.buffer, qPtr, len), 0);
-        cmdWrite = len;
-      }
-      ex.oc_rdp_queue_clear(handle);
+      activeFbW = fbW;
+      activeBatchRows = batchRows;
+      activeHasZ = hasZ;
+      activeHfbDefault = hfbDefault;
+      activeHzbDefault = hzbDefault;
+      activeFbUniform = fbUniform;
+      activeZbUniform = zbUniform;
+      activeFillC = fillC;
+      activeFillZ = fillZ;
+      accumDcLo = 0;
+      accumDcHi = 0;
+      accumDzLo = 0;
+      accumDzHi = 0;
 
-      Atomics.store(ctrl, CTRL_C_BASE, cBase | 0);
-      Atomics.store(ctrl, CTRL_Z_BASE, zBase | 0);
-      Atomics.store(ctrl, CTRL_HAS_Z, hasZ ? 1 : 0);
-      Atomics.store(ctrl, CTRL_FB_W, fbW | 0);
-      Atomics.store(ctrl, CTRL_BATCH_ROWS, batchRows | 0);
-      Atomics.store(ctrl, CTRL_FILL_C, fillC | 0);
-      Atomics.store(ctrl, CTRL_FILL_Z, fillZ | 0);
-      Atomics.store(
-        ctrl,
-        CTRL_H_FLAGS,
-        (hfbDefault ? 1 : 0) | (hzbDefault ? 2 : 0) | (fbUniform ? 4 : 0) | (zbUniform ? 8 : 0),
-      );
-      Atomics.store(ctrl, CTRL_CMD_WRITE, cmdWrite | 0);
-      batchId = (batchId + 1) | 0;
-      if (batchId === 0) batchId = 1;
-      Atomics.store(ctrl, CTRL_BATCH_ID, batchId);
-      totalBatches++;
-    } else {
-      if (len > 0) {
-        if (cmdWrite + len > CMD_BYTES) {
-          ex.oc_rdp_queue_clear(handle);
-          throw new RangeError(
-            `Parallel RDP command stream (${cmdWrite + len} bytes) exceeds SAB capacity (${CMD_BYTES})`,
-          );
+      // Copy first chunk of commands at offset 0 of sabCmds (stream additional slices if > CMD_BYTES).
+      try {
+        cmdWrite = 0;
+        const src =
+          len > 0 ? new Uint8Array(ex.memory.buffer, ex.oc_rdp_queue_ptr(handle) >>> 0, len) : null;
+        const firstEnd = splits ? splits[0]! : len;
+        if (src && firstEnd > 0) {
+          sabCmds.set(src.subarray(0, firstEnd), 0);
+          cmdWrite = firstEnd;
         }
-        const qPtr = ex.oc_rdp_queue_ptr(handle);
-        sabCmds.set(new Uint8Array(ex.memory.buffer, qPtr, len), cmdWrite);
-        cmdWrite += len;
+
+        Atomics.store(ctrl, CTRL_C_BASE, cBase | 0);
+        Atomics.store(ctrl, CTRL_Z_BASE, zBase | 0);
+        Atomics.store(ctrl, CTRL_HAS_Z, hasZ ? 1 : 0);
+        Atomics.store(ctrl, CTRL_FB_W, fbW | 0);
+        Atomics.store(ctrl, CTRL_BATCH_ROWS, batchRows | 0);
+        Atomics.store(ctrl, CTRL_FILL_C, fillC | 0);
+        Atomics.store(ctrl, CTRL_FILL_Z, fillZ | 0);
+        Atomics.store(
+          ctrl,
+          CTRL_H_FLAGS,
+          (hfbDefault ? 1 : 0) | (hzbDefault ? 2 : 0) | (fbUniform ? 4 : 0) | (zbUniform ? 8 : 0),
+        );
         Atomics.store(ctrl, CTRL_CMD_WRITE, cmdWrite | 0);
-      }
-      ex.oc_rdp_queue_clear(handle);
-    }
+        batchId = (batchId + 1) | 0;
+        if (batchId === 0) batchId = 1;
+        Atomics.store(ctrl, CTRL_BATCH_ID, batchId);
+        totalBatches++;
 
-    if (wake) {
-      Atomics.add(ctrl, CTRL_WAKE_SEQ, 1);
-      Atomics.notify(ctrl, CTRL_WAKE_SEQ);
-    }
-  }
-
-  function workerFailureError(): Error {
-    return new Error(
-      workerError
-        ? `Parallel RDP worker failed: ${workerError}`
-        : 'Parallel RDP worker reported an execution error',
-    );
-  }
-
-  function waitForAllWorkers(): void {
-    const deadline = Date.now() + 10_000;
-    while (true) {
-      if (closed) throw new Error('Parallel RDP pool is closed');
-      const done = Atomics.load(ctrl, CTRL_DONE_COUNT);
-      if (done >= workers) return;
-      if (Atomics.load(ctrl, CTRL_ERR_FLAG) !== 0) {
-        throw workerFailureError();
-      }
-      if (canAtomicsWait) {
-        const res = Atomics.wait(ctrl, CTRL_DONE_COUNT, done, 5000);
-        if (res === 'timed-out' && Date.now() > deadline) {
-          throw new Error('Parallel RDP worker sync timed out');
+        if (splits && splits.length > 1 && src) {
+          wakeWorkers();
+          let pos = firstEnd;
+          for (let i = 1; i < splits.length; i++) {
+            const end = splits[i]!;
+            intermediateSyncBarrier();
+            const isLast = i === splits.length - 1;
+            startContinuationChunk(src, pos, end, !isLast || wake);
+            pos = end;
+          }
+        } else if (wake) {
+          wakeWorkers();
         }
-      } else if (Date.now() > deadline) {
-        throw new Error('Parallel RDP worker sync timed out');
+      } finally {
+        ex.oc_rdp_queue_clear(handle);
+      }
+    } else {
+      try {
+        if (len > 0) {
+          const qPtr = ex.oc_rdp_queue_ptr(handle) >>> 0;
+          const src = new Uint8Array(ex.memory.buffer, qPtr, len);
+          if (cmdWrite + len <= CMD_BYTES) {
+            sabCmds.set(src, cmdWrite);
+            cmdWrite += len;
+            Atomics.store(ctrl, CTRL_CMD_WRITE, cmdWrite | 0);
+            if (wake) wakeWorkers();
+          } else {
+            const splits = planPacketSplits(src, CMD_BYTES);
+            let pos = 0;
+            let idx = 0;
+            if (cmdWrite === 0) {
+              const firstEnd = splits[0]!;
+              sabCmds.set(src.subarray(0, firstEnd), 0);
+              cmdWrite = firstEnd;
+              Atomics.store(ctrl, CTRL_CMD_WRITE, cmdWrite | 0);
+              const isLast = splits.length === 1;
+              if (!isLast || wake) wakeWorkers();
+              pos = firstEnd;
+              idx = 1;
+            }
+            for (; idx < splits.length; idx++) {
+              const end = splits[idx]!;
+              intermediateSyncBarrier();
+              const isLast = idx === splits.length - 1;
+              startContinuationChunk(src, pos, end, !isLast || wake);
+              pos = end;
+            }
+          }
+        } else if (wake) {
+          wakeWorkers();
+        }
+      } finally {
+        ex.oc_rdp_queue_clear(handle);
       }
     }
   }
@@ -503,8 +764,7 @@ export async function openRustRdpPool(options: OpenRustRdpPoolOptions): Promise<
     syncGen = (syncGen + 1) | 0;
     if (syncGen === 0) syncGen = 1;
     Atomics.store(ctrl, CTRL_SYNC_GEN, syncGen);
-    Atomics.add(ctrl, CTRL_WAKE_SEQ, 1);
-    Atomics.notify(ctrl, CTRL_WAKE_SEQ);
+    wakeWorkers();
 
     waitForAllWorkers();
 
@@ -512,18 +772,16 @@ export async function openRustRdpPool(options: OpenRustRdpPoolOptions): Promise<
       throw workerFailureError();
     }
 
-    // Collect combined dirty strip masks across all workers.
-    let allDcLo = 0;
-    let allDcHi = 0;
-    let allDzLo = 0;
-    let allDzHi = 0;
-    for (let i = 0; i < workers; i++) {
-      const base = CTRL_DIRTY_BASE + i * 4;
-      allDcLo |= Atomics.load(ctrl, base);
-      allDcHi |= Atomics.load(ctrl, base + 1);
-      allDzLo |= Atomics.load(ctrl, base + 2);
-      allDzHi |= Atomics.load(ctrl, base + 3);
-    }
+    // Collect combined dirty strip masks across all workers and any intermediate overflow barriers.
+    collectWorkerDirtyMasks();
+    const allDcLo = accumDcLo;
+    const allDcHi = accumDcHi;
+    const allDzLo = accumDzLo;
+    const allDzHi = accumDzHi;
+    accumDcLo = 0;
+    accumDcHi = 0;
+    accumDzLo = 0;
+    accumDzHi = 0;
 
     let cMin = 0xffffffff;
     let cMax = 0;

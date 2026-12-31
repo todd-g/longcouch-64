@@ -506,12 +506,14 @@ export async function openRustN64Machine(options: RustN64OpenOptions): Promise<R
   }
 
   let ctx: Canvas2DContextLike | null = null;
-  try {
-    ctx = options.canvas?.getContext('2d', { alpha: false }) ?? null;
-  } catch (err) {
-    rdpPool?.close();
-    exports.oc_free(handle);
-    throw err;
+  if (!gpuRenderer && !options.onPicture && options.canvas) {
+    try {
+      ctx = options.canvas.getContext('2d', { alpha: false }) ?? null;
+    } catch (err) {
+      rdpPool?.close();
+      exports.oc_free(handle);
+      throw err;
+    }
   }
   let cachedImageData: ImageData | null = null;
   let closed = false;
@@ -573,9 +575,18 @@ export async function openRustN64Machine(options: RustN64OpenOptions): Promise<R
   let lastSnapFrame = -1;
 
   // Hoisted Wasm export refs & cached memory views to minimize per-frame boundary & GC overhead.
+  const hasRemoteSlots = remoteSlots.length > 0;
+  const latchFourFn = exports.oc_latch_four;
   const digestFn = exports.oc_sync_digest ?? exports.oc_digest;
   const setSkipViFn = exports.oc_set_skip_vi ?? null;
   const viMetaFn = exports.oc_vi_meta ?? null;
+  const viScanNowFn = exports.oc_vi_scan_now ?? null;
+  const videoWidthFn = exports.oc_video_width;
+  const videoHeightFn = exports.oc_video_height;
+  const videoPictureFn = exports.oc_video_picture;
+  const pollInvalidatedFn = exports.oc_rdp_gpu_poll_invalidated ?? null;
+  const resetWorkerTmemFn = exports.oc_rdp_reset_worker_tmem ?? null;
+  const replayOnHostFn = exports.oc_rdp_replay_on_host ?? null;
   const audioFramesFn = exports.oc_audio_frames ?? null;
   const audioRateFn = exports.oc_audio_rate ?? null;
   const audioPtrFn = exports.oc_audio_ptr ?? null;
@@ -583,6 +594,8 @@ export async function openRustN64Machine(options: RustN64OpenOptions): Promise<R
   let lastSkipVi = -1;
   let cachedWasmBuf: ArrayBuffer | null = null;
   let cachedWasmU8: Uint8Array | null = null;
+  let cachedWasmI16: Int16Array | null = null;
+  let cachedWasmI32: Int32Array | null = null;
   let cachedRamViewBuf: ArrayBuffer | null = null;
   let cachedRamViewBase = -1;
   let cachedRamView: DataView | null = null;
@@ -596,14 +609,43 @@ export async function openRustN64Machine(options: RustN64OpenOptions): Promise<R
     yScale: 0,
   };
   const defaultGpuSurface = Object.freeze({ width: 640, height: 480 });
+  const cachedGpuFboPicture: MachinePicture = Object.freeze({
+    surface: options.canvas ?? defaultGpuSurface,
+    width: 640,
+    height: 480,
+  });
+  let cachedSwPicture: MachinePicture | null = null;
 
-  function getWasmU8(): Uint8Array {
+  function refreshWasmViews(): void {
     const buf = exports.memory.buffer;
     if (buf !== cachedWasmBuf) {
       cachedWasmBuf = buf;
       cachedWasmU8 = new Uint8Array(buf);
+      cachedWasmI16 = new Int16Array(buf);
+      cachedWasmI32 = new Int32Array(buf);
     }
+  }
+
+  function getWasmU8(): Uint8Array {
+    refreshWasmViews();
     return cachedWasmU8!;
+  }
+
+  function getCachedPicture(surface: PictureSurface | null, width: number, height: number): MachinePicture {
+    if (
+      cachedSwPicture !== null &&
+      cachedSwPicture.width === width &&
+      cachedSwPicture.height === height &&
+      (surface === null || cachedSwPicture.surface === surface)
+    ) {
+      return cachedSwPicture;
+    }
+    cachedSwPicture = Object.freeze({
+      surface: surface ?? Object.freeze({ width, height }),
+      width,
+      height,
+    });
+    return cachedSwPicture;
   }
 
   function ensureOpen(): void {
@@ -1276,36 +1318,38 @@ export async function openRustN64Machine(options: RustN64OpenOptions): Promise<R
       if (status === 2) {
         const isReadback = parExports.oc_rdp_batch_meta(handle, 6) !== 0;
         if (isReadback) {
-          const cBase = parExports.oc_rdp_batch_meta(handle, 0) >>> 0;
-          const zBase = parExports.oc_rdp_batch_meta(handle, 1) >>> 0;
-          const hasZ = parExports.oc_rdp_batch_meta(handle, 2) !== 0;
-          const fbW = parExports.oc_rdp_batch_meta(handle, 3) >>> 0;
-          const batchRows = parExports.oc_rdp_batch_meta(handle, 4) >>> 0;
           // Execute the display-target batch on the GPU BEFORE `oc_rdp_replay_on_host` consumes
           // the queue, so if subsequent HUD draws target `cBase` they composite onto complete 3D
           // geometry instead of a stale FBO. Rust keeps `gpu_present_targets` registered without
           // marking the replay's own writes as `gpu_written`, so a subsequent full-span CPU
           // overwrite still invalidates this FBO cleanly via `oc_rdp_gpu_poll_invalidated`.
-          if (!skipGpu && fbW >= 256) {
-            const ptr = parExports.oc_rdp_queue_ptr(handle) >>> 0;
-            const len = parExports.oc_rdp_queue_len(handle) >>> 0;
-            if (len > 0) {
-              const bytes = getWasmU8().subarray(ptr, ptr + len);
-              const tG0 = measureTiming ? perfNow() : 0;
-              gpuRenderer.executeBatch(bytes, cBase, zBase, hasZ, fbW, batchRows);
-              if (measureTiming) {
-                const dtG = perfNow() - tG0;
-                gpuAccMs += dtG;
-                if (traceEnabled) {
-                  trGpuBatchMs += dtG;
-                  trBatches++;
-                  trQueueBytes += len;
+          if (!skipGpu) {
+            const fbW = parExports.oc_rdp_batch_meta(handle, 3) >>> 0;
+            if (fbW >= 256) {
+              const len = parExports.oc_rdp_queue_len(handle) >>> 0;
+              if (len > 0) {
+                const cBase = parExports.oc_rdp_batch_meta(handle, 0) >>> 0;
+                const zBase = parExports.oc_rdp_batch_meta(handle, 1) >>> 0;
+                const hasZ = parExports.oc_rdp_batch_meta(handle, 2) !== 0;
+                const batchRows = parExports.oc_rdp_batch_meta(handle, 4) >>> 0;
+                const ptr = parExports.oc_rdp_queue_ptr(handle) >>> 0;
+                const bytes = getWasmU8().subarray(ptr, ptr + len);
+                const tG0 = measureTiming ? perfNow() : 0;
+                gpuRenderer.executeBatch(bytes, cBase, zBase, hasZ, fbW, batchRows);
+                if (measureTiming) {
+                  const dtG = perfNow() - tG0;
+                  gpuAccMs += dtG;
+                  if (traceEnabled) {
+                    trGpuBatchMs += dtG;
+                    trBatches++;
+                    trQueueBytes += len;
+                  }
                 }
               }
             }
           }
           const tR0 = traceEnabled ? perfNow() : 0;
-          const rrc = exports.oc_rdp_replay_on_host!(handle);
+          const rrc = replayOnHostFn!(handle);
           curFrameHadReadback = true;
           if (traceEnabled) {
             trHostReplayMs += perfNow() - tR0;
@@ -1401,7 +1445,7 @@ export async function openRustN64Machine(options: RustN64OpenOptions): Promise<R
     const w1 = slotActive1 ? resolvePadWord(1, targetFrame, p1) : 0;
     const w2 = slotActive2 ? resolvePadWord(2, targetFrame, p2) : 0;
     const w3 = slotActive3 ? resolvePadWord(3, targetFrame, p3) : 0;
-    if (exports.oc_latch_four(handle, w0, w1, w2, w3) !== 0) {
+    if (latchFourFn(handle, w0, w1, w2, w3) !== 0) {
       // A halted machine refuses new input. Keep saying why it halted, not that the latch failed.
       throw new Error(haltMessage ?? `Rust N64 oc_latch_four failed at frame ${targetFrame} (${describeFault()})`);
     }
@@ -1439,26 +1483,30 @@ export async function openRustN64Machine(options: RustN64OpenOptions): Promise<R
         `(${describeFault()}, unsupported=0x${reason.toString(16)})`;
       throw new Error(haltMessage);
     }
-    attachPendingRspJit();
-    attachPendingCpuJit();
-    const idx = targetFrame & execRingMask;
-    if (execFrameTags[idx] !== targetFrame) {
-      if (execFrameTags[idx] < 0) execCount++;
-      execFrameTags[idx] = targetFrame;
+    if (!replay) {
+      attachPendingRspJit();
+      attachPendingCpuJit();
     }
-    const base = idx * 20;
-    execPads[base + 19] = p3.cy | 0;
-    execPads[base] = p0.buttons | 0; execPads[base + 1] = p0.lx | 0; execPads[base + 2] = p0.ly | 0; execPads[base + 3] = p0.cx | 0; execPads[base + 4] = p0.cy | 0;
-    execPads[base + 5] = p1.buttons | 0; execPads[base + 6] = p1.lx | 0; execPads[base + 7] = p1.ly | 0; execPads[base + 8] = p1.cx | 0; execPads[base + 9] = p1.cy | 0;
-    execPads[base + 10] = p2.buttons | 0; execPads[base + 11] = p2.lx | 0; execPads[base + 12] = p2.ly | 0; execPads[base + 13] = p2.cx | 0; execPads[base + 14] = p2.cy | 0;
-    execPads[base + 15] = p3.buttons | 0; execPads[base + 16] = p3.lx | 0; execPads[base + 17] = p3.ly | 0; execPads[base + 18] = p3.cx | 0;
-    if (execCount > rollbackMax + 32) {
-      const minKeep = Math.max(0, targetFrame - rollbackMax - 8);
-      for (let k = 0; k < execRingCap; k++) {
-        const tag = execFrameTags[k];
-        if (tag >= 0 && tag < minKeep) {
-          execFrameTags[k] = -1;
-          execCount--;
+    if (hasRemoteSlots) {
+      const idx = targetFrame & execRingMask;
+      if (execFrameTags[idx] !== targetFrame) {
+        if (execFrameTags[idx] < 0) execCount++;
+        execFrameTags[idx] = targetFrame;
+      }
+      const base = idx * 20;
+      execPads[base + 19] = p3.cy | 0;
+      execPads[base] = p0.buttons | 0; execPads[base + 1] = p0.lx | 0; execPads[base + 2] = p0.ly | 0; execPads[base + 3] = p0.cx | 0; execPads[base + 4] = p0.cy | 0;
+      execPads[base + 5] = p1.buttons | 0; execPads[base + 6] = p1.lx | 0; execPads[base + 7] = p1.ly | 0; execPads[base + 8] = p1.cx | 0; execPads[base + 9] = p1.cy | 0;
+      execPads[base + 10] = p2.buttons | 0; execPads[base + 11] = p2.lx | 0; execPads[base + 12] = p2.ly | 0; execPads[base + 13] = p2.cx | 0; execPads[base + 14] = p2.cy | 0;
+      execPads[base + 15] = p3.buttons | 0; execPads[base + 16] = p3.lx | 0; execPads[base + 17] = p3.ly | 0; execPads[base + 18] = p3.cx | 0;
+      if (execCount > rollbackMax + 32) {
+        const minKeep = Math.max(0, targetFrame - rollbackMax - 8);
+        for (let k = 0; k < execRingCap; k++) {
+          const tag = execFrameTags[k];
+          if (tag >= 0 && tag < minKeep) {
+            execFrameTags[k] = -1;
+            execCount--;
+          }
         }
       }
     }
@@ -1489,9 +1537,9 @@ export async function openRustN64Machine(options: RustN64OpenOptions): Promise<R
         };
       }
       const tP0 = perfNow();
-      if (exports.oc_rdp_gpu_poll_invalidated) {
+      if (pollInvalidatedFn) {
         for (;;) {
-          const invBase = exports.oc_rdp_gpu_poll_invalidated(handle) >>> 0;
+          const invBase = pollInvalidatedFn(handle) >>> 0;
           if (invBase === 0xffff_ffff) break;
           gpuRenderer.invalidateSurface(invBase, 0, false);
         }
@@ -1522,17 +1570,17 @@ export async function openRustN64Machine(options: RustN64OpenOptions): Promise<R
         }
         prevViOrigin = vi.origin;
         prevFrameDrawnColorBase = curFrameDrawnColorBase;
-        return { surface: options.canvas ?? defaultGpuSurface, width: 640, height: 480 };
+        return cachedGpuFboPicture;
       }
       consecutive1ViFboFrames = 0;
       prevViOrigin = vi.origin;
       prevFrameDrawnColorBase = curFrameDrawnColorBase;
       const tV0 = traceEnabled ? perfNow() : 0;
-      exports.oc_vi_scan_now?.(handle);
+      viScanNowFn?.(handle);
       if (traceEnabled) trViScanMs += perfNow() - tV0;
-      const width = exports.oc_video_width(handle);
-      const height = exports.oc_video_height(handle);
-      const ptr = exports.oc_video_picture(handle);
+      const width = videoWidthFn(handle);
+      const height = videoHeightFn(handle);
+      const ptr = videoPictureFn(handle);
       if (!width || !height || !ptr) return null;
       const tR0 = traceEnabled ? perfNow() : 0;
       gpuRenderer.presentRgba(
@@ -1544,16 +1592,16 @@ export async function openRustN64Machine(options: RustN64OpenOptions): Promise<R
       const dtP = perfNow() - tP0;
       lastStepGpuMs += dtP;
       if (traceEnabled) trPresentMs += dtP;
-      return { surface: options.canvas ?? { width, height }, width, height };
+      return getCachedPicture(options.canvas ?? null, width, height);
     }
-    const width = exports.oc_video_width(handle);
-    const height = exports.oc_video_height(handle);
-    const ptr = exports.oc_video_picture(handle);
+    const width = videoWidthFn(handle);
+    const height = videoHeightFn(handle);
+    const ptr = videoPictureFn(handle);
     if (!width || !height || !ptr) return null;
     if (options.onPicture) {
       const byteLen = width * height * 4;
       options.onPicture(getWasmU8().subarray(ptr, ptr + byteLen), width, height);
-      return { surface: options.canvas ?? { width, height }, width, height };
+      return getCachedPicture(options.canvas ?? null, width, height);
     }
     if (options.canvas && ctx) {
       if (options.canvas.width !== width) options.canvas.width = width;
@@ -1572,13 +1620,9 @@ export async function openRustN64Machine(options: RustN64OpenOptions): Promise<R
         }
       }
       if (cachedImageData) ctx.putImageData(cachedImageData, 0, 0);
-      return { surface: options.canvas, width, height };
+      return getCachedPicture(options.canvas, width, height);
     }
-    return {
-      surface: { width, height },
-      width,
-      height,
-    };
+    return getCachedPicture(null, width, height);
   }
 
   function presentAudio(): MachineAudio | null {
@@ -1587,9 +1631,39 @@ export async function openRustN64Machine(options: RustN64OpenOptions): Promise<R
     if (frames <= 0) return null;
     const rate = audioRateFn(handle);
     if (rate <= 0) return null;
-    const ptr = audioPtrFn(handle);
+    const ptr = audioPtrFn(handle) >>> 0;
     if (!ptr) return null;
-    const pcm = new Int16Array(exports.memory.buffer, ptr, frames * 2).slice();
+    const samples = frames * 2;
+    refreshWasmViews();
+    if ((ptr & 1) === 0) {
+      // Skip allocating/copying PCM buffers on completely silent frames.
+      let nonZero = false;
+      if ((ptr & 3) === 0) {
+        const i32 = cachedWasmI32!;
+        const start32 = ptr >>> 2;
+        const end32 = start32 + frames;
+        for (let i = start32; i < end32; i++) {
+          if (i32[i] !== 0) {
+            nonZero = true;
+            break;
+          }
+        }
+      } else {
+        const i16 = cachedWasmI16!;
+        const start16 = ptr >>> 1;
+        const end16 = start16 + samples;
+        for (let i = start16; i < end16; i++) {
+          if (i16[i] !== 0) {
+            nonZero = true;
+            break;
+          }
+        }
+      }
+      if (!nonZero) return null;
+      const start16 = ptr >>> 1;
+      return { pcm: cachedWasmI16!.slice(start16, start16 + samples), rate, channels: 2 };
+    }
+    const pcm = new Int16Array(exports.memory.buffer, ptr, samples).slice();
     return { pcm, rate, channels: 2 };
   }
 
@@ -1857,9 +1931,12 @@ export async function openRustN64Machine(options: RustN64OpenOptions): Promise<R
       for (let f = target; f < frame; f++) {
         if (f > target) saveSnapshotAt(f);
         if (gpuRenderer && gpuReplayFrom > target && f === gpuReplayFrom) {
-          // Force a full TMEM resync when GPU submission resumes after skipped replay frames
-          // so incremental `PKT_TMEM_PATCH` packets never patch stale GPU TMEM.
-          exports.oc_rdp_reset_worker_tmem?.(handle);
+          // Force a full TMEM resync and drop stale host invalidations from skipped replay frames
+          // when GPU submission resumes (gpuRenderer.invalidateAll() already cleared all FBOs).
+          resetWorkerTmemFn?.(handle);
+          if (pollInvalidatedFn) {
+            while ((pollInvalidatedFn(handle) >>> 0) !== 0xffff_ffff) {}
+          }
         }
         curFrameDrawnColorBase = -1;
         curFrameMultiColorTarget = false;
@@ -2147,8 +2224,11 @@ export async function openRustN64Machine(options: RustN64OpenOptions): Promise<R
       latestConfirmedPad.fill(null);
       for (let s = 0; s < 4; s++) confirmedBySlot[s]?.clear();
       cachedImageData = null;
+      cachedSwPicture = null;
       cachedWasmBuf = null;
       cachedWasmU8 = null;
+      cachedWasmI16 = null;
+      cachedWasmI32 = null;
       cachedRamViewBuf = null;
       cachedRamView = null;
     },

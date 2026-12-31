@@ -266,6 +266,64 @@ async function runRealWebGl2Tests(browser) {
   }
 }
 
+async function runStandaloneWebGl2PlayerCheck(browser, fileUrl, cartBuffer) {
+  const gpuUrl = fileUrl + '?gpu=1';
+  const page = await browser.newPage({ viewport: { width: 390, height: 844 }, hasTouch: true });
+  page.setDefaultTimeout(10000);
+  const errors = [], requests = [];
+  page.on('pageerror', e => errors.push(e.message));
+  page.on('console', m => { if (m.type() === 'error') console.error(m.text().slice(0, 250)); });
+  page.on('request', r => { if (r.url() !== gpuUrl) requests.push(r.url()); });
+  try {
+    await page.goto(gpuUrl);
+    const status = page.locator('#status');
+    const rendererBtn = page.locator('#renderer');
+    const load = page.getByRole('button', { name: 'LOAD ROM', exact: true });
+    await load.waitFor();
+    const [picker] = await Promise.all([page.waitForEvent('filechooser'), load.click()]);
+    await picker.setFiles({ name: 'gpu-test.z64', mimeType: 'application/octet-stream', buffer: cartBuffer });
+    await status.filter({ hasText: /Local ROM · WebGL2 · Frame [1-9]/ }).waitFor();
+    assert.equal(await rendererBtn.textContent(), 'WebGL2 2x');
+    assert.equal(await rendererBtn.getAttribute('aria-pressed'), 'true');
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
+
+    const picture = () => page.locator('canvas').evaluate(c => c.toDataURL());
+    const start = await picture();
+    assert.ok(start.length > 500, 'WebGL2 player canvas should draw non-empty image');
+    await page.keyboard.press('Space');
+    await page.waitForFunction(before => document.querySelector('canvas').toDataURL() !== before, start);
+
+    // Pause, Resume, Restart cleanly in WebGL2 mode.
+    await page.getByText('Pause', { exact: true }).click();
+    await status.filter({ hasText: /Local ROM · WebGL2 · Paused/ }).waitFor();
+    await page.getByText('Resume', { exact: true }).click();
+    await status.filter({ hasText: /Local ROM · WebGL2 · Frame [1-9]/ }).waitFor();
+    await page.locator('#reset').click();
+    await status.filter({ hasText: /Local ROM · WebGL2 · Frame [1-9]/ }).waitFor();
+    assert.equal(await rendererBtn.textContent(), 'WebGL2 2x');
+
+    // Live toggle WebGL2 -> Software -> WebGL2 preserves gameplay without crashing.
+    await rendererBtn.click();
+    await status.filter({ hasText: /^Local ROM · Frame [1-9]/ }).waitFor();
+    assert.equal(await rendererBtn.textContent(), 'Software');
+    await rendererBtn.click();
+    await status.filter({ hasText: /Local ROM · WebGL2 · Frame [1-9]/ }).waitFor();
+    assert.equal(await rendererBtn.textContent(), 'WebGL2 2x');
+
+    // Simulated webglcontextlost falls back cleanly to Software RDP and keeps advancing.
+    await page.locator('canvas').evaluate(c => {
+      c.dispatchEvent(new Event('webglcontextlost', { cancelable: true }));
+    });
+    await status.filter({ hasText: /^Local ROM · Frame [1-9]/ }).waitFor();
+    assert.equal(await rendererBtn.textContent(), 'Software');
+    assert.equal(await page.locator('#error').isVisible(), false);
+    assert.deepEqual(errors, []);
+    assert.deepEqual(requests, []);
+  } finally {
+    await page.close();
+  }
+}
+
 async function checkController(page, engine) {
   const codes = ['Space', 'KeyZ', 'Enter', 'ShiftLeft', 'KeyQ', 'KeyE', 'KeyW', 'KeyS',
     'KeyA', 'KeyD', 'KeyI', 'KeyJ', 'KeyK', 'KeyL'];
@@ -420,6 +478,7 @@ for (const engine of [chromium, webkit]) {
     assert.equal(await page.locator('#pad').isVisible(), false);
     await choose(load, cartridge);
     await status.filter({ hasText: /Local ROM .*Frame [1-9]/ }).waitFor();
+    assert.equal(await page.locator('#renderer').textContent(), 'Software');
     assert.equal(await load.isVisible(), false);
     assert.match(await page.locator('#hint').textContent(), /Start or Menu/);
     const picture = () => page.locator('canvas').evaluate(c => c.toDataURL());
@@ -517,6 +576,7 @@ for (const engine of [chromium, webkit]) {
     assert.deepEqual(errors, []);
     assert.deepEqual(requests, []);
     await runRealWebGl2Tests(browser);
-    console.log(engine.name(), 'ROM picker, 4:3 display, interactive controller, simulated standard and 8BitDo 64 gamepads, offline play, pause, cartridge, reload, WebGL2 RDP passed');
+    await runStandaloneWebGl2PlayerCheck(browser, file, cartridge);
+    console.log(engine.name(), 'ROM picker, 4:3 display, interactive controller, simulated standard and 8BitDo 64 gamepads, offline play, pause, cartridge, reload, WebGL2 RDP & ?gpu=1 player passed');
   } finally { await browser.close(); }
 }
