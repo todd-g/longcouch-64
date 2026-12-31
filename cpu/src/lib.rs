@@ -37,6 +37,7 @@ pub mod fp32;
 pub mod fpu;
 mod idle;
 mod memory_digest;
+mod pace;
 mod pages;
 pub use pages::{PageDigest, PageSnapshot};
 pub mod joypad;
@@ -1598,6 +1599,10 @@ impl Machine {
             cart.audio.clear_output();
             let init_status = self.system.as_ref().map_or(0, |s| s.status);
             let fpu_fr = (init_status & cop0::FR != 0) || (init_status == cop0::STATUS_RESET);
+            #[cfg(target_arch = "wasm32")]
+            {
+                self.cpu_jit_active = self.cpu_jit.tick_park(&self.ram, &self.dirty, &mut self.icache);
+            }
             self.cpu_jit.tlb_seen |= cart.tlb.has_active_mappings();
             self.cpu_jit_collecting = self.cpu_jit.on_frame_begin(
                 &self.ram,
@@ -2592,7 +2597,10 @@ impl Machine {
         ok
     }
 
-    /// Diagnostic counters for the VR4300 JIT (`0=hits, 1=misses, 2=jit_steps, 3=interp_steps, 4=pages, 5=blocks, 6=recompiles`).
+    /// Diagnostic counters for the VR4300 JIT. Fields 0–6 are module hits,
+    /// misses, Wasm steps, interpreter steps, pages, blocks and recompiles.
+    /// 7–14 count exit reasons. 15–22 are lifetime entries, refills, bridges,
+    /// bridge steps, aborts, parks, resumes and cross-chunk resumes.
     pub fn cpu_jit_diag(&self, field: u32) -> u64 {
         match field {
             0 => u64::from(self.cpu_jit.hits),
@@ -2603,6 +2611,14 @@ impl Machine {
             5 => u64::from(self.cpu_jit.active_blocks),
             6 => u64::from(self.cpu_jit.recompiles),
             7..=14 => u64::from(self.cpu_jit.exit_counts[(field - 7) as usize]),
+            15 => self.cpu_jit.residency.entries,
+            16 => self.cpu_jit.residency.refills,
+            17 => self.cpu_jit.residency.bridges,
+            18 => self.cpu_jit.residency.bridge_steps,
+            19 => self.cpu_jit.residency.aborts,
+            20 => self.cpu_jit.residency.parks,
+            21 => self.cpu_jit.residency.resumes,
+            22 => self.cpu_jit.residency.cross_chunk,
             _ => 0,
         }
     }
@@ -2717,48 +2733,256 @@ impl Machine {
         0
     }
 
-    /// Runtime helper imported by compiled VR4300 JIT modules (`e.r`): refill RSP chunk budget
-    /// in-place without exiting `run()` or spilling pinned GPRs!
-    #[cfg(target_arch = "wasm32")]
-    pub(crate) fn cpu_jit_rsp_refill(&mut self, cur_rem: u32, min_steps: u32) -> u32 {
-        let cache_ptr = self.cpu_jit.rsp_cache_ptr as *const rsp::ImemCache;
-        if cache_ptr.is_null() {
+    /// Tier 1 never observes pinned GPRs. Only Wasm work consumes this grant,
+    /// even after several interpreter bridges in the same invocation.
+    #[cfg(any(test, target_arch = "wasm32"))]
+    pub(crate) fn cpu_jit_rsp_refill(&mut self, cur_rem: u32, need: u32) -> u32 {
+        let jit = &mut self.cpu_jit;
+        // SAFETY: try_run_cpu_jit holds the taken Arc across the synchronous
+        // Wasm call. Neither tier may replace IMEM or retain the borrow.
+        let Some(cache) = (unsafe { (jit.rsp_cache_ptr as *const rsp::ImemCache).as_ref() }) else {
             return cur_rem;
+        };
+        jit.residency.refills += 1;
+        let retired = jit.rsp_chunk_rem - cur_rem;
+        jit.wasm_done += retired;
+        let horizon = jit.rsp_rem_cap - jit.wasm_done - jit.bridge_done;
+        let grant = if horizon >= need {
+            self.pace_refill(cache, retired, need, horizon)
+        } else {
+            self.pace_note(retired);
+            0
+        };
+        self.cpu_jit.rsp_chunk_rem = grant;
+        grant
+    }
+
+    #[cfg(any(test, target_arch = "wasm32"))]
+    fn cpu_jit_cpu_only(&mut self, steps: u32) -> (u32, u64) {
+        let n = u64::from(steps);
+        let (done, prev) = if self.rdp_guard_active {
+            self.run_ram_burst_guarded(n, false, u64::MAX)
+        } else if self.cartridge.as_deref().unwrap().tlb.has_active_mappings()
+            || self.cpu.pc.wrapping_sub(0xFFFF_FFFF_8000_0000) >= 0x4000_0000
+        {
+            self.run_ram_burst_tlb(n, false, u64::MAX)
+        } else {
+            self.run_ram_burst(n, false, u64::MAX)
+        };
+        (done as u32, prev)
+    }
+
+    #[cfg(any(test, target_arch = "wasm32"))]
+    fn cpu_jit_abort(&mut self, cache: &rsp::ImemCache, done: u32) {
+        self.cpu_jit.residency.aborts += 1;
+        self.pace_abort(cache, done);
+    }
+
+    #[cfg(any(test, target_arch = "wasm32"))]
+    fn cpu_jit_drain(&mut self, cache: &rsp::ImemCache, prev: u64) -> (u32, u64) {
+        let lag = self.pace_lag();
+        if lag == 0 {
+            self.pace_commit(cache);
+            return (0, prev);
         }
-        let cache = unsafe { &*cache_ptr };
-        self.cpu_jit.rsp_refills = self.cpu_jit.rsp_refills.saturating_add(1);
-        let ran_cpu = self.cpu_jit.rsp_chunk_rem.saturating_sub(cur_rem);
-        self.cpu_jit.rsp_total_done += ran_cpu;
-        self.cpu_jit.rsp_debt += ran_cpu;
-        let rem_cap = self.cpu_jit.rsp_rem_cap;
-        let left_cap = rem_cap.saturating_sub(self.cpu_jit.rsp_total_done);
-        if left_cap < min_steps {
-            self.cpu_jit.rsp_chunk_rem = 0;
+        let (done, last) = self.cpu_jit_cpu_only(lag);
+        if done == lag {
+            self.pace_note(done);
+            self.pace_commit(cache);
+        } else {
+            self.cpu_jit_abort(cache, done);
+        }
+        (done, if done == 0 { prev } else { last })
+    }
+
+    #[cfg(any(test, target_arch = "wasm32"))]
+    fn cpu_jit_bridge_quiet(&mut self, cache: &rsp::ImemCache, horizon: u32) -> (u32, u64) {
+        let cart = self.cartridge.as_deref().unwrap();
+        let mapped = cart.tlb.has_active_mappings()
+            || self.cpu.pc.wrapping_sub(0xFFFF_FFFF_8000_0000) >= 0x4000_0000;
+        let n = u64::from(horizon);
+        let (done, prev, _) = if mapped {
+            let mut regs = cart.tlb.burst_regs();
+            let result = if self.rdp_guard_active {
+                self.run_ram_burst_rsp_guarded_chunked(n, false, u64::MAX, &mut regs, cache)
+            } else {
+                self.run_ram_burst_rsp_tlb_chunked(n, false, u64::MAX, &mut regs, cache)
+            };
+            self.cartridge.as_deref_mut().unwrap().tlb.set_burst_regs(regs);
+            result
+        } else if self.rdp_guard_active {
+            self.run_ram_burst_rsp_guarded_kseg0_chunked(n, false, u64::MAX, cache)
+        } else {
+            self.run_ram_burst_rsp_chunked(n, false, u64::MAX, cache)
+        };
+        (done as u32, prev)
+    }
+
+    /// Tier 2 is called only at an atomic block boundary, immediately after a
+    /// short Tier 1 grant. No detach, LUT rebuild or cache replacement is
+    /// legal while the generated function still holds its pointers.
+    // @ref LLP 0002#d1
+    #[cfg(any(test, target_arch = "wasm32"))]
+    #[inline(never)]
+    pub(crate) fn cpu_jit_bridge(&mut self, cur_rem: u32) -> u32 {
+        let jit = &mut self.cpu_jit;
+        // SAFETY: same synchronous taken-cache lifetime as cpu_jit_rsp_refill.
+        let Some(cache) = (unsafe { (jit.rsp_cache_ptr as *const rsp::ImemCache).as_ref() }) else {
             return 0;
+        };
+        debug_assert_eq!(cur_rem, jit.rsp_chunk_rem);
+        jit.residency.bridges += 1;
+        let ctx = jit.ctx;
+        self.cpu.pc = ctx.pc;
+        self.cpu.next_pc = ctx.pc.wrapping_add(4);
+        self.cpu.hi = ctx.hi;
+        self.cpu.lo = ctx.lo;
+        self.system.as_mut().unwrap().status = ctx.cop0_status;
+        let pending = jit.wasm_done - jit.wasm_committed;
+        jit.wasm_committed = jit.wasm_done;
+        let mut horizon = jit.rsp_rem_cap - jit.wasm_done - jit.bridge_done;
+        self.commit_burst_clocks(u64::from(pending), false);
+        let steps0 = self.cpu.steps;
+        let mut prev = ctx.prev_pc;
+        let guard = self.rdp_guard_active;
+        let generation = self.cartridge.as_deref().unwrap().tlb.cache_gen();
+        let mut resume = 0;
+        for _ in 0..6 {
+            if horizon == 0 {
+                break;
+            }
+            let lag = self.pace_lag();
+            if lag == 0 && !self.pace_in_step() {
+                self.pace_commit(cache);
+            }
+            let barrier = self.pace_at_barrier();
+            let (done, last) = if lag != 0 || barrier {
+                let pair = lag < horizon && barrier && self.pace_can_barrier_step(guard);
+                if lag == 0 && !pair {
+                    break;
+                }
+                // A faulting tick commits Count, PI and DP but skips AI, SI and VI.
+                // Keep just the latter clocks, never a copy of RAM or PCM. An
+                // in-flight SI transfer is the only serial state that can move.
+                let clocks = pair.then(|| {
+                    let vi = &self.video.as_ref().unwrap().state;
+                    let si = self.serial.as_ref().filter(|s| s.remaining() > 0).cloned();
+                    let ai = &self.cartridge.as_ref().unwrap().audio;
+                    (vi.phase, vi.v_current, si, ai.state.clone(), ai.pcm.len(), ai.pcm_rate)
+                });
+                let (done, last) = self.cpu_jit_cpu_only(lag + u32::from(pair));
+                if done < lag {
+                    if done == 0 || !self.can_enter_cpu_jit()
+                        || self.cpu_jit.lookup_vpc(self.cpu.pc).is_none()
+                    {
+                        self.cpu_jit_abort(cache, done);
+                        if done != 0 {
+                            prev = last;
+                        }
+                        break;
+                    }
+                    self.pace_note(done);
+                } else {
+                    self.pace_note(lag);
+                    self.pace_commit(cache);
+                    if done > lag {
+                        let outcome = self.pace_barrier_tick(cache, last, guard);
+                        if matches!(outcome, pace::BarrierOutcome::Fault) {
+                            let (phase, line, si, audio, len, rate) = clocks.unwrap();
+                            let v = self.video.as_mut().unwrap();
+                            v.state.phase = phase;
+                            v.state.v_current = line;
+                            v.advance_lines(u64::from(lag));
+                            if let Some(mut si) = si {
+                                si.advance_idle(lag);
+                                self.serial = Some(si);
+                            }
+                            let ai = &mut self.cartridge.as_mut().unwrap().audio;
+                            ai.state = audio;
+                            ai.pcm.truncate(len);
+                            ai.pcm_rate = rate;
+                            // CPU stores and DMA landings cannot overlap the
+                            // current AI source, so replay of the prefix is exact.
+                            ai.advance(u64::from(lag), &self.ram, &mut 0);
+                        }
+                        if !matches!(outcome, pace::BarrierOutcome::Continue) {
+                            prev = last;
+                            break;
+                        }
+                    }
+                }
+                (done, last)
+            } else {
+                self.cpu_jit_bridge_quiet(cache, horizon)
+            };
+            if done == 0 {
+                break;
+            }
+            prev = last;
+            horizon -= done;
+            let cart = self.cartridge.as_deref().unwrap();
+            let q = &cart.rdp_queue;
+            if horizon < 48 || self.frame_done || self.fault.is_some()
+                || q.active != guard || q.need_sync || q.want_push
+                || !cart.rsp.is_active() || cart.rsp.halted() || cart.rsp.single_step()
+                || cart.rsp.dma_remaining() == 1
+                || self.system.as_ref().unwrap().interrupt_pending()
+                || self.dirty.jit_epoch() != self.cpu_jit.jit_check_epoch
+                || cart.tlb.cache_gen() != generation
+                || (guard && (q.guard_c_lo as u32 != ctx.rdp_c_lo
+                    || q.guard_c_len as u32 != ctx.rdp_c_len
+                    || q.guard_z_lo as u32 != ctx.rdp_z_lo
+                    || q.guard_z_len as u32 != ctx.rdp_z_len))
+            {
+                break;
+            }
+            // A paired tick can leave the CPU between a branch and its slot.
+            // Interpret through the slot, never dispatch it as a new block.
+            if self.system.as_ref().unwrap().delay {
+                continue;
+            }
+            if !self.can_enter_cpu_jit() {
+                break;
+            }
+            if let Some(target) = self.cpu_jit.lookup_vpc(self.cpu.pc) {
+                if self.cpu_jit.bridge_mask & (1 << ((target >> 10) & 63)) == 0 {
+                    break;
+                }
+                let need = ((target >> 16) & 255).max(2);
+                let grant = self.pace_refill(cache, 0, need, horizon);
+                if grant >= need.max(48) {
+                    resume = grant;
+                    self.cpu_jit.record_resume(ctx.pc, target);
+                    break;
+                }
+            }
         }
-        let rsp = &mut self.cartridge.as_deref_mut().unwrap().rsp;
-        if self.cpu_jit.rsp_debt > 0 {
-            let r = rsp.run_quiet_jit_prefer(u64::from(self.cpu_jit.rsp_debt), cache) as u32;
-            self.cpu_jit.rsp_debt -= r;
-            self.cpu_jit.rsp_ran += r;
+        if resume == 0 {
+            self.sync_rdp_guard_flag();
+            if self.pace_lag() != 0 {
+                self.cpu_jit_abort(cache, 0);
+            } else {
+                self.pace_commit(cache);
+            }
         }
-        let mut safe = u32::from(rsp.safe_steps_with(cache));
-        let mut avail = safe.saturating_sub(self.cpu_jit.rsp_debt);
-        if avail < min_steps && self.cpu_jit.rsp_debt > 0 {
-            let d = self.cpu_jit.rsp_debt;
-            rsp.run_quiet_unchecked_with_cache(u64::from(d), cache);
-            self.cpu_jit.rsp_ran += d;
-            self.cpu_jit.rsp_debt = 0;
-            safe = u32::from(rsp.safe_steps_with(cache));
-            avail = safe;
-        }
-        if avail < min_steps {
-            self.cpu_jit.rsp_chunk_rem = 0;
-            return 0;
-        }
-        let new_rem = left_cap.min(avail);
-        self.cpu_jit.rsp_chunk_rem = new_rem;
-        new_rem
+        let delta = self.cpu.steps.wrapping_sub(steps0) as u32;
+        let jit = &mut self.cpu_jit;
+        jit.bridge_done += delta;
+        jit.residency.bridge_steps += u64::from(delta);
+        jit.rsp_chunk_rem = resume;
+        let sys = self.system.as_ref().unwrap();
+        jit.ctx.pc = self.cpu.pc;
+        jit.ctx.next_pc = self.cpu.next_pc;
+        jit.ctx.in_delay = u32::from(sys.delay);
+        jit.ctx.prev_pc = prev;
+        jit.ctx.hi = self.cpu.hi;
+        jit.ctx.lo = self.cpu.lo;
+        jit.ctx.cop0_status = sys.status;
+        jit.ctx.cop0_cause = sys.cause;
+        jit.ctx.cop0_compare = sys.compare;
+        jit.ctx.cop0_epc = sys.epc as u32;
+        jit.ctx.cop0_count = ctx.cop0_count.wrapping_add(delta);
+        resume
     }
 
     /// Runtime helper imported by compiled VR4300 JIT modules (`e.x`): execute rare burst-safe ops
@@ -2806,7 +3030,7 @@ impl Machine {
                             };
                             cart.tlb.context as u32
                         }
-                        9 => sys.count.wrapping_add(cur_done),
+                        9 => self.cpu_jit.ctx.cop0_count.wrapping_add(cur_done),
                         11 => sys.compare,
                         12 => sys.status,
                         13 => sys.cause,
@@ -2908,7 +3132,7 @@ impl Machine {
         if self.cartridge.is_none() {
             return 0;
         }
-        let jit_cap = if rsp_mode == 1 || rsp_mode == 2 {
+        let jit_cap = if rsp_mode == 1 {
             if rsp_dma_rem > 1 {
                 max_burst.min(u64::from(rsp_dma_rem - 1))
             } else {
@@ -2931,6 +3155,9 @@ impl Machine {
                 self.rdp_guard_active,
                 Some(&cache),
             );
+            if res.0 == 0 && !self.pace_in_step() {
+                self.cpu_jit_abort(&cache, 0);
+            }
             self.cartridge.as_deref_mut().unwrap().rsp.put_imem_cache(cache);
             res
         } else {
@@ -2955,15 +3182,12 @@ impl Machine {
             return 0;
         }
         self.par_frame.calls += jit_done;
-        // Self-tuning profitability guard: if after 512 entries this module averaged < 64
-        // steps/entry (e.g. RSP-chopped early boot/menu phase), detach into a deterministic
-        // frame-counted cooldown + re-profile cycle so later gameplay phases still compile!
-        if self.cpu_jit.check_profitability() {
-            self.icache.clear_jit_traps(&mut self.cpu_jit.jit_traps, &self.ram);
-            self.icache.invalidate_v2s();
-            self.cpu_jit.pause_for_cooldown(&self.dirty);
-            self.cpu_jit_active = false;
-            self.cpu_jit_collecting = false;
+        if self.fault.is_some() {
+            self.par_frame.in_frame = false;
+            return 2;
+        }
+        if rsp_mode == 2 && self.cpu_jit.ctx.exit_reason == 7 {
+            return 1;
         }
         if fold_idle {
             let pc = self.cpu.pc;
@@ -2994,7 +3218,7 @@ impl Machine {
     /// Cheap pre-check matching `try_run_cpu_jit`'s delay/COP0 status gates so callers
     /// skip `lookup_vpc` (and false miss accounting) when `CU1=0`, `FR` mismatches, or
     /// `delay` is set (preserving `rdp_guard_seen` inside `try_run_cpu_jit`).
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(any(test, target_arch = "wasm32"))]
     #[inline(always)]
     fn can_enter_cpu_jit(&self) -> bool {
         if self.system.as_ref().is_some_and(|s| s.delay) {
@@ -3089,23 +3313,23 @@ impl Machine {
         if rem_cap < min_steps {
             return (0, pc);
         }
+        self.cpu_jit.wasm_done = 0;
+        self.cpu_jit.wasm_committed = 0;
+        self.cpu_jit.bridge_done = 0;
         let (init_rem, has_rsp) = if let Some(cache) = rsp_cache {
-            let safe = u32::from(
-                self.cartridge.as_deref().unwrap().rsp.safe_steps_with(cache),
-            );
-            let chunk = rem_cap.min(safe);
+            let chunk = self.pace_refill(cache, 0, min_steps, rem_cap);
             if chunk < min_steps {
+                if !self.pace_in_step() {
+                    self.cpu_jit_abort(cache, 0);
+                }
                 return (0, pc);
             }
             self.cpu_jit.rsp_cache_ptr = cache as *const rsp::ImemCache as usize;
             self.cpu_jit.rsp_rem_cap = rem_cap;
-            self.cpu_jit.rsp_total_done = 0;
-            self.cpu_jit.rsp_debt = 0;
-            self.cpu_jit.rsp_ran = 0;
             self.cpu_jit.rsp_chunk_rem = chunk;
+            self.cpu_jit.bridge_mask = tlb_mask;
             (chunk, 1u32)
         } else {
-            self.cpu_jit.rsp_cache_ptr = 0;
             (rem_cap, 0u32)
         };
 
@@ -3167,51 +3391,44 @@ impl Machine {
             has_rsp,
         );
 
-        let total_done = if let Some(cache) = rsp_cache {
+        let wasm_done = if rsp_cache.is_some() {
             self.cpu_jit.rsp_cache_ptr = 0;
-            let final_ran = self.cpu_jit.rsp_chunk_rem.saturating_sub(new_rem);
-            let td = self.cpu_jit.rsp_total_done + final_ran;
-            let rem_debt = self.cpu_jit.rsp_debt + final_ran;
-            if rem_debt > 0 {
-                let rsp = &mut self.cartridge.as_deref_mut().unwrap().rsp;
-                rsp.run_quiet_unchecked_with_cache(u64::from(rem_debt), cache);
-            }
-            if td > 0 {
-                self.cartridge
-                    .as_deref_mut()
-                    .unwrap()
-                    .rsp
-                    .advance_dma_countdown(td);
-                self.profile.rsp_steps += u64::from(td);
-            }
-            td
+            let retired = self.cpu_jit.rsp_chunk_rem - new_rem;
+            self.pace_note(retired);
+            self.cpu_jit.wasm_done + retired
         } else {
-            init_rem.saturating_sub(new_rem)
+            init_rem - new_rem
         };
-
         let ctx = self.cpu_jit.ctx;
         let er = (ctx.exit_reason as usize).min(7);
         self.cpu_jit.exit_counts[er] = self.cpu_jit.exit_counts[er].saturating_add(1);
+        self.cpu.hi = ctx.hi;
+        self.cpu.lo = ctx.lo;
+        self.cpu.pc = ctx.pc;
+        self.cpu.next_pc = ctx.next_pc;
+        if let Some(sys) = self.system.as_mut() {
+            sys.status = ctx.cop0_status;
+        }
+        let pending = wasm_done - self.cpu_jit.wasm_committed;
+        self.commit_burst_clocks(u64::from(pending), ctx.in_delay != 0);
+        let (drained, prev) = if let Some(cache) = rsp_cache {
+            self.cpu_jit_drain(cache, ctx.prev_pc)
+        } else {
+            (0, ctx.prev_pc)
+        };
+        let total = wasm_done + self.cpu_jit.bridge_done + drained;
+        self.cpu_jit.hits = self.cpu_jit.hits.saturating_add(1);
+        self.cpu_jit.residency.entries += 1;
+        self.cpu_jit.jit_steps = self.cpu_jit.jit_steps.wrapping_add(u64::from(wasm_done));
         if ctx.self_mod != 0 {
-            self.cpu_jit.invalidate(&self.dirty);
-            self.icache.clear_jit_traps(&mut self.cpu_jit.jit_traps, &self.ram);
+            self.invalidate_cpu_jit();
             self.icache.invalidate_v2s();
+        } else if self.cpu_jit.check_profitability() {
+            self.cpu_jit.park(&self.ram, &self.dirty, &mut self.icache);
             self.cpu_jit_active = false;
-            self.cpu_jit_collecting = self.cpu_jit.collecting;
+            self.cpu_jit_collecting = false;
         }
-        if total_done > 0 {
-            self.cpu_jit.hits = self.cpu_jit.hits.saturating_add(1);
-            self.cpu_jit.jit_steps = self.cpu_jit.jit_steps.wrapping_add(u64::from(total_done));
-            self.cpu.hi = ctx.hi;
-            self.cpu.lo = ctx.lo;
-            self.cpu.pc = ctx.pc;
-            self.cpu.next_pc = ctx.next_pc;
-            if let Some(sys) = self.system.as_mut() {
-                sys.status = ctx.cop0_status;
-            }
-            self.commit_burst_clocks(u64::from(total_done), ctx.in_delay != 0);
-        }
-        (u64::from(total_done), ctx.prev_pc)
+        (u64::from(total), prev)
     }
 
     /// Enable or disable native nanosecond wall-clock subsystem profiling.
@@ -3376,6 +3593,10 @@ impl Machine {
             cart.audio.clear_output();
             let init_status = self.system.as_ref().map_or(0, |s| s.status);
             let fpu_fr = (init_status & cop0::FR != 0) || (init_status == cop0::STATUS_RESET);
+            #[cfg(target_arch = "wasm32")]
+            {
+                self.cpu_jit_active = self.cpu_jit.tick_park(&self.ram, &self.dirty, &mut self.icache);
+            }
             self.cpu_jit.tlb_seen |= cart.tlb.has_active_mappings();
             self.cpu_jit_collecting = self.cpu_jit.on_frame_begin(
                 &self.ram,
@@ -3488,7 +3709,7 @@ impl Machine {
                             }
                             _ => (0u8, 0u32),
                         };
-                        let jit_cap = if rsp_mode != 0 && rsp_dma_rem > 1 {
+                        let jit_cap = if rsp_mode == 1 && rsp_dma_rem > 1 {
                             max_burst.min(u64::from(rsp_dma_rem - 1))
                         } else {
                             max_burst
@@ -3507,6 +3728,9 @@ impl Machine {
                                 false,
                                 Some(&cache),
                             );
+                            if res.0 == 0 && !self.pace_in_step() {
+                                self.cpu_jit_abort(&cache, 0);
+                            }
                             self.cartridge.as_deref_mut().unwrap().rsp.put_imem_cache(cache);
                             res
                         } else {
@@ -3529,12 +3753,11 @@ impl Machine {
                         };
                         if jit_done > 0 {
                             calls += jit_done;
-                            if self.cpu_jit.check_profitability() {
-                                self.icache.clear_jit_traps(&mut self.cpu_jit.jit_traps, &self.ram);
-                                self.icache.invalidate_v2s();
-                                self.cpu_jit.pause_for_cooldown(&self.dirty);
-                                self.cpu_jit_active = false;
-                                self.cpu_jit_collecting = false;
+                            if let Some(fault) = self.fault {
+                                return Err(fault);
+                            }
+                            if rsp_mode == 2 && self.cpu_jit.ctx.exit_reason == 7 {
+                                continue;
                             }
                             if fold_idle {
                                 let pc = self.cpu.pc;

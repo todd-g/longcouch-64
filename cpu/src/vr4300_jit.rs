@@ -11,8 +11,8 @@
 //! - 2 KiB per-page `safe_store_map` byte table so stores to ANY data page inline
 //!   in 2 Wasm ops with zero cross-instance calls.
 //! - Compile-time `oob_mask` and zero-cost `RDP_GUARD` elision in GPU-RDP mode.
-//! - In-Wasm RSP chunk refill (`e.r`) so active RSP chunks never bounce out of
-//!   `run()` or spill pinned GPRs.
+//! - In-Wasm RSP refill and an interpreter bridge share `e.r`. Only the bridge
+//!   spills pinned GPRs to cross an exact device boundary.
 //! - Inline 32-bit `MULT`/`MULTU`/`DIV`/`DIVU` and pure-integer in-module IEEE-754
 //!   single-precision `MUL.S`/`ADD.S`/`SUB.S`/`C.cond.S`/`ABS.S`/`NEG.S`/`MOV.S`
 //!   (ZERO host floating point per `LLP 0001#d1`!).
@@ -311,6 +311,19 @@ fn merge_surviving_plan(plan: &mut PendingPlan, prev: &PendingPlan) {
     }
 }
 
+/// Cumulative host diagnostics. The governor compares deltas over 512 entries.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Residency {
+    pub entries: u64,
+    pub refills: u64,
+    pub bridges: u64,
+    pub bridge_steps: u64,
+    pub aborts: u64,
+    pub parks: u64,
+    pub resumes: u64,
+    pub cross_chunk: u64,
+}
+
 /// Transient VR4300 JIT profiler + active module state on `Machine`.
 /// Never serialized into snapshots or checkpoints.
 pub struct Vr4300Jit {
@@ -324,7 +337,7 @@ pub struct Vr4300Jit {
     /// Most recently attached plan + hash, preserved across restore-driven invalidations
     /// so rollback replay re-offers it from host cache if live RAM still matches.
     last_plan: Option<(PendingPlan, u64)>,
-    /// Most recent module that passed the `hits == 512` profitability check, so a
+    /// Most recent module that passed a 512-entry profitability check, so a
     /// speculative phase-change re-profile that fails profitability rolls back instantly
     /// from the host's Wasm cache instead of detaching JIT for a long cooldown.
     prev_profitable: Option<(PendingPlan, u64)>,
@@ -376,18 +389,22 @@ pub struct Vr4300Jit {
     /// Transient in-Wasm RSP chunk refill state (valid strictly during one `jit_fn` call).
     pub rsp_cache_ptr: usize,
     pub rsp_rem_cap: u32,
-    pub rsp_total_done: u32,
+    pub wasm_done: u32,
     pub rsp_debt: u32,
-    pub rsp_ran: u32,
+    pub wasm_committed: u32,
     pub rsp_chunk_rem: u32,
-    pub rsp_lead_active: bool,
+    pub bridge_done: u32,
+    pub bridge_mask: u64,
     /// Direct-mapped virtual-PC lookup table + inline KUSEG data-TLB cache block.
     pub lut: Box<JitLutBlock>,
     pub buf: Vec<u8>,
     pub hits: u32,
     pub misses: u32,
-    /// Per-module `oc_cpu_jit_rsp_refill` host boundary crossings (for profitability guard).
-    pub rsp_refills: u32,
+    pub(crate) residency: Residency,
+    cost_base: Residency,
+    steps_base: u64,
+    park_left: u32,
+    parks: u8,
     /// Per-burst `lookup_vpc` miss counter accumulated deterministically between frames.
     lookup_misses: Cell<u32>,
     /// Rolling-window counters for deterministic phase-change re-profiling.
@@ -452,16 +469,21 @@ impl Vr4300Jit {
             tlb_mask_gen: 0,
             rsp_cache_ptr: 0,
             rsp_rem_cap: 0,
-            rsp_total_done: 0,
+            wasm_done: 0,
             rsp_debt: 0,
-            rsp_ran: 0,
+            wasm_committed: 0,
             rsp_chunk_rem: 0,
-            rsp_lead_active: false,
+            bridge_done: 0,
+            bridge_mask: 0,
             lut: JitLutBlock::new_boxed(),
             buf: Vec::new(),
             hits: 0,
             misses: 0,
-            rsp_refills: 0,
+            residency: Residency::default(),
+            cost_base: Residency::default(),
+            steps_base: 0,
+            park_left: 0,
+            parks: 0,
             lookup_misses: Cell::new(0),
             win_misses: 0,
             win_hits_base: 0,
@@ -507,7 +529,10 @@ impl Vr4300Jit {
         self.rdp_mask_key = (usize::MAX, 0, 0, 0);
         self.hits = 0;
         self.misses = 0;
-        self.rsp_refills = 0;
+        self.cost_base = self.residency;
+        self.steps_base = self.jit_steps;
+        self.park_left = 0;
+        self.parks = 0;
         self.lookup_misses.set(0);
         self.win_misses = 0;
         self.win_hits_base = 0;
@@ -646,30 +671,83 @@ impl Vr4300Jit {
         sig
     }
 
-    /// Check the per-module profitability guard at 512 entries: returns `true` when this
-    /// module averaged `< 64` steps per weighted Wasm/host crossing (`hits + rsp_refills / 4`),
-    /// or has high lookup-miss churn with low steps/hit, e.g. RSP-chopped or flat gameplay.
-    /// Resets `pause_cooldown` once profitable.
+    #[inline(never)]
+    fn copy_last_plan(&self) -> Option<(PendingPlan, u64)> {
+        self.last_plan.clone()
+    }
+
+    // @ref LLP 0002#d1 — fixed emulated costs, independent of host speed.
     #[cfg(any(test, target_arch = "wasm32"))]
     #[inline]
     pub(crate) fn check_profitability(&mut self) -> bool {
-        if self.hits != 512 {
+        if self.hits == 0 || self.hits & 511 != 0 {
             return false;
         }
-        let cur_steps = self.jit_steps.saturating_sub(self.attach_steps_base);
-        let crossings = 512u64 + u64::from(self.rsp_refills >> 2);
-        let total_misses = self.misses.saturating_add(self.lookup_misses.get());
-        if cur_steps < crossings * 64
-            || (total_misses >= 1_536 && cur_steps < 512 * 192)
-        {
-            true
-        } else {
-            self.pause_cooldown = 0;
-            if self.last_plan.is_some() {
-                self.prev_profitable = self.last_plan.clone();
-            }
-            false
+        let old = self.cost_base;
+        let now = self.residency;
+        let cost = 150 * 512
+            + 30 * (now.refills - old.refills)
+            + 100 * (now.bridges - old.bridges)
+            + (now.bridge_steps - old.bridge_steps)
+            + 100 * (now.aborts - old.aborts);
+        let steps = self.jit_steps - self.steps_base;
+        self.steps_base = self.jit_steps;
+        self.cost_base = now;
+        if steps < cost + cost / 4 {
+            return true;
         }
+        self.parks = 0;
+        self.pause_cooldown = 0;
+        if self.prev_profitable.as_ref().map(|p| p.1) != Some(self.active_hash) {
+            self.prev_profitable = self.copy_last_plan();
+        }
+        false
+    }
+
+    #[cfg(any(test, target_arch = "wasm32"))]
+    pub(crate) fn park(
+        &mut self,
+        ram: &[u8],
+        dirty: &crate::pages::DirtyPages,
+        icache: &mut crate::pages::ICache,
+    ) {
+        icache.invalidate_v2s();
+        if self.parks >= 3 {
+            icache.clear_jit_traps(&mut self.jit_traps, ram);
+            // A once-profitable module can itself go cold. Never re-offer it to itself.
+            if self.prev_profitable.as_ref().map(|p| p.1) == Some(self.active_hash) {
+                self.prev_profitable = None;
+            }
+            self.pause_for_cooldown(dirty);
+            return;
+        }
+        // clear_jit_traps consumes its list. Keep the original for rearm_traps.
+        icache.clear_jit_traps(&mut self.jit_traps.clone(), ram);
+        self.park_left = (30 << self.parks).min(480);
+        self.parks += 1;
+        self.residency.parks += 1;
+        self.collecting = false;
+    }
+
+    /// Check the watched epoch *before* rearm_traps acknowledges it.
+    #[cfg(any(test, target_arch = "wasm32"))]
+    pub(crate) fn tick_park(
+        &mut self,
+        ram: &[u8],
+        dirty: &crate::pages::DirtyPages,
+        icache: &mut crate::pages::ICache,
+    ) -> bool {
+        if self.park_left != 0 {
+            self.park_left -= 1;
+            if self.park_left == 0 {
+                if self.check_pages_clean(dirty) {
+                    self.rearm_traps(ram, dirty, icache);
+                } else {
+                    self.jit_traps.clear();
+                }
+            }
+        }
+        self.park_left == 0 && self.fn_idx != 0
     }
 
     /// Detach an unprofitable early-phase module and schedule a deterministic frame-counted
@@ -953,6 +1031,19 @@ impl Vr4300Jit {
         None
     }
 
+    #[cfg(any(test, target_arch = "wasm32"))]
+    pub(crate) fn record_resume(&mut self, start: u64, target: u32) {
+        self.residency.resumes += 1;
+        if self.active_blocks > CHUNK_BLOCKS as u32 {
+            let lo = start as u32;
+            let entry = self.lut.lut[(((lo >> 2) ^ (lo >> 13)) as usize) & LUT_MASK];
+            let chunk = |packed: u32| (packed & 1023) >> CHUNK_SHIFT;
+            if entry as u32 == lo && chunk((entry >> 32) as u32) != chunk(target) {
+                self.residency.cross_chunk += 1;
+            }
+        }
+    }
+
     /// Fast O(1) check whether `vpc` is a compiled hot loop header (bit 63 set in LUT entry).
     #[inline(always)]
     pub fn is_loop_header(&self, vpc: u64) -> bool {
@@ -990,6 +1081,9 @@ impl Vr4300Jit {
     /// Called once per frame at frame start (`rdp_begin_frame` / `run_frame`).
     /// Returns the updated `collecting` flag so `Machine` can mirror it cheaply.
     pub fn on_frame_begin(&mut self, ram: &[u8], fpu_fr: bool, rdp_guard_now: bool) -> bool {
+        if self.park_left != 0 {
+            return false;
+        }
         if rdp_guard_now {
             self.rdp_guard_seen = true;
         }
@@ -1001,7 +1095,7 @@ impl Vr4300Jit {
         // Re-offer preserved plan immediately after a restore-driven invalidation if live RAM
         // and execution mode still match its hash; otherwise fall back to normal profiling.
         if self.fn_idx == 0 && self.pending_hash == 0 {
-            if let Some((plan, saved_hash)) = self.last_plan.clone() {
+            if let Some((plan, saved_hash)) = self.copy_last_plan() {
                 if plan.fpu_fr == fpu_fr
                     && (!self.rdp_guard_seen || plan.has_rdp_guard)
                     && (!self.tlb_seen || plan.has_tlb)
@@ -1262,7 +1356,7 @@ impl Vr4300Jit {
                 && cur_steps >= u64::from(self.hits) * 128
                 && self.last_plan.is_some()
             {
-                self.prev_profitable = self.last_plan.clone();
+                self.prev_profitable = self.copy_last_plan();
             }
             if let Some((ref cur, cur_hash)) = self.last_plan {
                 if cur.fpu_fr == plan.fpu_fr
@@ -1392,7 +1486,10 @@ impl Vr4300Jit {
         self.tlb_mask_gen = 0;
         self.hits = 0;
         self.misses = 0;
-        self.rsp_refills = 0;
+        self.cost_base = self.residency;
+        self.steps_base = self.jit_steps;
+        self.park_left = 0;
+        self.parks = 0;
         self.lookup_misses.set(0);
         self.win_misses = 0;
         self.win_hits_base = 0;
@@ -1512,6 +1609,7 @@ fn fnv64_u64(mut h: u64, v: u64) -> u64 {
 
 fn hash_plan(ram: &[u8], plan: &PendingPlan) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325
+        ^ 0x4252_4944_4745_0001 // bridge ABI v1
         ^ u64::from(plan.fpu_fr)
         ^ (u64::from(plan.has_rdp_guard) << 1)
         ^ (u64::from(plan.has_tlb) << 2);
@@ -2899,11 +2997,13 @@ impl WasmBuf {
 
     /// Emit compact exit to unified `$exit` epilogue with dynamic `pc` in `L_BR_TGT`.
     #[inline(never)]
-    fn emit_exit_dyn_pc(&mut self, prev_pc: u64, sub_rem: u32, reason: i32) {
+    fn emit_exit_dyn_pc(&mut self, prev_pc: Option<u64>, sub_rem: u32, reason: i32) {
         self.local_get(L_BR_TGT);
         self.local_set(L_EXIT_PC);
-        self.i32_const(prev_pc as i32);
-        self.local_set(L_PREV_PC32);
+        if let Some(pc) = prev_pc {
+            self.i32_const(pc as i32);
+            self.local_set(L_PREV_PC32);
+        }
         self.i32_const(0);
         self.local_set(L_EXIT_IN_DELAY);
         if sub_rem != 0 {
@@ -4577,7 +4677,7 @@ impl WasmBuf {
     }
 
     #[inline(never)]
-    fn emit_jump_dynamic(&mut self, prev_pc: u64) {
+    fn emit_jump_dynamic(&mut self, prev_pc: Option<u64>) {
         // Reject non-canonical 64-bit targets OR misaligned targets (`lo & 3 != 0`),
         // which also prevents `-1` (`0xFFFF_FFFF_FFFF_FFFF`) from colliding with the
         // empty LUT sentinel `0x0000_0000_FFFF_FFFF`.
@@ -4639,8 +4739,10 @@ impl WasmBuf {
             self.end();
         }
 
-        self.i32_const(prev_pc as i32);
-        self.local_set(L_PREV_PC32);
+        if let Some(pc) = prev_pc {
+            self.i32_const(pc as i32);
+            self.local_set(L_PREV_PC32);
+        }
         if !self.multi_chunk {
             self.local_get(L_T1);
             self.i32_const(1023);
@@ -4697,7 +4799,7 @@ impl SelfModExitInfo {
                 w.emit_exit_body(target_pc, Some(delay_pc), retired_after, 6);
             }
             SelfModExitInfo::DelayDyn { delay_pc, retired_after } => {
-                w.emit_exit_dyn_pc(delay_pc, retired_after, 6);
+                w.emit_exit_dyn_pc(Some(delay_pc), retired_after, 6);
             }
         }
     }
@@ -8834,13 +8936,14 @@ fn emit_chunk_function(
     }
     w.loop_(); // $dispatch (depth 2 if single, 3 if multi)
 
-    for _ in 0..n {
+    let bridge_depth = w.depth + 1;
+    for _ in 0..=n {
         w.block();
     }
     w.local_get(L_BLK);
     w.op(0x0E); // br_table
-    w.uleb(n as u32);
-    for i in 0..n {
+    w.uleb(n as u32 + 1); // index n is the shared RSP bridge
+    for i in 0..=n {
         w.uleb(i as u32);
     }
     w.uleb(0);
@@ -8875,12 +8978,18 @@ fn emit_chunk_function(
         w.local_get(L_REM);
         w.i32_const(max_steps as i32);
         w.call(FN_IMP_RSP);
-        w.local_set(L_REM);
-        w.end();
-        w.local_get(L_REM);
+        w.local_tee(L_REM);
         w.i32_const(max_steps as i32);
         w.op(0x49);
         w.if_();
+        w.local_get(L_CTX);
+        w.i64_const(blk.start_vpc as i64);
+        w.i64_store(3, CpuJitCtx::OFF_PC);
+        // Index n is statically known here. Branch straight to its label
+        // so this cold edge doesn't add a backedge to every hot block.
+        w.br(w.depth - bridge_depth);
+        w.end();
+        w.else_();
         w.emit_exit_body(blk.start_vpc, None, 0, 0);
         w.end();
         w.end();
@@ -9023,7 +9132,7 @@ fn emit_chunk_function(
                                 w.local_set(L_LAST_ST);
                             }
                         }
-                        w.emit_jump_dynamic(delay_vpc);
+                        w.emit_jump_dynamic(Some(delay_vpc));
                     }
                     _ => {
                         let tgt = static_branch_target(br_vpc, br).unwrap();
@@ -9169,6 +9278,47 @@ fn emit_chunk_function(
         }
     }
 
+    // Only the cold, short-grant path spills registers. The bridge may change
+    // even read-only pinned registers and may resume in a different chunk.
+    w.end(); // $bridge
+    w.flush_pinned_written();
+    w.local_get(L_CTX);
+    w.local_get(L_PREV_PC32);
+    w.op(0xAC);
+    w.i64_store(3, CpuJitCtx::OFF_PREV_PC);
+    w.local_get(L_CTX);
+    w.local_get(L_REM);
+    w.i32_const(i32::MIN);
+    w.call(FN_IMP_RSP);
+    w.local_set(L_REM);
+    w.load_all_pinned();
+    if has_tiny_back {
+        w.local_get(L_DONE);
+        w.local_set(L_LAST_ST);
+    }
+    w.local_get(L_CTX);
+    w.i32_load(2, CpuJitCtx::OFF_PREV_PC);
+    w.local_set(L_PREV_PC32);
+    w.local_get(L_CTX);
+    w.i64_load(3, CpuJitCtx::OFF_PC);
+    w.local_set(L_BR_TGT);
+    w.local_get(L_REM);
+    w.op(0x45);
+    w.if_();
+    w.local_get(L_BR_TGT);
+    w.local_set(L_EXIT_PC);
+    w.local_get(L_CTX);
+    w.i64_load(3, CpuJitCtx::OFF_NEXT_PC);
+    w.local_set(L_EXIT_NEXT);
+    w.local_get(L_CTX);
+    w.i32_load(2, CpuJitCtx::OFF_IN_DELAY);
+    w.local_set(L_EXIT_IN_DELAY);
+    w.i32_const(7);
+    w.local_set(L_EXIT_REASON);
+    w.br_exit();
+    w.end();
+    w.emit_jump_dynamic(None);
+
     w.end(); // end loop $dispatch
     if multi_chunk {
         w.end(); // end block $hop
@@ -9228,23 +9378,14 @@ fn emit_chunk_function(
     w.b
 }
 
+#[inline(never)]
 fn push_section(out: &mut Vec<u8>, id: u8, payload: &[u8]) {
     out.push(id);
-    let mut len = payload.len() as u32;
-    loop {
-        let mut byte = (len & 0x7F) as u8;
-        len >>= 7;
-        if len != 0 {
-            byte |= 0x80;
-        }
-        out.push(byte);
-        if len == 0 {
-            break;
-        }
-    }
+    push_uleb(out, payload.len() as u32);
     out.extend_from_slice(payload);
 }
 
+#[inline(never)]
 fn push_uleb(buf: &mut Vec<u8>, mut v: u32) {
     loop {
         let mut byte = (v & 0x7F) as u8;
@@ -9257,11 +9398,6 @@ fn push_uleb(buf: &mut Vec<u8>, mut v: u32) {
             break;
         }
     }
-}
-
-fn push_str(buf: &mut Vec<u8>, s: &str) {
-    push_uleb(buf, s.len() as u32);
-    buf.extend_from_slice(s.as_bytes());
 }
 
 fn emit_module_for_plan(
@@ -9294,45 +9430,31 @@ fn emit_module_for_plan(
     // 8: rsp_refill:     (i32, i32, i32) -> (i32)
     // 9: fpu_unary:      (i32, i32, i32, i32, i32) -> (i32)
     // 10: tlb_resolve:   (i32, i64, i32, i32) -> (i32)
-    let mut type_sec = Vec::with_capacity(128);
-    push_uleb(&mut type_sec, 11);
-    type_sec.extend_from_slice(&[0x60, 2, 0x7F, 0x7F, 1, 0x7F]);
-    type_sec.extend_from_slice(&[0x60, 4, 0x7F, 0x7F, 0x7F, 0x7F, 0]);
-    type_sec.extend_from_slice(&[0x60, 4, 0x7F, 0x7F, 0x7F, 0x7E, 1, 0x7F]);
-    type_sec.extend_from_slice(&[0x60, 4, 0x7F, 0x7F, 0x7F, 0x7F, 1, 0x7F]);
-    type_sec.extend_from_slice(&[0x60, 1, 0x7F, 1, 0x7F]);
-    type_sec.extend_from_slice(&[0x60, 6, 0x7F, 0x7F, 0x7F, 0x7F, 0x7F, 0x7F, 1, 0x7F]);
-    type_sec.extend_from_slice(&[0x60, 7, 0x7F, 0x7F, 0x7F, 0x7F, 0x7F, 0x7F, 0x7F, 1, 0x7F]);
-    type_sec.extend_from_slice(&[
+    // Fixed ABI: embed the unchanged sections once instead of assembling
+    // identical vectors for every new plan. Bridge requests still use e.r.
+    push_section(out, 1, &[
+        11,
+        0x60, 2, 0x7F, 0x7F, 1, 0x7F,
+        0x60, 4, 0x7F, 0x7F, 0x7F, 0x7F, 0,
+        0x60, 4, 0x7F, 0x7F, 0x7F, 0x7E, 1, 0x7F,
+        0x60, 4, 0x7F, 0x7F, 0x7F, 0x7F, 1, 0x7F,
+        0x60, 1, 0x7F, 1, 0x7F,
+        0x60, 6, 0x7F, 0x7F, 0x7F, 0x7F, 0x7F, 0x7F, 1, 0x7F,
+        0x60, 7, 0x7F, 0x7F, 0x7F, 0x7F, 0x7F, 0x7F, 0x7F, 1, 0x7F,
         0x60, 10, 0x7F, 0x7F, 0x7F, 0x7F, 0x7F, 0x7F, 0x7F, 0x7F, 0x7E, 0x7F, 1, 0x7F,
+        0x60, 3, 0x7F, 0x7F, 0x7F, 1, 0x7F,
+        0x60, 5, 0x7F, 0x7F, 0x7F, 0x7F, 0x7F, 1, 0x7F,
+        0x60, 4, 0x7F, 0x7E, 0x7F, 0x7F, 1, 0x7F,
     ]);
-    type_sec.extend_from_slice(&[0x60, 3, 0x7F, 0x7F, 0x7F, 1, 0x7F]);
-    type_sec.extend_from_slice(&[0x60, 5, 0x7F, 0x7F, 0x7F, 0x7F, 0x7F, 1, 0x7F]);
-    type_sec.extend_from_slice(&[0x60, 4, 0x7F, 0x7E, 0x7F, 0x7F, 1, 0x7F]);
-    push_section(out, 1, &type_sec);
-
-    // Imports (memory + f, d, s, x, r)
-    let mut imp_sec = Vec::with_capacity(96);
-    push_uleb(&mut imp_sec, 6);
-    push_str(&mut imp_sec, "e");
-    push_str(&mut imp_sec, "m");
-    imp_sec.extend_from_slice(&[0x02, 0x00, 0x01]);
-    push_str(&mut imp_sec, "e");
-    push_str(&mut imp_sec, "f");
-    imp_sec.extend_from_slice(&[0x00, 0]);
-    push_str(&mut imp_sec, "e");
-    push_str(&mut imp_sec, "d");
-    imp_sec.extend_from_slice(&[0x00, 1]);
-    push_str(&mut imp_sec, "e");
-    push_str(&mut imp_sec, "s");
-    imp_sec.extend_from_slice(&[0x00, 2]);
-    push_str(&mut imp_sec, "e");
-    push_str(&mut imp_sec, "x");
-    imp_sec.extend_from_slice(&[0x00, 3]);
-    push_str(&mut imp_sec, "e");
-    push_str(&mut imp_sec, "r");
-    imp_sec.extend_from_slice(&[0x00, 8]);
-    push_section(out, 2, &imp_sec);
+    push_section(out, 2, &[
+        6,
+        1, b'e', 1, b'm', 2, 0, 1, // memory
+        1, b'e', 1, b'f', 0, 0,
+        1, b'e', 1, b'd', 0, 1,
+        1, b'e', 1, b's', 0, 2,
+        1, b'e', 1, b'x', 0, 3,
+        1, b'e', 1, b'r', 0, 8,
+    ]);
 
     let num_chunks = blocks.len().div_ceil(CHUNK_BLOCKS);
     let multi_chunk = num_chunks > 1;
@@ -9361,12 +9483,8 @@ fn emit_module_for_plan(
     }
 
     // Export "run" -> FN_RUN
-    let mut exp_sec = Vec::with_capacity(16);
-    push_uleb(&mut exp_sec, 1);
-    push_str(&mut exp_sec, "run");
-    exp_sec.push(0x00);
-    push_uleb(&mut exp_sec, FN_RUN);
-    push_section(out, 7, &exp_sec);
+    const _: () = assert!(FN_RUN < 128);
+    push_section(out, 7, &[1, 3, b'r', b'u', b'n', 0, FN_RUN as u8]);
 
     // Code
     let has_tiny_back = blocks.iter().any(is_block_idle_foldable)
@@ -9453,63 +9571,269 @@ fn emit_module_for_plan(
         if emit_tlb { WASM_FN_TLB_RESOLVE } else { STUB },
         if emit_tlb { &tlb_slow } else { STUB },
     ];
+    // Single- and multi-chunk modules share one code section. Append each
+    // generated body in dispatch order and drop it before building the next.
+    #[inline(never)]
+    fn push_body(section: &mut Vec<u8>, body: &[u8]) {
+        push_uleb(section, body.len() as u32);
+        section.extend_from_slice(body);
+    }
     let helpers_bytes: usize = helpers.iter().map(|b| b.len() + 5).sum();
-    if !multi_chunk {
-        let b_run = emit_chunk_function(
-            &blocks,
-            0,
+    let mut code = Vec::with_capacity(helpers_bytes + blocks.len() * 110 + 512);
+    push_uleb(&mut code, defined_fns as u32);
+    for body in helpers {
+        push_body(&mut code, body);
+    }
+    if multi_chunk {
+        push_body(&mut code, &emit_run_trampoline(num_chunks));
+    }
+    for (i, chunk) in blocks.chunks(CHUNK_BLOCKS).enumerate() {
+        let body = emit_chunk_function(
+            chunk,
+            i * CHUNK_BLOCKS,
             &plan.pages,
             &vpc_to_target,
             plan,
             has_tiny_back,
-            false,
+            multi_chunk,
         );
-        let mut code_sec = Vec::with_capacity(helpers_bytes + b_run.len() + 48);
-        push_uleb(&mut code_sec, defined_fns as u32);
-        for body in &helpers {
-            push_uleb(&mut code_sec, body.len() as u32);
-            code_sec.extend_from_slice(body);
-        }
-        push_uleb(&mut code_sec, b_run.len() as u32);
-        code_sec.extend_from_slice(&b_run);
-        push_section(out, 10, &code_sec);
-    } else {
-        let b_run = emit_run_trampoline(num_chunks);
-        let mut chunk_bodies: Vec<Vec<u8>> = Vec::with_capacity(num_chunks);
-        for c in 0..num_chunks {
-            let cs = c * CHUNK_BLOCKS;
-            let ce = (cs + CHUNK_BLOCKS).min(blocks.len());
-            chunk_bodies.push(emit_chunk_function(
-                &blocks[cs..ce],
-                cs,
-                &plan.pages,
-                &vpc_to_target,
-                plan,
-                has_tiny_back,
-                true,
-            ));
-        }
-        let total_chunk_bytes: usize = chunk_bodies.iter().map(|b| b.len() + 5).sum();
-        let mut code_sec = Vec::with_capacity(helpers_bytes + b_run.len() + total_chunk_bytes + 80);
-        push_uleb(&mut code_sec, defined_fns as u32);
-        for body in &helpers {
-            push_uleb(&mut code_sec, body.len() as u32);
-            code_sec.extend_from_slice(body);
-        }
-        push_uleb(&mut code_sec, b_run.len() as u32);
-        code_sec.extend_from_slice(&b_run);
-        for body in &chunk_bodies {
-            push_uleb(&mut code_sec, body.len() as u32);
-            code_sec.extend_from_slice(body);
-        }
-        push_section(out, 10, &code_sec);
+        push_body(&mut code, &body);
     }
+    push_section(out, 10, &code);
     true
+}
+
+// A running cartridge for bridge tests. Keep the Arc alive until the last
+// imported helper returns, just as step_cpu_jit_burst does.
+#[cfg(test)]
+pub(crate) fn bridge_fixture(
+    cpu: &[u32],
+    sp: &[u32],
+) -> (crate::Machine, std::sync::Arc<crate::rsp::ImemCache>) {
+    use crate::rsp::*;
+    let mut rom = vec![0u8; 0x101000];
+    rom[..4].copy_from_slice(&0x8037_1240u32.to_be_bytes());
+    rom[8..12].copy_from_slice(&0x8000_1000u32.to_be_bytes());
+    for (word, bytes) in cpu.iter().zip(rom[4096..].chunks_exact_mut(4)) {
+        bytes.copy_from_slice(&word.to_be_bytes());
+    }
+    let mut m = crate::cartridge::load(&rom, 4).unwrap();
+    let cart = m.cartridge.as_deref_mut().unwrap();
+    for (i, word) in sp.iter().enumerate() {
+        cart.rsp.write_mem(IMEM_BASE + i as u32 * 4, 4, u64::from(*word)).unwrap();
+    }
+    cart.rsp.write_reg(SP_STATUS, CLR_HALT, m.ram.len(), &mut 0).unwrap();
+    cart.sync_rsp_dpc_regs();
+    let cache = cart.rsp.take_imem_cache();
+    let sys = m.system.as_mut().unwrap();
+    sys.status = 0x2400_0000;
+    m.cpu_jit.active_fpu_fr = true;
+    m.cpu_jit.fn_idx = 7;
+    m.cpu_jit_active = true;
+    m.cpu_jit.jit_check_epoch = m.dirty.jit_epoch();
+    m.cpu_jit.ctx = CpuJitCtx {
+        pc: m.cpu.pc, prev_pc: m.cpu.pc, next_pc: m.cpu.next_pc,
+        hi: m.cpu.hi, lo: m.cpu.lo, cop0_status: sys.status, cop0_count: sys.count,
+        ..CpuJitCtx::default()
+    };
+    m.cpu_jit.rsp_cache_ptr = std::sync::Arc::as_ptr(&cache) as usize;
+    m.cpu_jit.rsp_rem_cap = 128;
+    m.cpu_jit.bridge_mask = 1;
+    (m, cache)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn compare_steps(m: &crate::Machine, reference: &mut crate::Machine, start: u64) {
+        let n = m.cpu.steps - start;
+        for i in 0..n {
+            reference.step().unwrap_or_else(|e| panic!("step {i}: {e:?}"));
+        }
+        assert_eq!(m.cpu(), reference.cpu(), "CPU after {n} steps");
+        assert_eq!(m.digest(), reference.digest(), "state after {n} steps");
+        assert!(m.ram == reference.ram, "RAM after {n} steps");
+        assert!(m.pace_in_step());
+    }
+
+    #[test]
+    fn bridge_count_refill_delay_slot_and_compare_horizon() {
+        // With the timer on the slot the bridge must return in delay. With
+        // two extra ticks it may interpret the slot and the next Count read.
+        for horizon in [3, 5] {
+            let cpu = [0, 0, 0x1000_0001, 0x4009_4800, 0x400a_4800];
+            let sp = [0, 0, 0, 0x4080_2000];
+            let (mut m, cache) = bridge_fixture(&cpu, &sp);
+            let (mut reference, _other) = bridge_fixture(&cpu, &sp);
+            let start = m.cpu.steps;
+            let count = m.cpu_jit.ctx.cop0_count;
+            for x in [&mut m, &mut reference] {
+                let sys = x.system.as_mut().unwrap();
+                sys.compare = count.wrapping_add(horizon + 1);
+                sys.status |= 0x8001;
+                x.cpu_jit.ctx.cop0_status = sys.status;
+            }
+            m.cpu_jit.rsp_rem_cap = m.safe_burst_steps(128) as u32;
+            assert_eq!(m.cpu_jit.rsp_rem_cap, horizon);
+            m.cpu_jit.rsp_chunk_rem = 2;
+            let read = 76 | (8 << 8) | (9 << 16);
+            assert_eq!(m.cpu_jit_misc(read, 0, 0), 0);
+            assert_eq!(m.cpu.gpr[8] as u32, count);
+            m.cpu.gpr[8] = reference.cpu.gpr[8];
+            let grant = m.cpu_jit_rsp_refill(0, 2);
+            assert!(grant < 2);
+            m.cpu_jit.ctx.pc += 8;
+            assert_eq!(m.cpu_jit_bridge(grant), 0);
+            let prev = m.cpu_jit.ctx.prev_pc;
+            assert_eq!(m.cpu_jit_drain(&cache, prev), (0, prev));
+            assert_eq!(m.cpu_jit.wasm_committed, 2);
+            if horizon == 3 {
+                assert_eq!(m.cpu_jit.bridge_done, 1);
+                assert_eq!(m.cpu_jit.ctx.in_delay, 1, "short credit stops on the branch");
+            } else {
+                assert_eq!(m.cpu_jit.ctx.in_delay, 0);
+                assert_eq!(m.cpu.gpr[9] as u32, count.wrapping_add(3));
+            }
+            assert_eq!(m.cpu_jit.ctx.cop0_count, count.wrapping_add(m.cpu_jit.bridge_done));
+            assert_eq!(m.cpu_jit_misc(read, 0, 2), 0);
+            assert_eq!(m.cpu.gpr[8] as u32, m.system.as_ref().unwrap().count);
+            m.cpu.gpr[8] = reference.cpu.gpr[8];
+            compare_steps(&m, &mut reference, start);
+            while m.cpu.steps - start < u64::from(horizon + 1) {
+                m.step().unwrap();
+                reference.step().unwrap();
+                assert_eq!(m.digest(), reference.digest(), "step {}", m.cpu.steps - start);
+            }
+            assert_eq!(m.cpu.gpr[9] as u32, count.wrapping_add(3));
+            if horizon == 5 {
+                assert_eq!(m.cpu.gpr[10] as u32, count.wrapping_add(4));
+            }
+            assert_ne!(m.system.as_ref().unwrap().cause & 0x8000, 0);
+            m.step().unwrap();
+            reference.step().unwrap();
+            assert_eq!(m.cpu(), reference.cpu(), "Compare interrupt entry");
+            assert_eq!(m.digest(), reference.digest());
+        }
+    }
+
+    #[test]
+    fn bridge_exits_on_smc_tlbwr_interrupt_sync_guard_or_horizon() {
+        for reason in ["smc", "tlbwr", "interrupt", "sync", "guard", "horizon"] {
+            let first = match reason {
+                "smc" => 0xad00_0000, // SW zero, 0(t0)
+                "tlbwr" => 0x4200_0006,
+                _ => 0x2529_0001,
+            };
+            let sp = if reason == "interrupt" { 0x0000_000d } else { 0x4080_2000 };
+            let (mut m, _cache) = bridge_fixture(&[first], &[sp]);
+            let (mut reference, _other) = bridge_fixture(&[first], &[sp]);
+            let start = m.cpu.steps;
+            let generation = m.cartridge.as_ref().unwrap().tlb.cache_gen();
+            for x in [&mut m, &mut reference] {
+                x.cpu.gpr[8] = x.cpu.pc;
+                if reason == "interrupt" {
+                    let cart = x.cartridge.as_mut().unwrap();
+                    cart.rsp.write_reg(crate::rsp::SP_STATUS, crate::rsp::SET_INTBREAK, x.ram.len(), &mut 0).unwrap();
+                    x.video.as_mut().unwrap().state.mi_mask |= 1;
+                    x.system.as_mut().unwrap().status |= 0x401;
+                    x.cpu_jit.ctx.cop0_status |= 0x401;
+                }
+            }
+            let q = &mut m.cartridge.as_mut().unwrap().rdp_queue;
+            match reason {
+                "smc" => m.dirty.set_jit_watched(&[(1, [u64::MAX; 16])]),
+                "sync" => q.need_sync = true,
+                "guard" => {
+                    m.rdp_guard_active = true;
+                    q.active = true;
+                    q.guard_c_lo = 0x20000;
+                    q.guard_c_len = 4096;
+                }
+                "horizon" => m.cpu_jit.rsp_rem_cap = 1,
+                _ => {}
+            }
+            assert_eq!(m.cpu_jit_bridge(0), 0, "{reason}");
+            assert_eq!(m.cpu_jit.bridge_done, 1, "{reason}");
+            assert_eq!(m.cpu_jit.fn_idx, 7, "must never detach inside bridge");
+            compare_steps(&m, &mut reference, start);
+            match reason {
+                "smc" => {
+                    assert!(!m.cpu_jit.check_pages_clean(&m.dirty));
+                    assert_eq!(m.cpu_jit.fn_idx, 0);
+                }
+                "tlbwr" => assert_ne!(m.cartridge.as_ref().unwrap().tlb.cache_gen(), generation),
+                "interrupt" => assert!(m.system.as_ref().unwrap().interrupt_pending()),
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn bridge_fault_stops_before_vi_si_and_audio() {
+        let (mut m, _cache) = bridge_fixture(&[0], &[0x4081_2000]);
+        let (mut reference, _other) = bridge_fixture(&[0], &[0x4081_2000]);
+        for x in [&mut m, &mut reference] {
+            let cart = x.cartridge.as_mut().unwrap();
+            // Setting both halves of a clear/set pair is a refused write.
+            cart.rsp.gpr[1] = crate::rsp::CLR_HALT | crate::rsp::SET_HALT;
+            let vi = &mut x.video.as_mut().unwrap().state;
+            vi.v_sync = 512;
+            x.serial.as_mut().unwrap().write(crate::si::PIF_RD64B, crate::si::PIF_RAM, &x.ram, 0, vi, true).unwrap();
+            cart.audio.write(crate::ai::AI_LEN, 32, x.ram.len(), &mut 0).unwrap();
+            cart.audio.write(crate::ai::AI_CONTROL, 1, x.ram.len(), &mut 0).unwrap();
+        }
+        assert_eq!(m.cpu_jit_bridge(0), 0);
+        assert_eq!(m.fault, Some(reference.step().unwrap_err()));
+        assert_eq!(m.cpu(), reference.cpu());
+        assert_eq!(m.digest(), reference.digest());
+    }
+
+    #[test]
+    fn parks_rearm_without_recompile_and_never_acknowledge_stale_code() {
+        fn sequence(smc: bool) -> Vec<u32> {
+            let (mut m, _cache) = bridge_fixture(&[0x2529_0001, 0x1000_fffe, 0], &[]);
+            let jit = &mut m.cpu_jit;
+            let samples = [ProfPcSlot { vpc: m.cpu.pc, ppage: 4096, hits: 500 }];
+            let plan = select_hot_blocks(&m.ram, &samples, true, false, false).unwrap();
+            jit.pending_hash = hash_plan(&m.ram, &plan);
+            jit.pending_plan = Some(plan);
+            assert!(jit.attach(7, &m.ram, &m.dirty, &mut m.icache));
+            let mut waits = Vec::new();
+            for n in 1..=4 {
+                jit.hits = n * 512;
+                jit.jit_steps += 512 * 128;
+                assert!(jit.check_profitability());
+                jit.park(&m.ram, &m.dirty, &mut m.icache);
+                if n == 4 {
+                    assert_eq!(jit.fn_idx, 0);
+                    break;
+                }
+                assert!(m.dirty.is_jit_watched(1));
+                assert_eq!(jit.fn_idx, 7);
+                waits.push(jit.park_left);
+                if smc {
+                    m.dirty.mark_range(4096, 4);
+                }
+                while jit.park_left > 1 {
+                    assert!(!jit.tick_park(&m.ram, &m.dirty, &mut m.icache));
+                }
+                assert_eq!(jit.tick_park(&m.ram, &m.dirty, &mut m.icache), !smc);
+                assert_eq!(jit.recompiles, 1);
+                if smc {
+                    assert_eq!(jit.fn_idx, 0);
+                    break;
+                }
+                assert!(jit.lookup_vpc(m.cpu.pc).is_some());
+                assert!(!jit.jit_traps.is_empty());
+            }
+            waits
+        }
+        let waits = sequence(false);
+        assert_eq!(waits, [30, 60, 120]);
+        assert_eq!(sequence(false), waits);
+        assert_eq!(sequence(true), [30]);
+    }
 
     fn plan_for_test(
         ram: &[u8],
@@ -10200,10 +10524,11 @@ mod tests {
             "must deterministically resume profiling after emulated-frame cooldown"
         );
 
-        // A profitable module (>= 64 steps/weighted crossing) resets pause_cooldown backoff.
+        // A profitable 512-entry window resets pause_cooldown backoff.
         jit.fn_idx = 9;
         jit.attach_steps_base = 100_000;
-        jit.jit_steps = 100_000 + 512 * 128;
+        jit.steps_base = jit.attach_steps_base;
+        jit.jit_steps = 100_000 + 512 * 188;
         jit.hits = 512;
         assert!(!jit.check_profitability());
         assert_eq!(jit.pause_cooldown, 0);

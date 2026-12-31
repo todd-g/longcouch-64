@@ -1067,7 +1067,11 @@ pub unsafe extern "C" fn oc_cpu_jit_rsp_refill(
     {
         let ctx = unsafe { &mut *ctx };
         let m = unsafe { &mut *(ctx.machine as usize as *mut Machine) };
-        m.cpu_jit_rsp_refill(cur_rem, min_steps)
+        if min_steps & 0x8000_0000 != 0 {
+            m.cpu_jit_bridge(cur_rem)
+        } else {
+            m.cpu_jit_rsp_refill(cur_rem, min_steps)
+        }
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
