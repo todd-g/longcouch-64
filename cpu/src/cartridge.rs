@@ -222,34 +222,37 @@ pub fn tv_type(rom: &[u8]) -> u32 {
 }
 
 /// Commercial cartridges known to use the 16 Kbit EEPROM, by 3-byte header
-/// game ID (`rom[0x3B..0x3E]`, verified against N64brew / Micro-64 / retail cart PCBs).
-const EEPROM_16K: [[u8; 3]; 20] = [
-    *b"CPS", // Pocket Monsters Stadium (Japan)
-    *b"N3H", // Doraemon 3: Nobita no Machi SOS! (Japan)
+/// game ID (`rom[0x3B..0x3E]`, verified against public N64 save databases).
+const EEPROM_16K: [[u8; 3]; 23] = [
+    *b"N3D", // Doraemon 3: Nobita no Machi SOS! (Japan)
     *b"NB7", // Banjo-Tooie
     *b"NCW", // Cruis'n World
     *b"NCZ", // Custom Robo V2 (Japan)
+    *b"ND2", // Doraemon 2: Nobita to Hikari no Shinden (Japan)
+    *b"ND6", // Densha de Go! 64 (Japan)
     *b"NDO", // Donkey Kong 64
     *b"NEP", // Star Wars Episode I: Racer
     *b"NEV", // Neon Genesis Evangelion (Japan)
     *b"NFU", // Conker's Bad Fur Day
+    *b"NGC", // GT 64: Championship Edition / City-Tour GP
+    *b"NGT", // City-Tour GP: Zen-Nihon GT Senshuken (Japan)
+    *b"NIM", // Ide Yosuke no Mahjong Juku (Japan)
     *b"NM8", // Mario Tennis
     *b"NMV", // Mario Party 3
     *b"NMX", // Excitebike 64
-    *b"NNA", // Star Wars Episode I: Battle for Naboo
     *b"NNB", // Kobe Bryant in NBA Courtside
-    *b"NP6", // PD Ultraman Battle Collection 64 (Japan)
     *b"NPD", // Perfect Dark
-    *b"NPG", // Hey You, Pikachu! / Pikachu Genki Dechu
+    *b"NPP", // Parlor! Pro 64: Pachinko Jikki Simulation Game (Japan)
+    *b"NR7", // Robot Poncots 64: 7tsu no Umi no Caramel (Japan)
     *b"NRZ", // Ridge Racer 64
-    *b"NYK", // Yakouchuu II: Satsujin Kouro (Japan)
+    *b"NUB", // PD Ultraman Battle Collection 64 (Japan)
     *b"NYS", // Yoshi's Story
 ];
 
 /// Detect the Joybus channel-4 EEPROM chip from the ROM header:
 /// - N64brew Advanced Homebrew ROM Header (`rom[0x3C..0x3E] == b"ED"`, nibble `rom[0x3F] >> 4`:
 ///   1 = 4 Kbit, 2 = 16 Kbit, other save types = None)
-/// - Known commercial 16 Kbit 3-byte game IDs at `rom[0x3B..0x3E]`
+/// - Known commercial 16 Kbit 3-byte game IDs at `rom[0x3B..0x3E]` and 4-byte region IDs (`ND3J`, `ND4J`)
 /// - Default 4 Kbit EEPROM for other non-FlashRAM real cartridges.
 pub fn eeprom_kind(rom: &[u8]) -> EepromKind {
     if rom.get(0x3C..0x3E) == Some(b"ED") {
@@ -260,6 +263,9 @@ pub fn eeprom_kind(rom: &[u8]) -> EepromKind {
                 _ => EepromKind::None,
             };
         }
+    }
+    if matches!(rom.get(0x3B..0x3F), Some(b"ND3J" | b"ND4J")) {
+        return EepromKind::Eeprom16K;
     }
     match rom.get(0x3B..0x3E) {
         Some(code) if EEPROM_16K.iter().any(|c| c == code) => EepromKind::Eeprom16K,
@@ -1821,16 +1827,27 @@ mod tests {
         assert_eq!(eeprom_kind(&real_rom(b"NPDE")), EepromKind::Eeprom16K);
         assert_eq!(eeprom_kind(&real_rom(b"NCWE")), EepromKind::Eeprom16K);
         assert_eq!(eeprom_kind(&real_rom(b"NNBE")), EepromKind::Eeprom16K);
-        assert_eq!(eeprom_kind(&real_rom(b"NNAE")), EepromKind::Eeprom16K);
-        assert_eq!(eeprom_kind(&real_rom(b"NPGE")), EepromKind::Eeprom16K);
         assert_eq!(eeprom_kind(&real_rom(b"NEVJ")), EepromKind::Eeprom16K);
-        assert_eq!(eeprom_kind(&real_rom(b"CPSJ")), EepromKind::Eeprom16K);
         assert_eq!(eeprom_kind(&real_rom(b"NRZE")), EepromKind::Eeprom16K);
         assert_eq!(eeprom_kind(&real_rom(b"NRZP")), EepromKind::Eeprom16K);
         assert_eq!(eeprom_kind(&real_rom(b"NCZJ")), EepromKind::Eeprom16K);
-        assert_eq!(eeprom_kind(&real_rom(b"N3HJ")), EepromKind::Eeprom16K);
-        assert_eq!(eeprom_kind(&real_rom(b"NP6J")), EepromKind::Eeprom16K);
-        assert_eq!(eeprom_kind(&real_rom(b"NYKJ")), EepromKind::Eeprom16K);
+        assert_eq!(eeprom_kind(&real_rom(b"N3DJ")), EepromKind::Eeprom16K);
+        assert_eq!(eeprom_kind(&real_rom(b"NUBJ")), EepromKind::Eeprom16K);
+        assert_eq!(eeprom_kind(&real_rom(b"ND2J")), EepromKind::Eeprom16K);
+        assert_eq!(eeprom_kind(&real_rom(b"ND6J")), EepromKind::Eeprom16K);
+        assert_eq!(eeprom_kind(&real_rom(b"NGCE")), EepromKind::Eeprom16K);
+        assert_eq!(eeprom_kind(&real_rom(b"NGTJ")), EepromKind::Eeprom16K);
+        assert_eq!(eeprom_kind(&real_rom(b"NIMJ")), EepromKind::Eeprom16K);
+        assert_eq!(eeprom_kind(&real_rom(b"NPPJ")), EepromKind::Eeprom16K);
+        assert_eq!(eeprom_kind(&real_rom(b"NR7J")), EepromKind::Eeprom16K);
+        assert_eq!(eeprom_kind(&real_rom(b"ND3J")), EepromKind::Eeprom16K);
+        assert_eq!(eeprom_kind(&real_rom(b"ND4J")), EepromKind::Eeprom16K);
+        // 4 Kbit EEPROM titles must not be misclassified as 16 Kbit.
+        assert_eq!(eeprom_kind(&real_rom(b"NNAE")), EepromKind::Eeprom4K);
+        assert_eq!(eeprom_kind(&real_rom(b"NPGE")), EepromKind::Eeprom4K);
+        assert_eq!(eeprom_kind(&real_rom(b"NYKJ")), EepromKind::Eeprom4K);
+        assert_eq!(eeprom_kind(&real_rom(b"ND3E")), EepromKind::Eeprom4K);
+        assert_eq!(eeprom_kind(&real_rom(b"ND4E")), EepromKind::Eeprom4K);
         // N64brew Advanced Homebrew ROM Header ("ED" + save nibble at 0x3F).
         for (cfg, want) in [
             (0x00u8, EepromKind::None),

@@ -1112,6 +1112,7 @@ impl Machine {
         Ok(folded)
     }
 
+    /// Try to fold a VR4300 busy-wait/polling loop at `self.cpu.pc` without losing bit-exactness.
     #[inline(never)]
     pub(crate) fn try_fold_idle_loop(
         &mut self,
@@ -1432,7 +1433,7 @@ impl Machine {
 
     /// Extended exact idle folding for:
     /// 1. Cartridge `MFC0 COUNT` / `JAL osGetCount` (`osGetCount()` / `osGetTime()`) polling loops.
-    /// 2. Forward-branching pure fixed-point polling loops (up to 17 words / 20 dynamic steps,
+    /// 2. Forward-branching pure fixed-point polling loops (up to 17 words / 48 dynamic steps,
     ///    such as multi-flag wait loops skipping cold `JAL`s) and balanced `MTC0 STATUS`
     ///    (`osSetIntMask()`) save/restore spin-wait loops.
     #[cold]

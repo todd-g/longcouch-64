@@ -2670,21 +2670,6 @@ impl Machine {
                         self.cpu.gpr[a] = sext32(u64::from(v));
                     }
                     0
-                } else if c == 1 && b == 12 {
-                    let v = self.cpu.gpr[a] as u32;
-                    if (v & (cop0::KSU | cop0::RE)) != 0 {
-                        return 1;
-                    }
-                    let ns = v & cop0::STATUS_WRITABLE;
-                    if ((ns ^ sys.status) & (cop0::CU1 | cop0::FR)) != 0
-                        || ns == cop0::STATUS_RESET
-                        || ((ns & (cop0::IE | cop0::EXL | cop0::ERL)) == cop0::IE
-                            && (sys.cause & ns & 0xFF00) != 0)
-                    {
-                        return 1;
-                    }
-                    sys.status = ns;
-                    0
                 } else {
                     1
                 }

@@ -173,6 +173,9 @@ async function startWorker(msg, reply) {
 
       // Drain all newly pushed commands in the active batch.
       let cmdWrite = Atomics.load(ctrl, CTRL_CMD_WRITE) >>> 0;
+      if (Atomics.load(ctrl, CTRL_BATCH_ID) !== myBatchId) {
+        continue;
+      }
       let didWork = false;
       while (myCmdRead < cmdWrite) {
         const len = cmdWrite - myCmdRead;

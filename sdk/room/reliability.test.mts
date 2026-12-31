@@ -805,8 +805,8 @@ test('importCheckpointBytes at f=30 with delay=2 stays confirmed on-time, allows
     }
     const rawCp = host.exportCheckpointBytes();
 
-    ctrl.importCheckpointBytes(rawCp, 30);
-    peer.importCheckpointBytes(rawCp, 30);
+    ctrl.importCheckpointBytes(rawCp, 30, { allPeersRewind: true });
+    peer.importCheckpointBytes(rawCp, 30, { allPeersRewind: true });
     assert.equal(peer.frame, 30);
     assert.equal(peer.diagnostics().confirmed, true);
     const immediateCp = peer.captureCheckpoint();

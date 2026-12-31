@@ -564,6 +564,7 @@ export async function openRustRdpPool(options: OpenRustRdpPoolOptions): Promise<
       }
     }
     cmdWrite = 0;
+    Atomics.store(ctrl, CTRL_CMD_WRITE, 0);
   }
 
   function startContinuationChunk(src: Uint8Array, start: number, end: number, wake: boolean): void {
@@ -571,10 +572,10 @@ export async function openRustRdpPool(options: OpenRustRdpPoolOptions): Promise<
     sabCmds.set(src.subarray(start, end), 0);
     cmdWrite = sliceLen;
     Atomics.store(ctrl, CTRL_H_FLAGS, 0);
-    Atomics.store(ctrl, CTRL_CMD_WRITE, cmdWrite | 0);
     batchId = (batchId + 1) | 0;
     if (batchId === 0) batchId = 1;
     Atomics.store(ctrl, CTRL_BATCH_ID, batchId);
+    Atomics.store(ctrl, CTRL_CMD_WRITE, cmdWrite | 0);
     if (wake) wakeWorkers();
   }
 
@@ -685,10 +686,10 @@ export async function openRustRdpPool(options: OpenRustRdpPoolOptions): Promise<
           CTRL_H_FLAGS,
           (hfbDefault ? 1 : 0) | (hzbDefault ? 2 : 0) | (fbUniform ? 4 : 0) | (zbUniform ? 8 : 0),
         );
-        Atomics.store(ctrl, CTRL_CMD_WRITE, cmdWrite | 0);
         batchId = (batchId + 1) | 0;
         if (batchId === 0) batchId = 1;
         Atomics.store(ctrl, CTRL_BATCH_ID, batchId);
+        Atomics.store(ctrl, CTRL_CMD_WRITE, cmdWrite | 0);
         totalBatches++;
 
         if (splits && splits.length > 1 && src) {
@@ -861,6 +862,8 @@ export async function openRustRdpPool(options: OpenRustRdpPoolOptions): Promise<
       }
     }
 
+    cmdWrite = 0;
+    Atomics.store(ctrl, CTRL_CMD_WRITE, 0);
     ex.oc_rdp_sync_done(handle, cMax > 0 ? cMin : 0, cMax, zMax > 0 ? zMin : 0, zMax);
     totalSyncs++;
   }

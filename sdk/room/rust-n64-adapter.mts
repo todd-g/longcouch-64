@@ -259,7 +259,11 @@ export interface RustN64Machine extends SystemMachine {
    * Restore portable V14 OC64 checkpoint bytes in-place (for mid-match guest
    * reconnect / resync) and advance or rewind the local frame counter.
    */
-  importCheckpointBytes(bytes: Uint8Array, targetFrame?: number): void;
+  importCheckpointBytes(
+    bytes: Uint8Array,
+    targetFrame?: number,
+    options?: { readonly allPeersRewind?: boolean },
+  ): void;
   /** Current linear memory capacity of the Wasm instance in bytes. */
   wasmMemoryBytes(): number;
   /** Apply deterministic big-endian RDRAM cheat/unlock patches (8-bit or 16-bit). */
@@ -528,7 +532,7 @@ export async function openRustN64Machine(options: RustN64OpenOptions): Promise<R
   // stored in fixed 4-slot arrays for O(1) indexing and zero wrapper-object churn.
   // Frame-number arrays use Float64Array so high imported frames (>= 2^31) never truncate.
   // `confirmedFloor` marks the first applyFrame that must be backed by post-checkpoint arrivals
-  // (`0 + delay` at boot; `frame + delay` after `importCheckpointBytes`).
+  // (`0 + delay` at boot; `frame` on single-peer import, or `frame + delay` when `allPeersRewind`).
   let confirmedFloor = delay;
   const confirmedBySlot: (Map<number, PadInput> | null)[] = [null, null, null, null];
   const latestConfirmedFrame = new Float64Array(4).fill(-1);
@@ -2103,7 +2107,11 @@ export async function openRustN64Machine(options: RustN64OpenOptions): Promise<R
     }
   };
 
-  const importCheckpointBytes = (bytes: Uint8Array, targetFrame?: number): void => {
+  const importCheckpointBytes = (
+    bytes: Uint8Array,
+    targetFrame?: number,
+    options?: { readonly allPeersRewind?: boolean },
+  ): void => {
     ensureOpen();
     if (!(bytes instanceof Uint8Array) || bytes.byteLength === 0) {
       throw new Error('Invalid Rust N64 checkpoint bytes');
@@ -2135,10 +2143,12 @@ export async function openRustN64Machine(options: RustN64OpenOptions): Promise<R
     prevViOrigin = -1;
     prevFrameDrawnColorBase = -1;
     if (targetFrame !== undefined) frame = targetFrame;
-    // The imported checkpoint is a confirmed boundary at `frame`: frames `< frame` are
-    // already reflected in the checkpoint state, and the next `delay` frames mirror boot
-    // delay slots until post-import arrivals (applyFrame >= frame + delay) take effect.
-    confirmedFloor = frame + delay;
+    // The imported checkpoint is a confirmed boundary at `frame`. Default to `confirmedFloor = frame`
+    // so a single peer reconnecting mid-match with `delay > 0` does not falsely report `confirmed: true`
+    // while in-flight inputs from `[frame - delay, frame)` are still missing (host must resend them).
+    // Only advance the floor to `frame + delay` when the caller explicitly states that every peer
+    // rewound to the same checkpoint (`allPeersRewind: true`).
+    confirmedFloor = options?.allPeersRewind ? frame + delay : frame;
     for (let s = 0; s < 4; s++) {
       confirmedBySlot[s]?.clear();
       latestConfirmedFrame[s] = -1;

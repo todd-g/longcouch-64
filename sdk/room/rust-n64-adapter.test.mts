@@ -1492,9 +1492,9 @@ test('importCheckpointBytes establishes a confirmation floor without weakening m
       }
       const cp10 = guest.captureCheckpoint();
 
-      // Import confirmed checkpoint at f=30 -> immediate confirmed=true and captureCheckpoint() succeeds.
-      ctrl.importCheckpointBytes(cp30Bytes, 30);
-      guest.importCheckpointBytes(cp30Bytes, 30);
+      // Synchronized all-peer rewind at f=30 -> immediate confirmed=true and captureCheckpoint() succeeds.
+      ctrl.importCheckpointBytes(cp30Bytes, 30, { allPeersRewind: true });
+      guest.importCheckpointBytes(cp30Bytes, 30, { allPeersRewind: true });
       assert.equal(guest.frame, 30);
       assert.equal(guest.diagnostics().confirmed, true, `delay=${delay}: expected confirmed immediately after import`);
       const cp30 = guest.captureCheckpoint();
@@ -1511,9 +1511,9 @@ test('importCheckpointBytes establishes a confirmation floor without weakening m
         }
       }
 
-      // 2. Re-import at f=30, withhold arrival at f=32 -> MUST still detect unconfirmed and roll back cleanly!
-      ctrl.importCheckpointBytes(cp30Bytes, 30);
-      guest.importCheckpointBytes(cp30Bytes, 30);
+      // 2. Re-import at f=30 (allPeersRewind), withhold arrival at f=32 -> MUST still detect unconfirmed and roll back cleanly!
+      ctrl.importCheckpointBytes(cp30Bytes, 30, { allPeersRewind: true });
+      guest.importCheckpointBytes(cp30Bytes, 30, { allPeersRewind: true });
       let withheldPad: PadInput | null = null;
       let sawUnconfirmed = false;
       for (let f = 30; f <= 38; f++) {
@@ -1559,6 +1559,28 @@ test('importCheckpointBytes establishes a confirmation floor without weakening m
       assert.equal(guest.diagnostics().rollbacks, 1);
       assert.equal(guest.diagnostics().failedRollbacks, 0);
       assert.deepEqual(guest.memory('rdram')!.readBytes(), ctrl.memory('rdram')!.readBytes());
+
+      // 3. Single-peer mid-match import (default allPeersRewind=false) with delay=2 and withheld
+      // in-flight rows from f=28..29 MUST report confirmed=false until those rows arrive!
+      if (delay > 0) {
+        guest.importCheckpointBytes(cp30Bytes, 30);
+        assert.equal(guest.diagnostics().confirmed, true, 'immediate boundary at f=30 is confirmed');
+        const s30 = guest.step({
+          pads: { 0: pad(1 << 0, 20) },
+          arrivals: [{ slot: 1, frame: 30, pad: pad(0, 10) }],
+        });
+        assert.equal(s30.confirmed, false, 'single-peer import with missing f=28..29 must be unconfirmed');
+        assert.throws(() => guest.captureCheckpoint(), /unconfirmed/i);
+        const s31 = guest.step({
+          pads: { 0: pad(1 << 0, 20) },
+          arrivals: [
+            { slot: 1, frame: 28, pad: pad(0, -15) },
+            { slot: 1, frame: 29, pad: pad(0, -15) },
+            { slot: 1, frame: 31, pad: pad(0, 10) },
+          ],
+        });
+        assert.equal(s31.confirmed, true, 'resending in-flight f=28..29 restores confirmed=true');
+      }
 
       // 3. Restoring cp30 preserves the f=30 floor; restoring cp10 restores the earlier floor (does NOT leak 30!).
       guest.restoreCheckpoint(cp30);

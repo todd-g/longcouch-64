@@ -1045,6 +1045,9 @@ impl RdpHostQueue {
             _ => return,
         };
         self.dirty_regs |= 1u32 << bit;
+        // Charge canonical batch words at guest queue time so batch cut points depend
+        // strictly on guest RDP commands, never on host TMEM-patch absorption or rollback history.
+        self.canonical_batch_words += 1;
     }
 
     #[inline(always)]
@@ -1101,7 +1104,6 @@ impl RdpHostQueue {
             if self.worker_regs[idx] != cur {
                 self.worker_regs[idx] = cur;
                 self.cmds.push(word);
-                self.canonical_batch_words += 1;
             }
         }
     }
@@ -2191,10 +2193,9 @@ impl RdpHostQueue {
                     // and Host RDRAM already equals its exact big-endian pixel pattern.
                     bypassed_full_clear = true;
                 } else {
-                    let dirty_n = self.dirty_regs.count_ones() as usize;
                     let tmem_n = if self.has_dirty_tmem() { 2 + TMEM_PACKED_WORDS } else { 0 };
                     if self.gpu_mode
-                        && self.canonical_batch_words + dirty_n + tmem_n + FB_TO_TMEM_WORDS
+                        && self.canonical_batch_words + tmem_n + FB_TO_TMEM_WORDS
                             <= MAX_BATCH_CMD_WORDS
                     {
                         if let Some(pkt) = self.try_build_open_fb_to_tmem(rdp, op, w0, w1, lo, hi) {
@@ -2220,7 +2221,7 @@ impl RdpHostQueue {
             0
         };
         let dirty_n = self.dirty_regs.count_ones() as usize;
-        if self.canonical_batch_words + dirty_n + 4 + TMEM_PACKED_WORDS + extra_hint_words
+        if self.canonical_batch_words + 4 + TMEM_PACKED_WORDS + extra_hint_words
             > MAX_BATCH_CMD_WORDS
             || (!self.gpu_mode
                 && self.batch_bytes_sent
@@ -2310,7 +2311,7 @@ impl RdpHostQueue {
                     let tmem_n = if self.has_dirty_tmem() { 2 + TMEM_PACKED_WORDS } else { 0 };
                     if p + need > total_w
                         || !color_ok
-                        || self.canonical_batch_words + dirty_n + need > MAX_BATCH_CMD_WORDS
+                        || self.canonical_batch_words + need > MAX_BATCH_CMD_WORDS
                         || (!self.gpu_mode
                             && self.batch_bytes_sent
                                 + (self.cmds.len() + dirty_n + tmem_n + need) * 8
@@ -2400,6 +2401,7 @@ impl RdpHostQueue {
                         rdp.mask_image = new_mask;
                         rdp.scratch.invalidate_ctx();
                         self.dirty_regs |= 1u32 << 28;
+                        self.canonical_batch_words += 1;
                     }
                     p += 1;
                 }
@@ -2616,6 +2618,7 @@ impl RdpHostQueue {
                     rdp.scratch.invalidate_ctx();
                     if self.active {
                         self.dirty_regs |= 1u32 << 28;
+                        self.canonical_batch_words += 1;
                     }
                 }
                 Ok(true)
@@ -2822,7 +2825,7 @@ impl RdpHostQueue {
             let fits_y = empty || (min_line >= self.batch_y_lo as i32 && (last_line as u32) < self.batch_rows);
             let fits_z = empty || !uses_z || (self.has_z && rdp.mask_image == self.mask_image);
             let fits_c = rdp.color_image == self.color_image;
-            let fits_buf = self.canonical_batch_words + dirty_n + cmd.len() <= MAX_BATCH_CMD_WORDS
+            let fits_buf = self.canonical_batch_words + cmd.len() <= MAX_BATCH_CMD_WORDS
                 && (self.gpu_mode
                     || self.batch_bytes_sent + (self.cmds.len() + dirty_n + tmem_n + cmd.len()) * 8
                         <= MAX_BATCH_CMD_BYTES);
@@ -3926,5 +3929,106 @@ mod tests {
         assert_eq!(rb2, 0, "idempotent full-clear + last-row TMEM load must trigger 0 readbacks");
         assert_eq!(rdp2, ref_rdp2, "pass 2 RdpState mismatch");
         assert_eq!(ram2, ref_ram2, "pass 2 RDRAM mismatch");
+    }
+
+    #[test]
+    fn gpu_mode_canonical_batch_cuts_are_independent_of_host_history_and_invalidate() {
+        const WIDTH: u32 = 320;
+        const FB_A: u32 = 0x04_0000;
+        const FB_B: u32 = 0x08_0000;
+        const TEX_SRC: u32 = 0x0c_0000;
+        const RAM_SIZE: usize = 0x10_0000;
+
+        let cmd = |w0: u32, w1: u32| -> u64 { (u64::from(w0) << 32) | u64::from(w1) };
+        let mut init_ram = vec![0u8; RAM_SIZE];
+        for i in 0..1024 {
+            init_ram[TEX_SRC as usize + i] = ((i * 37 + 11) & 0xff) as u8;
+            init_ram[FB_A as usize + i] = ((i * 19 + 5) & 0xff) as u8;
+        }
+
+        // Warmup list that draws into FB_A and closes it as a GPU color target (peer 1 keeps
+        // this in `gpu_fb_targets`; peer 2 calls `invalidate()` afterward).
+        let mut warmup = Vec::new();
+        warmup.push(cmd(0x3f10_0000 | (WIDTH - 1), FB_A));
+        warmup.push(cmd(0x2d00_0000, ((WIDTH * 4) << 12) | (64 * 4)));
+        warmup.push(cmd(0x2f30_0000, 0));
+        warmup.push(cmd(0x3700_0000, 0x8421_8421));
+        warmup.push(cmd(0x3600_0000 | (((WIDTH - 1) * 4) << 12) | (63 * 4), 0));
+        warmup.push(cmd(0x2900_0000, 0));
+        let warmup_bytes = words_to_be_bytes(&warmup);
+
+        // Second list: open FB_B, queue a SetTileSize + LoadTile from FB_A (which triggers a
+        // closed-target PKT_FB_TO_TMEM hint ONLY on peer 1, absorbing dirty SetTileSize on peer 1
+        // while peer 2 does not), then push FillRects right up to MAX_BATCH_CMD_WORDS so any
+        // 1-word divergence in `canonical_batch_words` shifts the batch cut point!
+        let mut list = Vec::new();
+        list.push(cmd(0x3f10_0000 | (WIDTH - 1), FB_B));
+        list.push(cmd(0x2d00_0000, ((WIDTH * 4) << 12) | (64 * 4)));
+        list.push(cmd(0x2f30_0000, 0));
+        list.push(cmd(0x3700_0000, 0x1235_1235));
+        list.push(cmd(0x3600_0000 | (((WIDTH - 1) * 4) << 12) | (63 * 4), 0));
+        // Repeatedly alter tile_sizes + LoadTile from FB_A so peer 1 emits hints & absorbs dirty_regs
+        for i in 0..8u32 {
+            list.push(cmd(0x3200_0000, 0x0000_0000 | ((7 + i) << 14) | ((3 + i) << 2)));
+            list.push(cmd(0x3d10_0000 | (WIDTH - 1), FB_A));
+            list.push(cmd(0x3510_0800, 0x0000_0000));
+            list.push(cmd(0x3400_0000, 0x0003_c00c));
+        }
+        // Pad with single-word FillRects to cross MAX_BATCH_CMD_WORDS (`260096` words).
+        let base_words = 1 + INIT_REG_WORDS + TMEM_PACKED_WORDS;
+        let fill_count = MAX_BATCH_CMD_WORDS - base_words + 64;
+        for i in 0..fill_count {
+            let y = ((i % 16) * 4) as u32;
+            list.push(cmd(0x3600_0000 | ((15 * 4) << 12) | y, y));
+        }
+        list.push(cmd(0x2900_0000, 0));
+        let list_bytes = words_to_be_bytes(&list);
+
+        let dirty = crate::pages::DirtyPages::new(RAM_SIZE / 4096);
+        let run_peer = |invalidate_after_warmup: bool| {
+            let mut rdp = RdpState::new();
+            let mut ram = init_ram.clone();
+            let mut q = RdpHostQueue::new();
+            q.enabled = true;
+            q.gpu_mode = true;
+            let mut pend = [0u64; 21];
+            let mut plen = 0u8;
+
+            let (_, mut st) = q.stream_bytes(&mut rdp, &mut ram, &warmup_bytes, &mut pend, &mut plen, false, 0).unwrap();
+            while st != QueueStep::Done {
+                q.finish_sync();
+                st = q.drain_pending(&mut rdp, &mut ram, &mut pend, &mut plen).unwrap().1;
+            }
+            if invalidate_after_warmup {
+                q.invalidate();
+            }
+
+            let mut cut_cmds = Vec::new();
+            let (mut run, mut st) = q
+                .stream_bytes(&mut rdp, &mut ram, &list_bytes, &mut pend, &mut plen, false, 0)
+                .unwrap();
+            let mut total_cmds = run.cmds;
+            while st != QueueStep::Done {
+                if st == QueueStep::NeedSync {
+                    cut_cmds.push(total_cmds);
+                    q.cancel_on_host_with_dirty(&mut rdp, &mut ram, &dirty).unwrap();
+                } else {
+                    q.cmds.clear();
+                    q.want_push = false;
+                }
+                let res = q.drain_pending(&mut rdp, &mut ram, &mut pend, &mut plen).unwrap();
+                run = res.0;
+                st = res.1;
+                total_cmds += run.cmds;
+            }
+            (cut_cmds, rdp, ram)
+        };
+
+        let (cuts1, rdp1, ram1) = run_peer(false);
+        let (cuts2, rdp2, ram2) = run_peer(true);
+        assert!(cuts1.len() >= 2, "test must cross MAX_BATCH_CMD_WORDS and split into >= 2 batches, got cuts1={cuts1:?} cuts2={cuts2:?}");
+        assert_eq!(cuts1, cuts2, "GPU batch cut points must not depend on prior host history or invalidate()");
+        assert_eq!(rdp1, rdp2, "RdpState mismatch between peers");
+        assert_eq!(ram1, ram2, "RDRAM mismatch between peers");
     }
 }

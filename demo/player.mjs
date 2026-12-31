@@ -206,6 +206,11 @@ async function load(file, { preserveState = false } = {}) {
       canvas.replaceWith(prevCanvas);
       canvas = prevCanvas;
       canvasKind = prevKind;
+    } else if (nextGpu) {
+      const fresh = makeCanvas();
+      canvas.replaceWith(fresh);
+      canvas = fresh;
+      canvasKind = null;
     }
     error(e);
     if (!machine) $('status').textContent = 'Local player';
