@@ -222,23 +222,26 @@ impl ViState {
 
     #[inline(never)]
     pub(crate) fn from_bytes(b: &[u8]) -> ViState {
-        let w = |i: usize| u32::from_be_bytes(b[i * 4..i * 4 + 4].try_into().unwrap());
+        let mut w = [0u32; 15];
+        for (dst, c) in w.iter_mut().zip(b.chunks_exact(4)) {
+            *dst = u32::from_be_bytes([c[0], c[1], c[2], c[3]]);
+        }
         ViState {
-            ctrl: w(0),
-            origin: w(1),
-            width: w(2),
-            v_intr: w(3),
-            v_current: w(4),
-            v_sync: w(5),
-            h_sync: w(6),
-            h_video: w(7),
-            v_video: w(8),
-            x_scale: w(9),
-            y_scale: w(10),
-            phase: w(11),
-            fields: w(12),
-            mi_mask: w(13),
-            mi_interrupt: w(14),
+            ctrl: w[0],
+            origin: w[1],
+            width: w[2],
+            v_intr: w[3],
+            v_current: w[4],
+            v_sync: w[5],
+            h_sync: w[6],
+            h_video: w[7],
+            v_video: w[8],
+            x_scale: w[9],
+            y_scale: w[10],
+            phase: w[11],
+            fields: w[12],
+            mi_mask: w[13],
+            mi_interrupt: w[14],
         }
     }
 
@@ -860,6 +863,7 @@ fn scan_in_bounds(
 }
 
 /// Fill an RGBA8888 buffer with opaque black `[0, 0, 0, 255]`.
+#[inline(never)]
 fn fill_black(out: &mut [u8]) {
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     {
@@ -988,6 +992,7 @@ fn convert_rgba5551_span(src: &[u8], dst: &mut [u8]) {
 }
 
 /// Convert a contiguous span of RGBA8888 pixels forcing alpha = 255.
+#[inline(never)]
 fn convert_rgba8888_span(src: &[u8], dst: &mut [u8]) {
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     {
@@ -1043,6 +1048,7 @@ fn rgba5551_one(s: [u8; 2]) -> u32 {
 
 /// Fast 2x-horizontal RGBA5551 scanout (`X_SCALE = 0x200`, any `Y_SCALE` including progressive
 /// `0x400` and interlaced `0x0200_0800`). Bounds checked by caller.
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn scan_rgba5551_x2(
     ram: &[u8],
@@ -1076,31 +1082,8 @@ fn scan_rgba5551_x2(
         #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
         {
             use std::arch::wasm32::*;
-            let (src32, src_rem32) = src[..pairs * 2].as_chunks::<32>();
-            let (dst128, dst_rem128) = dst_row[..pairs * 8].as_chunks_mut::<128>();
-            for (s, d) in src32.iter().zip(dst128.iter_mut()) {
-                // SAFETY: `s` is 32 readable bytes and `d` is 128 writable bytes; Wasm SIMD allows unaligned access.
-                unsafe {
-                    let sp = s.as_ptr();
-                    let dp = d.as_mut_ptr();
-                    let (rg0, ba0) = unpack_rgba5551_8_simd(v128_load(sp.cast()));
-                    let (rg1, ba1) = unpack_rgba5551_8_simd(v128_load(sp.add(16).cast()));
-                    let p0 = i16x8_shuffle::<0, 8, 1, 9, 2, 10, 3, 11>(rg0, ba0);
-                    let p1 = i16x8_shuffle::<4, 12, 5, 13, 6, 14, 7, 15>(rg0, ba0);
-                    v128_store(dp.cast(), i32x4_shuffle::<0, 0, 1, 1>(p0, p0));
-                    v128_store(dp.add(16).cast(), i32x4_shuffle::<2, 2, 3, 3>(p0, p0));
-                    v128_store(dp.add(32).cast(), i32x4_shuffle::<0, 0, 1, 1>(p1, p1));
-                    v128_store(dp.add(48).cast(), i32x4_shuffle::<2, 2, 3, 3>(p1, p1));
-                    let p2 = i16x8_shuffle::<0, 8, 1, 9, 2, 10, 3, 11>(rg1, ba1);
-                    let p3 = i16x8_shuffle::<4, 12, 5, 13, 6, 14, 7, 15>(rg1, ba1);
-                    v128_store(dp.add(64).cast(), i32x4_shuffle::<0, 0, 1, 1>(p2, p2));
-                    v128_store(dp.add(80).cast(), i32x4_shuffle::<2, 2, 3, 3>(p2, p2));
-                    v128_store(dp.add(96).cast(), i32x4_shuffle::<0, 0, 1, 1>(p3, p3));
-                    v128_store(dp.add(112).cast(), i32x4_shuffle::<2, 2, 3, 3>(p3, p3));
-                }
-            }
-            let (src16, src_rem) = src_rem32.as_chunks::<16>();
-            let (dst64, dst_rem) = dst_rem128.as_chunks_mut::<64>();
+            let (src16, src_rem) = src[..pairs * 2].as_chunks::<16>();
+            let (dst64, dst_rem) = dst_row[..pairs * 8].as_chunks_mut::<64>();
             for (s, d) in src16.iter().zip(dst64.iter_mut()) {
                 // SAFETY: `s` is 16 readable bytes and `d` is 64 writable bytes.
                 unsafe {
@@ -1145,6 +1128,7 @@ fn scan_rgba5551_x2(
 
 /// Fast in-bounds scaled RGBA5551 scanout (covers 585x213, 640x218, and arbitrary VI scales).
 /// Bounds checked by caller.
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn scan_rgba5551_scaled(
     ram: &[u8],
@@ -1282,6 +1266,7 @@ fn scan_rgba5551_scaled(
 
 /// Fast 1x-horizontal RGBA5551 scanout (`X_SCALE = 0x400`, any `Y_SCALE` including 1:1 progressive
 /// `0x400` and interlaced hi-res `0x0200_0800` / `0x800`). Bounds checked by caller.
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn scan_rgba5551_x1(
     ram: &[u8],
@@ -1320,6 +1305,7 @@ fn scan_rgba5551_x1(
 }
 
 /// Fast 1x-horizontal RGBA8888 scanout (`X_SCALE = 0x400`, any `Y_SCALE`). Bounds checked by caller.
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn scan_rgba8888_x1(
     ram: &[u8],
@@ -1357,6 +1343,7 @@ fn scan_rgba8888_x1(
 }
 
 /// Fast 2x-horizontal RGBA8888 scanout (`X_SCALE = 0x200`, any `Y_SCALE`). Bounds checked by caller.
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn scan_rgba8888_x2(
     ram: &[u8],
@@ -1425,6 +1412,7 @@ fn scan_rgba8888_x2(
 }
 
 /// Fast in-bounds scaled RGBA8888 scanout. Bounds checked by caller.
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn scan_rgba8888_scaled(
     ram: &[u8],

@@ -1006,9 +1006,13 @@ impl Vram<'_> {
         let a = if len.is_power_of_two() { a & (len - 1) } else { a % len };
         u32::from(self.ram[a])
     }
+    #[cold]
+    #[inline(never)]
     fn w16(&self, a: i32) -> u32 {
         self.b(a) << 8 | self.b(a + 1)
     }
+    #[cold]
+    #[inline(never)]
     fn w32(&self, a: i32) -> u32 {
         self.b(a) << 24 | self.b(a + 1) << 16 | self.b(a + 2) << 8 | self.b(a + 3)
     }
@@ -1020,6 +1024,8 @@ fn div_t(offset: i32, div: i32) -> i32 {
 }
 
 /// tmem_update.comp `update_tmem_32`: 32-bit and YUV loads, split over lower and upper TMEM.
+#[cold]
+#[inline(never)]
 fn update_32(info: &Upload, vram: &Vram, tmem16_index: i32, upper: bool, yuv: bool) -> Option<u32> {
     let off = (info.tmem_offset & 0x7ff) >> 1;
     let stride = info.tmem_stride_words;
@@ -1141,6 +1147,8 @@ fn update_32(info: &Upload, vram: &Vram, tmem16_index: i32, upper: bool, yuv: bo
 }
 
 /// tmem_update.comp `update_tmem_16`.
+#[cold]
+#[inline(never)]
 fn update_16(info: &Upload, vram: &Vram, tmem16_index: i32) -> Option<u32> {
     let off = (info.tmem_offset & 0xfff) >> 1;
     let stride = info.tmem_stride_words;
@@ -1223,6 +1231,8 @@ fn update_16(info: &Upload, vram: &Vram, tmem16_index: i32) -> Option<u32> {
 }
 
 /// tmem_update.comp `update_tmem_lut`.
+#[cold]
+#[inline(never)]
 fn update_lut(info: &Upload, vram: &Vram, tmem16_index: i32) -> Option<u32> {
     let off = (info.tmem_offset & 0xfff) >> 1;
     let pixel_offset = (tmem16_index - off) & 0x7ff;

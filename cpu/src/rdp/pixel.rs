@@ -225,7 +225,8 @@ impl Px {
         self.color_dirty = false;
         self.cindex = fb.addr_index.wrapping_add(fb.width * y + x);
     }
-    #[inline]
+    #[cold]
+    #[inline(never)]
     pub(super) fn load_color(&mut self, fb: &Fb, hidden: &Hidden, ram: &[u8], x: u32, y: u32) {
         self.color_dirty = false;
         let index = fb.addr_index.wrapping_add(fb.width * y + x);
@@ -259,7 +260,8 @@ impl Px {
             }
         }
     }
-    #[inline]
+    #[cold]
+    #[inline(never)]
     pub(super) fn load_depth(&mut self, fb: &Fb, hidden: &Hidden, ram: &[u8], x: u32, y: u32) {
         self.depth_dirty = false;
         let dindex = fb.depth_index.wrapping_add(fb.width * y + x);
@@ -280,6 +282,8 @@ impl Px {
     }
 
     /// `init_tile`: load the pixel's color and depth.
+    #[cold]
+    #[inline(never)]
     pub(super) fn load(&mut self, fb: &Fb, hidden: &Hidden, ram: &[u8], x: u32, y: u32) {
         self.load_color(fb, hidden, ram, x, y);
         self.load_depth(fb, hidden, ram, x, y);
@@ -299,6 +303,8 @@ impl Px {
     }
 
     /// `finish_tile`: write back what changed.
+    #[cold]
+    #[inline(never)]
     pub(super) fn store(&mut self, fb: &Fb, hidden: &mut Hidden, ram: &mut [u8], dirty: &mut Dirty) {
         if self.color_dirty {
             let c = self.color;
@@ -522,7 +528,7 @@ fn clamp_9bit_v128(v: std::arch::wasm32::v128) -> std::arch::wasm32::v128 {
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-pub(super) fn combine_raw_v128(
+fn combine_raw_v128(
     consts: &[[i32; 4]; 4],
     v_shade: std::arch::wasm32::v128,
     v_comb_raw: std::arch::wasm32::v128,
@@ -770,7 +776,8 @@ pub(super) fn combiner_cycle1_v128(
     (clamped, final_a)
 }
 
-#[inline(always)]
+#[cold]
+#[inline(never)]
 fn combine(i: &CombinerInputs<'_>, sel: &[u8; 8], rgb_mul_zero: bool, alpha_mul_zero: bool) -> [i32; 4] {
     let ad = match sel[3] {
         0 => [i.combined[0], i.combined[1], i.combined[2]],
@@ -1771,6 +1778,7 @@ fn blender_inline(
 }
 
 /// Out-of-line `blender` for cold paths (`blend_rgba5551`, `finish_blend`).
+#[cold]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn blender(
@@ -1810,7 +1818,8 @@ fn blend_coverage(coverage: i32, memory: i32, blend_en: bool, mode: u32) -> i32 
 }
 
 /// Finish blending, dithering and write-back after `depth_test` has already passed.
-#[inline]
+#[cold]
+#[inline(never)]
 pub(super) fn finish_blend(c: &Ctx, fb: &Fb, px: &mut Px, sh: &Shaded, d: DepthOut, coverage: i32, mem_cvg: i32) {
     let mem_rgb = match fb.fmt {
         FMT_I4 => [0; 3],
@@ -1873,6 +1882,8 @@ pub(super) fn finish_blend(c: &Ctx, fb: &Fb, px: &mut Px, sh: &Shaded, d: DepthO
 }
 
 /// memory_interfacing.h `depth_blend`: depth test, blend, dither, coverage and write-back.
+#[cold]
+#[inline(never)]
 pub(super) fn depth_blend(c: &Ctx, fb: &Fb, px: &mut Px, sh: &Shaded) {
     let mut coverage = sh.coverage;
     let mem_cvg = if c.image_read && fb.fmt != FMT_I4 && fb.fmt != FMT_I8 {
