@@ -87,17 +87,18 @@ USAGE_LUT_AC[5] = 16;
 USAGE_LUT_AC[6] = 16;
 
 const INV_32768 = 1.0 / 32768.0;
+const INV_8192 = 1.0 / 8192.0;
+const INV_262144 = 1.0 / 262144.0;
+// Precomputed 0.5 / (h - 1) table for h = 2..511 to avoid FP division in emitLinearBand.
+const HALF_INV_HM1 = new Float64Array(512);
+for (let h = 2; h < 512; h++) HALF_INV_HM1[h] = 0.5 / (h - 1);
 
 function sext14(v: number): number {
-  return ((v & 0x3fff) << 18) >> 18;
-}
-
-function sext28(v: number): number {
-  return ((v & 0x0fff_ffff) << 4) >> 4;
+  return (v << 18) >> 18;
 }
 
 function sext16(v: number): number {
-  return ((v & 0xffff) << 16) >> 16;
+  return (v << 16) >> 16;
 }
 
 function zDecompress(z14: number): number {
@@ -1510,7 +1511,8 @@ export function createWebGl2RdpRenderer(
   const maxPrims = Math.min(MAX_PRIMS_CAP, maxTexSize);
   const maxTileSets = Math.min(MAX_TILE_SETS_CAP, maxTexSize);
   const maxTmemRows = Math.min(MAX_TMEM_ROWS_CAP, maxTexSize);
-  const maxVerts = maxPrims * 16;
+  const maxQuads = maxPrims * 4;
+  const maxVerts = maxQuads * 4;
 
   const primTexs: WebGLTexture[] = [];
   const tileTexs: WebGLTexture[] = [];
@@ -1565,6 +1567,8 @@ export function createWebGl2RdpRenderer(
   let glProg: WebGLProgram | null = presentProg;
   let glVao: WebGLVertexArrayObject | null = null;
   let glFbo: WebGLFramebuffer | null = null;
+  let glActiveTex: number = gl.TEXTURE4;
+  let glTex3: WebGLTexture | null = swTex;
   let glVpW = -1;
   let glVpH = -1;
   let glScissorOn = false;
@@ -1575,6 +1579,23 @@ export function createWebGl2RdpRenderer(
   let glBlendMode = -1;
   let glUniformFbW = -1;
   let glUniformFbH = -1;
+  let lastUvOffX = NaN, lastUvOffY = NaN;
+  let lastUvScaleX = NaN, lastUvScaleY = NaN;
+  let lastInvFbH = NaN, lastFieldRow = NaN;
+
+  function setActiveTex(unit: number): void {
+    if (glActiveTex !== unit) {
+      gl.activeTexture(unit);
+      glActiveTex = unit;
+    }
+  }
+  function bindTex3(tex: WebGLTexture | null): void {
+    setActiveTex(gl.TEXTURE3);
+    if (glTex3 !== tex) {
+      gl.bindTexture(gl.TEXTURE_2D, tex);
+      glTex3 = tex;
+    }
+  }
 
   function setProgram(prog: WebGLProgram): void {
     if (glProg !== prog) {
@@ -1646,8 +1667,22 @@ export function createWebGl2RdpRenderer(
     }
   }
 
-  // Triple-buffered VAO + VBO ring for RDP draw triangles (vec4: x, y, zNdc, primIdx).
-  // Rotating to an idle (primTex, tileTex, tmemTex, vbo) slot each frame eliminates implicit
+  // Static indexed-quad Element Array Buffer (4 vertices/quad instead of 6: -33% VBO bytes & VS runs).
+  const quadIndices = new Uint16Array(maxQuads * 6);
+  for (let q = 0; q < maxQuads; q++) {
+    const vi = q << 2;
+    const ii = q * 6;
+    quadIndices[ii] = vi;
+    quadIndices[ii + 1] = vi + 1;
+    quadIndices[ii + 2] = vi + 2;
+    quadIndices[ii + 3] = vi;
+    quadIndices[ii + 4] = vi + 2;
+    quadIndices[ii + 5] = vi + 3;
+  }
+  const quadIbo = gl.createBuffer()!;
+
+  // Multi-buffered VAO + VBO ring for RDP draw quads (vec4: x, y, zNdc, primIdx).
+  // Rotating to an idle (primTex, tileTex, tmemTex, vbo) slot each flush eliminates implicit
   // Metal/ANGLE/mobile-GLES pipeline stalls & full-texture shadow copies on texSubImage2D/bufferSubData.
   const vaos: WebGLVertexArrayObject[] = [];
   const vbos: WebGLBuffer[] = [];
@@ -1659,17 +1694,21 @@ export function createWebGl2RdpRenderer(
     gl.bufferData(gl.ARRAY_BUFFER, maxVerts * 4 * 4, gl.STREAM_DRAW);
     gl.enableVertexAttribArray(0);
     gl.vertexAttribPointer(0, 4, gl.FLOAT, false, 16, 0);
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, quadIbo);
+    if (r === 0) {
+      gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, quadIndices, gl.STATIC_DRAW);
+    }
     vaos.push(v);
     vbos.push(b);
   }
   const emptyVao = gl.createVertexArray()!;
 
   function bindRingSlot(idx: number): void {
-    gl.activeTexture(gl.TEXTURE0);
+    setActiveTex(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, primTexs[idx]);
-    gl.activeTexture(gl.TEXTURE1);
+    setActiveTex(gl.TEXTURE1);
     gl.bindTexture(gl.TEXTURE_2D, tileTexs[idx]);
-    gl.activeTexture(gl.TEXTURE2);
+    setActiveTex(gl.TEXTURE2);
     gl.bindTexture(gl.TEXTURE_2D, tmemTexs[idx]);
     setVao(vaos[idx]);
     gl.bindBuffer(gl.ARRAY_BUFFER, vbos[idx]);
@@ -1680,6 +1719,7 @@ export function createWebGl2RdpRenderer(
   const primBuf = new Int32Array(maxPrims * 64);
   const tileBuf = new Int32Array(maxTileSets * 128);
   const tmemAtlas = new Uint16Array(maxTmemRows * 2048);
+  const tmemAtlasI32 = new Int32Array(tmemAtlas.buffer);
   const vertBuf = new Float32Array(maxVerts * 4);
 
   // Live RDP register mirror stored in an unboxed Uint32Array so unsigned 32-bit values
@@ -1700,6 +1740,7 @@ export function createWebGl2RdpRenderer(
   // Cached unpacked scissor bounds & interlace flag bits (all small Smis, updated on sc0/sc1 write)
   let scXlo = 0, scYlo = 0, scXhi = 0, scYhi = 0, scInterlaceFlags = 0;
   let scXMinCached = 0, scXMaxUnclamped = 0;
+  let activeColorW = 0, activeColorH = 0;
   function updateScissor(newSc0: number, newSc1: number): void {
     regs[R_SC0] = newSc0;
     regs[R_SC1] = newSc1;
@@ -1709,6 +1750,8 @@ export function createWebGl2RdpRenderer(
     scYhi = newSc1 & 0xfff;
     scXMinCached = scXlo >> 2;
     scXMaxUnclamped = (scXhi + 3) >> 2;
+    curScXMin = scXMinCached;
+    curScXMax = activeColorW < scXMaxUnclamped ? activeColorW : scXMaxUnclamped;
     scInterlaceFlags = ((newSc1 >>> 25) & 1) !== 0 ? (8 | (((newSc1 >>> 24) & 1) << 4)) : 0;
   }
 
@@ -1738,8 +1781,38 @@ export function createWebGl2RdpRenderer(
   let tilesInitDone = false;
   let tilesDirtyMask = 0xff;
   let curTileSetRow = -1;
+  let curTileSetValidMask = 0;
   let tmemDirty = true;
   let curTmemRow = -1;
+
+  // Per-flush TMEM row deduplication cache (512 slots, O(1) generation clear)
+  const TMEM_HASH_SIZE = 512;
+  const TMEM_HASH_MASK = TMEM_HASH_SIZE - 1;
+  const tmemHashGen = new Int32Array(TMEM_HASH_SIZE);
+  const tmemHashH1 = new Int32Array(TMEM_HASH_SIZE);
+  const tmemHashH2 = new Int32Array(TMEM_HASH_SIZE);
+  const tmemHashRow = new Int32Array(TMEM_HASH_SIZE);
+  let tmemCacheGen = 1;
+
+  // Per-flush tile-set deduplication caches (single-tile fast cache + multi-tile cache)
+  const TILE_HASH_SIZE = 512;
+  const TILE_HASH_MASK = TILE_HASH_SIZE - 1;
+  const tileSingleGen = new Int32Array(TILE_HASH_SIZE);
+  const tileSingleIdx = new Uint8Array(TILE_HASH_SIZE);
+  const tileSingleLo = new Int32Array(TILE_HASH_SIZE);
+  const tileSingleHi = new Int32Array(TILE_HASH_SIZE);
+  const tileSingleSzLo = new Int32Array(TILE_HASH_SIZE);
+  const tileSingleSzHi = new Int32Array(TILE_HASH_SIZE);
+  const tileSingleRow = new Int32Array(TILE_HASH_SIZE);
+
+  const TILE_MULTI_SIZE = 256;
+  const TILE_MULTI_MASK = TILE_MULTI_SIZE - 1;
+  const tileMultiGen = new Int32Array(TILE_MULTI_SIZE);
+  const tileMultiMask = new Uint8Array(TILE_MULTI_SIZE);
+  const tileMultiH1 = new Int32Array(TILE_MULTI_SIZE);
+  const tileMultiH2 = new Int32Array(TILE_MULTI_SIZE);
+  const tileMultiRow = new Int32Array(TILE_MULTI_SIZE);
+  let tileCacheGen = 1;
 
   function decodeTileIntoCache(idx: number): void {
     const w0 = tilesHi[idx];
@@ -1926,8 +1999,7 @@ export function createWebGl2RdpRenderer(
     const physW = w * scale;
     const physH = allocH * scale;
     const tex = gl.createTexture()!;
-    gl.activeTexture(gl.TEXTURE3);
-    gl.bindTexture(gl.TEXTURE_2D, tex);
+    bindTex3(tex);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
@@ -1963,6 +2035,7 @@ export function createWebGl2RdpRenderer(
       prev.lastDt = null;
       prev.lastZFbo = null;
       if (glFbo === prev.fbo) glFbo = null;
+      if (glTex3 === prev.tex) glTex3 = null;
       gl.deleteFramebuffer(prev.fbo);
       gl.deleteTexture(prev.tex);
       const prevIdx = colorTargetList.indexOf(prev);
@@ -2256,6 +2329,10 @@ export function createWebGl2RdpRenderer(
       ct.needsClearOnBind = false;
     }
     activeColor = ct;
+    activeColorW = ct.width;
+    activeColorH = ct.height;
+    curScXMin = scXMinCached;
+    curScXMax = activeColorW < scXMaxUnclamped ? activeColorW : scXMaxUnclamped;
     if ((activeDepth !== null) !== (dt !== null)) pipelineKeyDirty = true;
     activeDepth = dt;
 
@@ -2293,7 +2370,7 @@ export function createWebGl2RdpRenderer(
   ): void {
     const z16 = (fillColor >>> 16) & 0xffff;
     const zVal = zDecompress((z16 >>> 2) & 0x3fff);
-    const depth = zVal >= 0x3ffff ? 1.0 : Math.max(0.0, zVal / 262144.0);
+    const depth = zVal >= 0x3ffff ? 1.0 : Math.max(0.0, zVal * INV_262144);
     setFbo(getOrCreateZFbo(ct, dt));
     setScissor(true);
     gl.scissor(x0 * scale, y0 * scale, Math.max(0, x1 - x0 + 1) * scale, Math.max(0, y1 - y0 + 1) * scale);
@@ -2338,7 +2415,9 @@ export function createWebGl2RdpRenderer(
     ) {
       if (y1 + 1 > ct.viewportClearRows) ct.viewportClearRows = y1 + 1;
     }
-    markOpaqueRect(ct, x0, y0, x1 + 1, y1 + 1);
+    if (ct.invalidatedByHost || ct.needsFullCoverage) {
+      markOpaqueRect(ct, x0, y0, x1 + 1, y1 + 1);
+    }
     ct.lastTouchedFrame = frameSeq;
   }
 
@@ -2386,10 +2465,20 @@ export function createWebGl2RdpRenderer(
     tileSetBase = 0;
     tileSetCount = 0;
     curTileSetRow = -1;
+    curTileSetValidMask = 0;
     tmemRowBase = 0;
     tmemRowCount = 0;
     curTmemRow = -1;
     tmemDirty = true;
+    if (++tmemCacheGen === 0) {
+      tmemCacheGen = 1;
+      tmemHashGen.fill(0);
+    }
+    if (++tileCacheGen === 0) {
+      tileCacheGen = 1;
+      tileSingleGen.fill(0);
+      tileMultiGen.fill(0);
+    }
     segLen = 0;
     openSegStart = 0;
     curPipelineKey = -1;
@@ -2452,17 +2541,17 @@ export function createWebGl2RdpRenderer(
     // TEXTURE0/1/2 remain permanently bound to primTex/tileTex/tmemTex (only TEXTURE3 ever changes).
     const nPrims = primCount - primBase;
     if (nPrims > 0) {
-      gl.activeTexture(gl.TEXTURE0);
+      setActiveTex(gl.TEXTURE0);
       gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, primBase, 16, nPrims, gl.RGBA_INTEGER, gl.INT, primBuf, primBase * 64);
     }
     const nTiles = tileSetCount - tileSetBase;
     if (nTiles > 0) {
-      gl.activeTexture(gl.TEXTURE1);
+      setActiveTex(gl.TEXTURE1);
       gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, tileSetBase, 32, nTiles, gl.RGBA_INTEGER, gl.INT, tileBuf, tileSetBase * 128);
     }
     const nTmem = tmemRowCount - tmemRowBase;
     if (nTmem > 0) {
-      gl.activeTexture(gl.TEXTURE2);
+      setActiveTex(gl.TEXTURE2);
       gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, tmemRowBase, 2048, nTmem, gl.RED_INTEGER, gl.UNSIGNED_SHORT, tmemAtlas, tmemRowBase * 2048);
     }
 
@@ -2478,7 +2567,7 @@ export function createWebGl2RdpRenderer(
 
     for (let s = 0; s < segLen; s++) {
       applyPipelineState(segKey[s]);
-      gl.drawArrays(gl.TRIANGLES, segStart[s], segCount[s]);
+      gl.drawElements(gl.TRIANGLES, (segCount[s] >>> 2) * 6, gl.UNSIGNED_SHORT, (segStart[s] >>> 2) * 12);
       stats.glDrawCalls++;
     }
     stats.flushes = (stats.flushes ?? 0) + 1;
@@ -2493,54 +2582,211 @@ export function createWebGl2RdpRenderer(
     resetStagingCursors();
   }
 
-  function ensureTmemAndTiles(): void {
-    let mask = tilesDirtyMask;
-    if (mask !== 0) {
-      while (mask !== 0) {
-        const bit = mask & -mask;
-        decodeTileIntoCache(31 - Math.clz32(bit));
-        mask ^= bit;
-      }
-      tilesDirtyMask = 0;
-      curTileSetRow = -1;
-    }
-    if (curTileSetRow < 0) {
-      if (tileSetCount >= maxTileSets) {
-        flushDraws(true);
-      }
-      curTileSetRow = tileSetCount++;
-      tileBuf.set(decodedTiles, curTileSetRow << 7);
-    }
-    if (tmemDirty || curTmemRow < 0) {
+  function ensureTmemRow(): void {
+    if (!tmemDirty && curTmemRow >= 0) return;
+    if (gpuTmemValid) {
       if (tmemRowCount >= maxTmemRows) {
         flushDraws(true);
-        curTileSetRow = tileSetCount++;
-        tileBuf.set(decodedTiles, curTileSetRow << 7);
       }
-      if (gpuTmemValid) {
-        // Upload any pending CPU-staged TMEM rows first so advancing tmemRowBase preserves them.
-        const pendingCpu = tmemRowCount - tmemRowBase;
-        if (pendingCpu > 0) {
-          gl.activeTexture(gl.TEXTURE2);
-          gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, tmemRowBase, 2048, pendingCpu, gl.RED_INTEGER, gl.UNSIGNED_SHORT, tmemAtlas, tmemRowBase << 11);
+      // Upload any pending CPU-staged TMEM rows first so advancing tmemRowBase preserves them.
+      const pendingCpu = tmemRowCount - tmemRowBase;
+      if (pendingCpu > 0) {
+        setActiveTex(gl.TEXTURE2);
+        gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, tmemRowBase, 2048, pendingCpu, gl.RED_INTEGER, gl.UNSIGNED_SHORT, tmemAtlas, tmemRowBase << 11);
+      }
+      curTmemRow = tmemRowCount++;
+      setScissor(false);
+      gl.bindFramebuffer(gl.READ_FRAMEBUFFER, liveTmemFbo);
+      gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, tmemAtlasFbos[ringIdx]);
+      gl.blitFramebuffer(0, 0, 2048, 1, 0, curTmemRow, 2048, curTmemRow + 1, gl.COLOR_BUFFER_BIT, gl.NEAREST);
+      gl.bindFramebuffer(gl.READ_FRAMEBUFFER, null);
+      const restoreFbo = activeColor ? activeColor.activeFbo : null;
+      gl.bindFramebuffer(gl.FRAMEBUFFER, restoreFbo);
+      glFbo = restoreFbo;
+      tmemRowBase = tmemRowCount;
+      tmemDirty = false;
+      return;
+    }
+    // Fast 64-word cache-line-strided fingerprint + 4x-unrolled exact 4 KiB memcmp verification
+    // (zero per-patch hashing overhead, zero hash-collision risk).
+    const src = curTmemI32;
+    let h1 = 0x811c9dc5 | 0;
+    let h2 = 0x9e3779b9 | 0;
+    for (let k = 0; k < 1024; k += 32) {
+      h1 = Math.imul(h1 ^ src[k], 0x01000193);
+      h2 = Math.imul(h2 ^ src[k + 15], 0x85ebca6b);
+    }
+    let slot = (h1 ^ (h1 >>> 9) ^ h2) & TMEM_HASH_MASK;
+    const gen = tmemCacheGen;
+    while (tmemHashGen[slot] === gen) {
+      if (tmemHashH1[slot] === h1 && tmemHashH2[slot] === h2) {
+        const candRow = tmemHashRow[slot];
+        const base = candRow << 10;
+        const atl = tmemAtlasI32;
+        let eq = true;
+        for (let k = 0; k < 1024; k += 4) {
+          const bk = base + k;
+          if (
+            ((atl[bk] ^ src[k]) |
+              (atl[bk + 1] ^ src[k + 1]) |
+              (atl[bk + 2] ^ src[k + 2]) |
+              (atl[bk + 3] ^ src[k + 3])) !== 0
+          ) {
+            eq = false;
+            break;
+          }
         }
-        curTmemRow = tmemRowCount++;
-        setScissor(false);
-        gl.bindFramebuffer(gl.READ_FRAMEBUFFER, liveTmemFbo);
-        gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, tmemAtlasFbos[ringIdx]);
-        gl.blitFramebuffer(0, 0, 2048, 1, 0, curTmemRow, 2048, curTmemRow + 1, gl.COLOR_BUFFER_BIT, gl.NEAREST);
-        gl.bindFramebuffer(gl.READ_FRAMEBUFFER, null);
-        const restoreFbo = activeColor ? activeColor.activeFbo : null;
-        gl.bindFramebuffer(gl.FRAMEBUFFER, restoreFbo);
-        glFbo = restoreFbo;
-        tmemRowBase = tmemRowCount;
-        tmemDirty = false;
-      } else {
-        curTmemRow = tmemRowCount++;
-        tmemAtlas.set(curTmem, curTmemRow << 11);
-        tmemDirty = false;
+        if (eq) {
+          curTmemRow = candRow;
+          tmemDirty = false;
+          return;
+        }
+      }
+      slot = (slot + 1) & TMEM_HASH_MASK;
+    }
+    if (tmemRowCount >= maxTmemRows) {
+      flushDraws(true);
+      slot = (h1 ^ (h1 >>> 9) ^ h2) & TMEM_HASH_MASK;
+    }
+    curTmemRow = tmemRowCount++;
+    tmemAtlasI32.set(src, curTmemRow << 10);
+    tmemHashGen[slot] = tmemCacheGen;
+    tmemHashH1[slot] = h1;
+    tmemHashH2[slot] = h2;
+    tmemHashRow[slot] = curTmemRow;
+    tmemDirty = false;
+  }
+
+  function ensureTmemAndTiles(neededTileMask: number): void {
+    // 1. Resolve TMEM first so any TMEM capacity overflow flushes cleanly before staging tiles.
+    if (tmemDirty || curTmemRow < 0) {
+      ensureTmemRow();
+    }
+    // 2. Fast path: current tile-set row already holds valid decoded descriptors for all needed tiles.
+    if (curTileSetRow >= 0 && (curTileSetValidMask & neededTileMask) === neededTileMask) {
+      return;
+    }
+    // 3. Single-tile fast dedup path (1-cycle, COPY, or single-texture 2-cycle without LOD).
+    if ((neededTileMask & (neededTileMask - 1)) === 0) {
+      const t = 31 - Math.clz32(neededTileMask);
+      const tLo = tilesLo[t];
+      const tHi = tilesHi[t];
+      const sLo = tileSzLo[t];
+      const sHi = tileSzHi[t];
+      let h = (Math.imul(tLo ^ (t * 0x9e3779b1), 0x85ebca6b) ^ Math.imul(tHi, 0xc2b2ae35) ^ Math.imul(sLo, 0x27d4eb2d) ^ Math.imul(sHi, 0x165667b1)) | 0;
+      let slot = (h ^ (h >>> 9)) & TILE_HASH_MASK;
+      const gen = tileCacheGen;
+      while (tileSingleGen[slot] === gen) {
+        if (
+          tileSingleIdx[slot] === t &&
+          tileSingleLo[slot] === tLo &&
+          tileSingleHi[slot] === tHi &&
+          tileSingleSzLo[slot] === sLo &&
+          tileSingleSzHi[slot] === sHi
+        ) {
+          curTileSetRow = tileSingleRow[slot];
+          curTileSetValidMask = neededTileMask;
+          return;
+        }
+        slot = (slot + 1) & TILE_HASH_MASK;
+      }
+      if ((tilesDirtyMask & neededTileMask) !== 0) {
+        decodeTileIntoCache(t);
+        tilesDirtyMask ^= neededTileMask;
+      }
+      if (tileSetCount >= maxTileSets) {
+        flushDraws(true);
+        ensureTmemRow();
+        slot = (h ^ (h >>> 9)) & TILE_HASH_MASK;
+      }
+      const row = tileSetCount++;
+      const dstBase = (row << 7) + (t << 4);
+      const srcBase = t << 4;
+      for (let k = 0; k < 16; k++) tileBuf[dstBase + k] = decodedTiles[srcBase + k];
+      tileSingleGen[slot] = tileCacheGen;
+      tileSingleIdx[slot] = t;
+      tileSingleLo[slot] = tLo;
+      tileSingleHi[slot] = tHi;
+      tileSingleSzLo[slot] = sLo;
+      tileSingleSzHi[slot] = sHi;
+      tileSingleRow[slot] = row;
+      curTileSetRow = row;
+      curTileSetValidMask = neededTileMask;
+      return;
+    }
+
+    // 4. Multi-tile path (2-cycle T0+T1 or LOD): decode dirty needed tiles and dedup.
+    let dm = tilesDirtyMask & neededTileMask;
+    while (dm !== 0) {
+      const bit = dm & -dm;
+      decodeTileIntoCache(31 - Math.clz32(bit));
+      tilesDirtyMask ^= bit;
+      dm ^= bit;
+    }
+    let mh1 = neededTileMask;
+    let mh2 = 0x811c9dc5 | 0;
+    let m = neededTileMask;
+    while (m !== 0) {
+      const bit = m & -m;
+      const t = 31 - Math.clz32(bit);
+      const tb = t << 4;
+      mh1 = (Math.imul(mh1 ^ tilesLo[t], 0x01000193) ^ Math.imul(tilesHi[t], 0x85ebca6b)) | 0;
+      mh2 = (Math.imul(mh2 ^ tileSzLo[t], 0x27d4eb2d) ^ Math.imul(tileSzHi[t], 0xc2b2ae35) ^ tb) | 0;
+      m ^= bit;
+    }
+    let slot = (mh1 ^ (mh1 >>> 8) ^ mh2) & TILE_MULTI_MASK;
+    const gen = tileCacheGen;
+    while (tileMultiGen[slot] === gen) {
+      if (tileMultiMask[slot] === neededTileMask && tileMultiH1[slot] === mh1 && tileMultiH2[slot] === mh2) {
+        const candRow = tileMultiRow[slot];
+        const rowBase = candRow << 7;
+        let eq = true;
+        let cm = neededTileMask;
+        while (cm !== 0 && eq) {
+          const bit = cm & -cm;
+          const t = 31 - Math.clz32(bit);
+          const off = t << 4;
+          for (let k = 0; k < 16; k++) {
+            if (tileBuf[rowBase + off + k] !== decodedTiles[off + k]) {
+              eq = false;
+              break;
+            }
+          }
+          cm ^= bit;
+        }
+        if (eq) {
+          curTileSetRow = candRow;
+          curTileSetValidMask = neededTileMask;
+          return;
+        }
+      }
+      slot = (slot + 1) & TILE_MULTI_MASK;
+    }
+    if (tileSetCount >= maxTileSets) {
+      flushDraws(true);
+      ensureTmemRow();
+      slot = (mh1 ^ (mh1 >>> 8) ^ mh2) & TILE_MULTI_MASK;
+    }
+    const row = tileSetCount++;
+    const rowBase = row << 7;
+    if (neededTileMask === 0xff) {
+      tileBuf.set(decodedTiles, rowBase);
+    } else {
+      let cm = neededTileMask;
+      while (cm !== 0) {
+        const bit = cm & -cm;
+        const off = (31 - Math.clz32(bit)) << 4;
+        for (let k = 0; k < 16; k++) tileBuf[rowBase + off + k] = decodedTiles[off + k];
+        cm ^= bit;
       }
     }
+    tileMultiGen[slot] = tileCacheGen;
+    tileMultiMask[slot] = neededTileMask;
+    tileMultiH1[slot] = mh1;
+    tileMultiH2[slot] = mh2;
+    tileMultiRow[slot] = row;
+    curTileSetRow = row;
+    curTileSetValidMask = neededTileMask;
   }
 
   // Cached per-state combiner/blender usage bitmask (recomputed only when om0/om1/comb0/comb1 change)
@@ -2619,7 +2865,7 @@ export function createWebGl2RdpRenderer(
     const scXMin = curScXMin;
     const scXMax = curScXMax;
     const s0a = ya << 2;
-    const s1b = ((yb - 1) << 2) + 3;
+    const s1b = (yb << 2) - 1;
     const xh0r = xh + (s0a - yhBase) * dxhdy;
     const xh1r = xh + (s1b - yhBase) * dxhdy;
     const ob0r = ob + (s0a - oRef) * os;
@@ -2635,56 +2881,44 @@ export function createWebGl2RdpRenderer(
       if (scXMax <= scXMin) return;
       x0l = x1l = scXMin;
       x0r = x1r = scXMax;
-    } else if (h === 1) {
+    } else if (h <= 3) {
       if (allMax < ((scXMin - 1) << 15) || allMin > ((scXMax + 1) << 15)) return;
-      const qx0 = Math.max(scXMin, (allMin >> 15) - 1);
-      const qx1 = Math.min(scXMax, ((allMax + 32767) >> 15) + 1);
+      const qx0r = (allMin >> 15) - 1;
+      const qx1r = ((allMax + 32767) >> 15) + 1;
+      const qx0 = qx0r > scXMin ? qx0r : scXMin;
+      const qx1 = qx1r < scXMax ? qx1r : scXMax;
       if (qx1 <= qx0) return;
       x0l = x1l = qx0;
       x0r = x1r = qx1;
     } else {
-      const dxh3 = 3 * dxhdy;
-      const os3 = 3 * os;
-      const t1 = xh0r + dxh3;
-      const t3 = ob0r + os3;
-      const tMinH = xh0r < t1 ? xh0r : t1;
-      const tMaxH = xh0r > t1 ? xh0r : t1;
-      const tMinO = ob0r < t3 ? ob0r : t3;
-      const tMaxO = ob0r > t3 ? ob0r : t3;
+      if (allMax < ((scXMin - 1) << 15) || allMin > ((scXMax + 1) << 15)) return;
+      const dxh3 = dxhdy + dxhdy + dxhdy;
+      const os3 = os + os + os;
+      const tMinH = dxh3 < 0 ? xh0r + dxh3 : xh0r;
+      const tMaxH = dxh3 > 0 ? xh0r + dxh3 : xh0r;
+      const tMinO = os3 < 0 ? ob0r + os3 : ob0r;
+      const tMaxO = os3 > 0 ? ob0r + os3 : ob0r;
       const lTi = tMinH < tMinO ? tMinH : tMinO;
       const rTi = tMaxH > tMaxO ? tMaxH : tMaxO;
 
-      const b0 = xh1r - dxh3;
-      const b2 = ob1r - os3;
-      const bMinH = b0 < xh1r ? b0 : xh1r;
-      const bMaxH = b0 > xh1r ? b0 : xh1r;
-      const bMinO = b2 < ob1r ? b2 : ob1r;
-      const bMaxO = b2 > ob1r ? b2 : ob1r;
+      const bMinH = dxh3 > 0 ? xh1r - dxh3 : xh1r;
+      const bMaxH = dxh3 < 0 ? xh1r - dxh3 : xh1r;
+      const bMinO = os3 > 0 ? ob1r - os3 : ob1r;
+      const bMaxO = os3 < 0 ? ob1r - os3 : ob1r;
       const lBi = bMinH < bMinO ? bMinH : bMinO;
       const rBi = bMaxH > bMaxO ? bMaxH : bMaxO;
 
-      const rMaxI = rTi > rBi ? rTi : rBi;
-      const lMinI = lTi < lBi ? lTi : lBi;
-      if (rMaxI < ((scXMin - 1) << 15) || lMinI > ((scXMax + 1) << 15)) return;
-      if (h <= 3) {
-        const qx0 = Math.max(scXMin, (lMinI >> 15) - 1);
-        const qx1 = Math.min(scXMax, ((rMaxI + 32767) >> 15) + 1);
-        if (qx1 <= qx0) return;
-        x0l = x1l = qx0;
-        x0r = x1r = qx1;
-      } else {
-        const lT = lTi * INV_32768;
-        const rT = rTi * INV_32768;
-        const lB = lBi * INV_32768;
-        const rB = rBi * INV_32768;
-        const hm1 = h - 1;
-        const sl = (lB - lT) / hm1;
-        const sr = (rB - rT) / hm1;
-        x0l = Math.floor(lT - 0.5 * sl) - 1;
-        x1l = Math.floor(lB + 0.5 * sl) - 1;
-        x0r = Math.ceil(rT - 0.5 * sr) + 1;
-        x1r = Math.ceil(rB + 0.5 * sr) + 1;
-      }
+      const lT = lTi * INV_32768;
+      const rT = rTi * INV_32768;
+      const lB = lBi * INV_32768;
+      const rB = rBi * INV_32768;
+      const halfInv = h < 512 ? HALF_INV_HM1[h] : 0.5 / (h - 1);
+      const hsl = (lB - lT) * halfInv;
+      const hsr = (rB - rT) * halfInv;
+      x0l = Math.floor(lT - hsl) - 1;
+      x1l = Math.floor(lB + hsl) - 1;
+      x0r = Math.ceil(rT - hsr) + 1;
+      x1r = Math.ceil(rB + hsr) + 1;
     }
     emitConvQuad(x0l, x0r, ya, x1r, x1l, yb, pIdx);
   }
@@ -2750,14 +2984,18 @@ export function createWebGl2RdpRenderer(
     pIdx: number,
   ): void {
     if (n < 3) return;
+    const vb = vertBuf;
     let o = vertCount << 2;
     const x0 = xs[0], y0 = ys[0];
-    for (let k = 1; k < n - 1; k++) {
-      vertBuf[o] = x0; vertBuf[o + 1] = y0; vertBuf[o + 2] = zNdc; vertBuf[o + 3] = pIdx;
-      vertBuf[o + 4] = xs[k]; vertBuf[o + 5] = ys[k]; vertBuf[o + 6] = zNdc; vertBuf[o + 7] = pIdx;
-      vertBuf[o + 8] = xs[k + 1]; vertBuf[o + 9] = ys[k + 1]; vertBuf[o + 10] = zNdc; vertBuf[o + 11] = pIdx;
-      o += 12;
-      vertCount += 3;
+    for (let k = 1; k < n - 1; k += 2) {
+      const k2 = k + 2 < n ? k + 2 : k + 1;
+      vb[o + 15] = pIdx;
+      vb[o] = x0; vb[o + 1] = y0; vb[o + 2] = zNdc; vb[o + 3] = pIdx;
+      vb[o + 4] = xs[k]; vb[o + 5] = ys[k]; vb[o + 6] = zNdc; vb[o + 7] = pIdx;
+      vb[o + 8] = xs[k + 1]; vb[o + 9] = ys[k + 1]; vb[o + 10] = zNdc; vb[o + 11] = pIdx;
+      vb[o + 12] = xs[k2]; vb[o + 13] = ys[k2]; vb[o + 14] = zNdc;
+      o += 16;
+      vertCount += 4;
     }
   }
 
@@ -2770,17 +3008,22 @@ export function createWebGl2RdpRenderer(
     pIdx: number,
   ): void {
     if (n < 3) return;
+    const vb = vertBuf;
     let o = vertCount << 2;
     const x0 = xs[0], y0 = ys[0];
     const z0 = (ds[0] - decalBias) * 2.0 - 1.0;
-    for (let k = 1; k < n - 1; k++) {
+    for (let k = 1; k < n - 1; k += 2) {
+      const k2 = k + 2 < n ? k + 2 : k + 1;
       const z1 = (ds[k] - decalBias) * 2.0 - 1.0;
       const z2 = (ds[k + 1] - decalBias) * 2.0 - 1.0;
-      vertBuf[o] = x0; vertBuf[o + 1] = y0; vertBuf[o + 2] = z0; vertBuf[o + 3] = pIdx;
-      vertBuf[o + 4] = xs[k]; vertBuf[o + 5] = ys[k]; vertBuf[o + 6] = z1; vertBuf[o + 7] = pIdx;
-      vertBuf[o + 8] = xs[k + 1]; vertBuf[o + 9] = ys[k + 1]; vertBuf[o + 10] = z2; vertBuf[o + 11] = pIdx;
-      o += 12;
-      vertCount += 3;
+      const z3 = (ds[k2] - decalBias) * 2.0 - 1.0;
+      vb[o + 15] = pIdx;
+      vb[o] = x0; vb[o + 1] = y0; vb[o + 2] = z0; vb[o + 3] = pIdx;
+      vb[o + 4] = xs[k]; vb[o + 5] = ys[k]; vb[o + 6] = z1; vb[o + 7] = pIdx;
+      vb[o + 8] = xs[k + 1]; vb[o + 9] = ys[k + 1]; vb[o + 10] = z2; vb[o + 11] = pIdx;
+      vb[o + 12] = xs[k2]; vb[o + 13] = ys[k2]; vb[o + 14] = z3;
+      o += 16;
+      vertCount += 4;
     }
   }
 
@@ -2795,14 +3038,7 @@ export function createWebGl2RdpRenderer(
     const zHi = MAX_DEPTH;
     if (maxD <= zLo || minD >= zHi) {
       const z = maxD <= zLo ? -1.0 : Math.max(0.0, zHi - zLo) * 2.0 - 1.0;
-      const o = vertCount << 2;
-      vertBuf[o] = x0l; vertBuf[o + 1] = y0; vertBuf[o + 2] = z; vertBuf[o + 3] = pIdx;
-      vertBuf[o + 4] = x0r; vertBuf[o + 5] = y0; vertBuf[o + 6] = z; vertBuf[o + 7] = pIdx;
-      vertBuf[o + 8] = x1r; vertBuf[o + 9] = y1; vertBuf[o + 10] = z; vertBuf[o + 11] = pIdx;
-      vertBuf[o + 12] = x0l; vertBuf[o + 13] = y0; vertBuf[o + 14] = z; vertBuf[o + 15] = pIdx;
-      vertBuf[o + 16] = x1r; vertBuf[o + 17] = y1; vertBuf[o + 18] = z; vertBuf[o + 19] = pIdx;
-      vertBuf[o + 20] = x1l; vertBuf[o + 21] = y1; vertBuf[o + 22] = z; vertBuf[o + 23] = pIdx;
-      vertCount += 6;
+      writeQuadVerts(x0l, x0r, y0, x1r, x1l, y1, z, z, z, z, pIdx);
       return;
     }
 
@@ -2832,7 +3068,7 @@ export function createWebGl2RdpRenderer(
     emitPolyFanAffineZ(mN, mX, mY, mD, zLo, pIdx);
   }
 
-  // Compact 6-vertex quad writer (<300 Ignition bytecode bytes) so TurboFan inlines it.
+  // Compact 4-vertex indexed quad writer so TurboFan inlines it cleanly (-33% VBO writes & VS runs).
   function writeQuadVerts(
     x0l: number, x0r: number, y0: number,
     x1r: number, x1l: number, y1: number,
@@ -2841,14 +3077,12 @@ export function createWebGl2RdpRenderer(
   ): void {
     const vb = vertBuf;
     const o = vertCount << 2;
-    vb[o + 23] = pIdx;
+    vb[o + 15] = pIdx;
     vb[o] = x0l; vb[o + 1] = y0; vb[o + 2] = z0; vb[o + 3] = pIdx;
     vb[o + 4] = x0r; vb[o + 5] = y0; vb[o + 6] = z1; vb[o + 7] = pIdx;
     vb[o + 8] = x1r; vb[o + 9] = y1; vb[o + 10] = z2; vb[o + 11] = pIdx;
-    vb[o + 12] = x0l; vb[o + 13] = y0; vb[o + 14] = z0; vb[o + 15] = pIdx;
-    vb[o + 16] = x1r; vb[o + 17] = y1; vb[o + 18] = z2; vb[o + 19] = pIdx;
-    vb[o + 20] = x1l; vb[o + 21] = y1; vb[o + 22] = z3;
-    vertCount += 6;
+    vb[o + 12] = x1l; vb[o + 13] = y1; vb[o + 14] = z3;
+    vertCount += 4;
   }
 
   // Emit a 4-vertex convex screen-space quad/trapezoid with exact N64 affine vertex Z.
@@ -2868,12 +3102,12 @@ export function createWebGl2RdpRenderer(
     const zBaseS = zs[ZS_BASE];
     const zDxS = zs[ZS_DX];
     const zDyS = zs[ZS_DY];
-    const y0z = y0 * zDyS;
-    const y1z = y1 * zDyS;
-    const d0 = zBaseS + x0l * zDxS + y0z;
-    const d1 = zBaseS + x0r * zDxS + y0z;
-    const d2 = zBaseS + x1r * zDxS + y1z;
-    const d3 = zBaseS + x1l * zDxS + y1z;
+    const zb0 = zBaseS + y0 * zDyS;
+    const zb1 = zBaseS + y1 * zDyS;
+    const d0 = zb0 + x0l * zDxS;
+    const d1 = zb0 + x0r * zDxS;
+    const d2 = zb1 + x1r * zDxS;
+    const d3 = zb1 + x1l * zDxS;
     const zLo = zs[ZS_DECAL];
     const min01 = d0 < d1 ? d0 : d1;
     const min23 = d2 < d3 ? d2 : d3;
@@ -2885,12 +3119,13 @@ export function createWebGl2RdpRenderer(
       emitConvQuadClipped(x0l, x0r, y0, x1r, x1l, y1, d0, d1, d2, d3, minD, maxD, zLo, pIdx);
       return;
     }
+    const zBias = zLo * 2.0 + 1.0;
     writeQuadVerts(
       x0l, x0r, y0, x1r, x1l, y1,
-      (d0 - zLo) * 2.0 - 1.0,
-      (d1 - zLo) * 2.0 - 1.0,
-      (d2 - zLo) * 2.0 - 1.0,
-      (d3 - zLo) * 2.0 - 1.0,
+      d0 * 2.0 - zBias,
+      d1 * 2.0 - zBias,
+      d2 * 2.0 - zBias,
+      d3 * 2.0 - zBias,
       pIdx,
     );
   }
@@ -2915,7 +3150,7 @@ export function createWebGl2RdpRenderer(
     const cycleMode = (om0 >>> 20) & 3;
     flags |= scInterlaceFlags | 32 | (cycleMode >= 2 ? 64 : 0);
 
-    const pKey = currentPipelineKey();
+    const pKey = pipelineKeyDirty ? currentPipelineKey() : cachedPipelineKey;
     if (primCount >= maxPrims || vertCount + 96 > maxVerts) {
       flushDraws(true);
     } else if (curPipelineKey >= 0 && pKey !== curPipelineKey) {
@@ -2926,11 +3161,22 @@ export function createWebGl2RdpRenderer(
     }
     curPipelineKey = pKey;
 
-    const usageFlags = getUsageFlags(cycleMode);
+    const usageFlags = usageDirty ? getUsageFlags(cycleMode) : cachedUsageFlags;
     const needsTex = picture === 0 && (cycleMode === 2 || (usageFlags & 3) !== 0);
     if (needsTex) {
-      ensureTmemAndTiles();
-      curPipelineKey = pKey;
+      const t0 = tile & 7;
+      const neededMask =
+        cycleMode === 2
+          ? 1 << t0
+          : (usageFlags & 4) !== 0
+            ? 0xff
+            : cycleMode === 1
+              ? ((usageFlags & 1) !== 0 ? 1 << t0 : 0) | ((usageFlags & 2) !== 0 ? 1 << ((t0 + 1) & 7) : 0)
+              : 1 << t0;
+      if (tmemDirty || curTmemRow < 0 || curTileSetRow < 0 || (curTileSetValidMask & neededMask) !== neededMask) {
+        ensureTmemAndTiles(neededMask);
+        curPipelineKey = pKey;
+      }
     }
     const pIdx = primCount++;
     const o = pIdx << 6;
@@ -3001,34 +3247,32 @@ export function createWebGl2RdpRenderer(
       pendingDrawsUsedDepth = true;
       pendingDepthTarget = activeDepth;
       const zMode = (om1 >>> 10) & 3;
-      const decalBias = zMode === 3 ? 16 / 262144.0 : 0.0;
+      const decalBias = zMode === 3 ? 16 * INV_262144 : 0.0;
       const primDepthMode = (om1 & 4) !== 0;
       const zVal = primDepthMode ? ((regs[R_PRIM_DEPTH] >>> 16) & 0x7fff) << 3 : 0;
-      const depth = Math.max(0.0, Math.min(MAX_DEPTH, zVal / 262144.0) - decalBias);
+      const depth = Math.max(0.0, Math.min(MAX_DEPTH, zVal * INV_262144) - decalBias);
       zConst = depth * 2.0 - 1.0;
     }
 
-    const scXMin = scXMinCached;
-    const scXMax = activeColor.width < scXMaxUnclamped ? activeColor.width : scXMaxUnclamped;
+    const scXMin = curScXMin;
+    const scXMax = curScXMax;
     const yTop = minLine > 0 ? minLine : 0;
-    const yBot = activeColor.height < maxLine + 1 ? activeColor.height : maxLine + 1;
+    const yBot = activeColorH < maxLine + 1 ? activeColorH : maxLine + 1;
     const rx0 = Math.max(scXMin, (xh >> 15) - 1);
     const rx1 = Math.min(scXMax, (xl >> 15) + 2);
     if (rx1 > rx0 && yBot > yTop) {
       const vb = vertBuf;
       const vo = vertCount << 2;
-      vb[vo + 23] = pIdx;
+      vb[vo + 15] = pIdx;
       vb[vo] = rx0; vb[vo + 1] = yTop; vb[vo + 2] = zConst; vb[vo + 3] = pIdx;
       vb[vo + 4] = rx1; vb[vo + 5] = yTop; vb[vo + 6] = zConst; vb[vo + 7] = pIdx;
       vb[vo + 8] = rx1; vb[vo + 9] = yBot; vb[vo + 10] = zConst; vb[vo + 11] = pIdx;
-      vb[vo + 12] = rx0; vb[vo + 13] = yTop; vb[vo + 14] = zConst; vb[vo + 15] = pIdx;
-      vb[vo + 16] = rx1; vb[vo + 17] = yBot; vb[vo + 18] = zConst; vb[vo + 19] = pIdx;
-      vb[vo + 20] = rx0; vb[vo + 21] = yBot; vb[vo + 22] = zConst;
+      vb[vo + 12] = rx0; vb[vo + 13] = yBot; vb[vo + 14] = zConst;
       const ex0 = Math.max(scXMin, xh >> 15);
       const ex1 = Math.min(scXMax, (xl >> 15) + 1);
       // Only opaque non-blended, non-alpha-tested, non-Z-compared rectangles establish
       // pixel coverage; translucent fades or partial strips must not mark stale pixels valid.
-      if (yTop < activeColor.minYDrawn) activeColor.minYDrawn = Math.max(0, yTop);
+      if (yTop < activeColor.minYDrawn) activeColor.minYDrawn = yTop;
       if (
         (cycleMode >= 2 || ((pKey >>> 4) === 0 && (pKey & 1) === 0)) &&
         ex0 <= 16 &&
@@ -3037,7 +3281,7 @@ export function createWebGl2RdpRenderer(
       ) {
         if (yBot > activeColor.viewportClearRows) activeColor.viewportClearRows = yBot;
       }
-      if (activeColor.fullRowCount < activeColor.height) {
+      if (activeColor.invalidatedByHost || activeColor.needsFullCoverage) {
         const opaqueRect =
           cycleMode === 3 ||
           (cycleMode === 2 && (om1 & 1) === 0) ||
@@ -3049,7 +3293,7 @@ export function createWebGl2RdpRenderer(
           if (ry1 > ry0) markOpaqueRect(activeColor, ex0, ry0, ex1, ry1);
         }
       }
-      vertCount += 6;
+      vertCount += 4;
     }
     stats.draws++;
   }
@@ -3082,7 +3326,7 @@ export function createWebGl2RdpRenderer(
     const om1 = regs[R_OM1];
     const triCycle = (om0 >>> 20) & 3;
     const copy = triCycle === 2;
-    const triUsage = getUsageFlags(triCycle);
+    const triUsage = usageDirty ? getUsageFlags(triCycle) : cachedUsageFlags;
     const flip = (w0 & 0x80_0000) !== 0;
     const signDxhdy = w5 < 0;
     const flags =
@@ -3092,16 +3336,16 @@ export function createWebGl2RdpRenderer(
       scInterlaceFlags |
       (triCycle >= 2 ? 64 : 0);
     const tile = (w0 >>> 16) & 63;
-    let ym = sext14(w1 >>> 16);
+    let ym = (w1 << 2) >> 18;
     if (ym < (yh & ~3)) ym = 0x7fff;
-    const xl = sext28(w2) >> 1;
-    const xh = sext28(w4) >> 1;
-    const xm = sext28(w6) >> 1;
-    const dxldy = sext28(w3 >>> 2) >> 1;
-    const dxhdy = sext28(w5 >>> 2) >> 1;
-    const dxmdy = sext28(w7 >>> 2) >> 1;
+    const xl = (w2 << 4) >> 5;
+    const xh = (w4 << 4) >> 5;
+    const xm = (w6 << 4) >> 5;
+    const dxldy = (w3 << 2) >> 5;
+    const dxhdy = (w5 << 2) >> 5;
+    const dxmdy = (w7 << 2) >> 5;
 
-    const pKey = currentPipelineKey();
+    const pKey = pipelineKeyDirty ? currentPipelineKey() : cachedPipelineKey;
     if (primCount >= maxPrims || vertCount + 96 > maxVerts) {
       flushDraws(true);
     } else if (curPipelineKey >= 0 && pKey !== curPipelineKey) {
@@ -3113,8 +3357,19 @@ export function createWebGl2RdpRenderer(
     curPipelineKey = pKey;
     const needsTex = picture === 0 && (copy || (triUsage & 3) !== 0);
     if (needsTex) {
-      ensureTmemAndTiles();
-      curPipelineKey = pKey;
+      const t0 = tile & 7;
+      const neededMask =
+        copy
+          ? 1 << t0
+          : (triUsage & 4) !== 0
+            ? 0xff
+            : triCycle === 1
+              ? ((triUsage & 1) !== 0 ? 1 << t0 : 0) | ((triUsage & 2) !== 0 ? 1 << ((t0 + 1) & 7) : 0)
+              : 1 << t0;
+      if (tmemDirty || curTmemRow < 0 || curTileSetRow < 0 || (curTileSetValidMask & neededMask) !== neededMask) {
+        ensureTmemAndTiles(neededMask);
+        curPipelineKey = pKey;
+      }
     }
 
     const pIdx = primCount++;
@@ -3245,15 +3500,15 @@ export function createWebGl2RdpRenderer(
         // doubles memory_dz for precision < 3, so sloped decals need >128 18-bit Z units.
         const dz18 = Math.abs(dzDx >> 13) + Math.abs(dzDy >> 13);
         const tol18 = Math.min(Math.max(dz18 * 2, 128), 4096);
-        decalBias = tol18 / 262144.0;
+        decalBias = tol18 * INV_262144;
       }
       const primDepthMode = (om1 & 4) !== 0;
       const z0Unwrapped = z0i < -0x40000000 ? z0i + 4294967296.0 : z0i;
       if (primDepthMode || (dzDx === 0 && dzDe === 0 && dzDy === 0)) {
         const zVal = primDepthMode
           ? ((regs[R_PRIM_DEPTH] >>> 16) & 0x7fff) << 3
-          : Math.max(0, Math.min(0x3ffff, Math.floor(z0Unwrapped / 8192.0)));
-        const depth = Math.max(0.0, Math.min(MAX_DEPTH, zVal / 262144.0) - decalBias);
+          : Math.max(0, Math.min(0x3ffff, Math.floor(z0Unwrapped * INV_8192)));
+        const depth = Math.max(0.0, Math.min(MAX_DEPTH, zVal * INV_262144) - decalBias);
         curZAffine = false;
         zState[ZS_CONST] = depth * 2.0 - 1.0;
       } else {
@@ -3264,7 +3519,7 @@ export function createWebGl2RdpRenderer(
         const zOrig = z0Unwrapped + diffZ;
         const zRefX = (xh + (doOff ? 3 * dxhdy : 0)) * INV_32768;
         const zRefY = yh >> 2;
-        const zDy = dzDe - (dxhdy / 8192.0) * dzDx;
+        const zDy = dzDe - (dxhdy * INV_8192) * dzDx;
         curZAffine = true;
         zState[ZS_BASE] = (zOrig - zRefX * dzDx - zRefY * zDy) * INV_Z_SCALE;
         zState[ZS_DX] = dzDx * INV_Z_SCALE;
@@ -3273,90 +3528,104 @@ export function createWebGl2RdpRenderer(
       }
     }
 
-    const scXMin = scXMinCached;
-    const scXMax = activeColor.width < scXMaxUnclamped ? activeColor.width : scXMaxUnclamped;
-    curScXMin = scXMin;
-    curScXMax = scXMax;
+    const scXMin = curScXMin;
+    const scXMax = curScXMax;
     const yTop = minLine > 0 ? minLine : 0;
-    const yBot = activeColor.height < maxLine + 1 ? activeColor.height : maxLine + 1;
+    const yBot = activeColorH < maxLine + 1 ? activeColorH : maxLine + 1;
     const yhBase = yh & ~3;
     const yMidSub = ym;
     const yMidLine = yMidSub >> 2;
-    const uEnd = yBot < (yTop > yMidLine ? yTop : yMidLine) ? yBot : (yTop > yMidLine ? yTop : yMidLine);
-    if (uEnd > yTop) {
-      emitLinearBand(yTop, uEnd, xh, dxhdy, yhBase, xm, dxmdy, yhBase, pIdx);
-    }
-    if (yMidLine >= yTop && yMidLine < yBot) {
-      const baseSub = yMidLine << 2;
-      const split = yMidSub & 3;
-      const xh0 = xh + (baseSub - yhBase) * dxhdy;
-      const xh3 = xh0 + 3 * dxhdy;
-      let wrapped =
-        xh0 >= 0x400_0000 || xh0 < -0x400_0000 ||
-        xh3 >= 0x400_0000 || xh3 < -0x400_0000;
-      let mMin = xh0 < xh3 ? xh0 : xh3;
-      let mMax = xh0 > xh3 ? xh0 : xh3;
-      if (!wrapped) {
-        if (split === 0) {
-          const xl3 = xl + 3 * dxldy;
-          if (xl >= 0x400_0000 || xl < -0x400_0000 || xl3 >= 0x400_0000 || xl3 < -0x400_0000) {
-            wrapped = true;
-          } else {
-            if (xl < mMin) mMin = xl;
-            if (xl > mMax) mMax = xl;
-            if (xl3 < mMin) mMin = xl3;
-            if (xl3 > mMax) mMax = xl3;
-          }
-        } else {
+    const split = yMidSub & 3;
+    const totalH = yBot - yTop;
+    if (totalH > 0 && totalH <= 4 && yMidLine >= yTop && yMidLine < yBot && split !== 0) {
+      // Short triangle straddling a fractional knee: emit 1 tight bounding quad instead of 2-3 stacked quads.
+      const s0 = yTop << 2;
+      const s1 = (yBot << 2) - 1;
+      const xh0 = xh + (s0 - yhBase) * dxhdy;
+      const xh1 = xh + (s1 - yhBase) * dxhdy;
+      const xm0 = xm + (s0 - yhBase) * dxmdy;
+      const xm1 = xm + (yMidSub - 1 - yhBase) * dxmdy;
+      const xl1 = xl + (s1 - yMidSub) * dxldy;
+      let bMin = xh0 < xh1 ? xh0 : xh1;
+      let bMax = xh0 > xh1 ? xh0 : xh1;
+      if (xm0 < bMin) bMin = xm0;
+      if (xm0 > bMax) bMax = xm0;
+      if (xm1 < bMin) bMin = xm1;
+      if (xm1 > bMax) bMax = xm1;
+      if (xl < bMin) bMin = xl;
+      if (xl > bMax) bMax = xl;
+      if (xl1 < bMin) bMin = xl1;
+      if (xl1 > bMax) bMax = xl1;
+      if (bMax >= 0x400_0000 || bMin < -0x400_0000) {
+        if (scXMax > scXMin) emitConvQuad(scXMin, scXMax, yTop, scXMax, scXMin, yBot, pIdx);
+      } else if (bMax >= ((scXMin - 1) << 15) && bMin <= ((scXMax + 1) << 15)) {
+        const qx0r = (bMin >> 15) - 1;
+        const qx1r = ((bMax + 32767) >> 15) + 1;
+        const qx0 = qx0r > scXMin ? qx0r : scXMin;
+        const qx1 = qx1r < scXMax ? qx1r : scXMax;
+        if (qx1 > qx0) emitConvQuad(qx0, qx1, yTop, qx1, qx0, yBot, pIdx);
+      }
+    } else {
+      const uEnd = yBot < (yTop > yMidLine ? yTop : yMidLine) ? yBot : (yTop > yMidLine ? yTop : yMidLine);
+      if (uEnd > yTop) {
+        emitLinearBand(yTop, uEnd, xh, dxhdy, yhBase, xm, dxmdy, yhBase, pIdx);
+      }
+      if (split === 0) {
+        // Integer-aligned knee: scanline yMidLine uses (xh, xl) across all 4 sublines, merging cleanly into lower band.
+        if (yBot > uEnd) {
+          emitLinearBand(uEnd, yBot, xh, dxhdy, yhBase, xl, dxldy, yMidSub, pIdx);
+        }
+      } else {
+        if (yMidLine >= yTop && yMidLine < yBot) {
+          const baseSub = yMidLine << 2;
+          const xh0 = xh + (baseSub - yhBase) * dxhdy;
+          const xh3 = xh0 + 3 * dxhdy;
           const xm0 = xm + (baseSub - yhBase) * dxmdy;
           const xm1 = xm0 + (split - 1) * dxmdy;
           const xl1 = xl + (3 - split) * dxldy;
-          if (
-            xm0 >= 0x400_0000 || xm0 < -0x400_0000 ||
-            xm1 >= 0x400_0000 || xm1 < -0x400_0000 ||
-            xl >= 0x400_0000 || xl < -0x400_0000 ||
-            xl1 >= 0x400_0000 || xl1 < -0x400_0000
-          ) {
-            wrapped = true;
+          let mMin = xh0 < xh3 ? xh0 : xh3;
+          let mMax = xh0 > xh3 ? xh0 : xh3;
+          if (xm0 < mMin) mMin = xm0;
+          if (xm0 > mMax) mMax = xm0;
+          if (xm1 < mMin) mMin = xm1;
+          if (xm1 > mMax) mMax = xm1;
+          if (xl < mMin) mMin = xl;
+          if (xl > mMax) mMax = xl;
+          if (xl1 < mMin) mMin = xl1;
+          if (xl1 > mMax) mMax = xl1;
+          if (mMax >= 0x400_0000 || mMin < -0x400_0000) {
+            if (scXMax > scXMin) emitConvQuad(scXMin, scXMax, yMidLine, scXMax, scXMin, yMidLine + 1, pIdx);
           } else {
-            if (xm0 < mMin) mMin = xm0;
-            if (xm0 > mMax) mMax = xm0;
-            if (xm1 < mMin) mMin = xm1;
-            if (xm1 > mMax) mMax = xm1;
-            if (xl < mMin) mMin = xl;
-            if (xl > mMax) mMax = xl;
-            if (xl1 < mMin) mMin = xl1;
-            if (xl1 > mMax) mMax = xl1;
+            const qx0r = (mMin >> 15) - 1;
+            const qx1r = ((mMax + 32767) >> 15) + 1;
+            const qx0 = qx0r > scXMin ? qx0r : scXMin;
+            const qx1 = qx1r < scXMax ? qx1r : scXMax;
+            if (qx1 > qx0) emitConvQuad(qx0, qx1, yMidLine, qx1, qx0, yMidLine + 1, pIdx);
           }
         }
-      }
-      if (wrapped) {
-        if (scXMax > scXMin) emitConvQuad(scXMin, scXMax, yMidLine, scXMax, scXMin, yMidLine + 1, pIdx);
-      } else {
-        const qx0 = Math.max(scXMin, (mMin >> 15) - 1);
-        const qx1 = Math.min(scXMax, ((mMax + 32767) >> 15) + 1);
-        if (qx1 > qx0) emitConvQuad(qx0, qx1, yMidLine, qx1, qx0, yMidLine + 1, pIdx);
+        const lStart = yTop > (yBot < yMidLine + 1 ? yBot : yMidLine + 1) ? yTop : (yBot < yMidLine + 1 ? yBot : yMidLine + 1);
+        if (yBot > lStart) {
+          emitLinearBand(lStart, yBot, xh, dxhdy, yhBase, xl, dxldy, yMidSub, pIdx);
+        }
       }
     }
-    const lStart = yTop > (yBot < yMidLine + 1 ? yBot : yMidLine + 1) ? yTop : (yBot < yMidLine + 1 ? yBot : yMidLine + 1);
-    if (yBot > lStart) {
-      emitLinearBand(lStart, yBot, xh, dxhdy, yhBase, xl, dxldy, yMidSub, pIdx);
-    }
-    if (yTop < activeColor.minYDrawn) activeColor.minYDrawn = Math.max(0, yTop);
-    if (activeColor.fullRowCount < activeColor.height) {
+    if (yTop < activeColor.minYDrawn) activeColor.minYDrawn = yTop;
+    if (activeColor.invalidatedByHost || activeColor.needsFullCoverage) {
       const opaqueTri =
         triCycle === 3 ||
         (triCycle === 2 && (om1 & 1) === 0) ||
         (triCycle < 2 && (pKey >>> 4) === 0 && (om1 & 0x1081) === 0);
       if (opaqueTri) {
+        const ct = activeColor;
+        const rowFull = ct.rowFull;
         const zCmp = (pKey & 1) !== 0;
-        const ty0 = zCmp ? Math.max(yTop, activeColor.zFarRowLo) : yTop;
-        const ty1 = zCmp ? Math.min(yBot, activeColor.zFarRowHi) : yBot;
-        for (let y = ty0; y < ty1; y++) {
-          if (activeColor.rowFull[y] !== 0) continue;
-          const sub = (y << 2) + 2;
-          if (sub < yh || sub >= yl) continue;
-          const xMajRaw = xh + (sub - yhBase) * dxhdy;
+        const ty0 = zCmp ? (yTop > ct.zFarRowLo ? yTop : ct.zFarRowLo) : yTop;
+        const ty1 = zCmp ? (yBot < ct.zFarRowHi ? yBot : ct.zFarRowHi) : yBot;
+        let sub = (ty0 << 2) + 2;
+        let xMajRaw = xh + (sub - yhBase) * dxhdy;
+        const dxh4 = dxhdy << 2;
+        for (let y = ty0; y < ty1; y++, sub += 4, xMajRaw += dxh4) {
+          if (rowFull[y] !== 0 || sub < yh || sub >= yl) continue;
           const xMinRaw = sub < yMidSub ? xm + (sub - yhBase) * dxmdy : xl + (sub - yMidSub) * dxldy;
           if (
             xMajRaw >= 0x400_0000 || xMajRaw < -0x400_0000 ||
@@ -3364,16 +3633,55 @@ export function createWebGl2RdpRenderer(
           ) {
             continue;
           }
-          const left = (flip ? xMajRaw : xMinRaw) * INV_32768;
-          const right = (flip ? xMinRaw : xMajRaw) * INV_32768;
-          if (right <= left) continue;
-          const lx = Math.max(scXMin, Math.ceil(left - 0.5));
-          const rx = Math.min(scXMax, Math.ceil(right - 0.5));
-          if (rx > lx) markOpaqueSpan(activeColor, y, lx, rx);
+          const leftRaw = flip ? xMajRaw : xMinRaw;
+          const rightRaw = flip ? xMinRaw : xMajRaw;
+          if (rightRaw <= leftRaw) continue;
+          const lxi = (leftRaw + 16383) >> 15;
+          const rxi = (rightRaw + 16383) >> 15;
+          const lx = lxi > scXMin ? lxi : scXMin;
+          const rx = rxi < scXMax ? rxi : scXMax;
+          if (rx > lx) markOpaqueSpan(ct, y, lx, rx);
         }
       }
     }
     stats.draws++;
+  }
+
+  // Hoisted TMEM update helpers so `executeBatch` stays small enough for immediate V8 TurboFan tier-up.
+  function applyInitTmem(i32: Int32Array, src32: number): void {
+    if (gpuTmemValid && primCount > primBase) {
+      flushDraws(true);
+    }
+    const dst = curTmemI32;
+    for (let k = 0; k < 1024; k++) dst[k] = i32[src32 + k];
+    gpuTmemValid = false;
+    tmemDirty = true;
+  }
+
+  function applyTmemPatch(i32: Int32Array, src32: number, start: number, count: number): void {
+    if ((start & 1) === 0) {
+      const pairs = count >>> 1;
+      const dst32 = start >>> 1;
+      const dst = curTmemI32;
+      for (let k = 0; k < pairs; k++) dst[dst32 + k] = i32[src32 + k];
+      if ((count & 1) !== 0) curTmem[start + count - 1] = i32[src32 + pairs] & 0xffff;
+    } else {
+      const pairs = count >>> 1;
+      let dstU16 = start;
+      for (let k = 0; k < pairs; k++) {
+        const w = i32[src32 + k];
+        curTmem[dstU16] = w & 0xffff;
+        curTmem[dstU16 + 1] = (w >>> 16) & 0xffff;
+        dstU16 += 2;
+      }
+      if ((count & 1) !== 0) curTmem[dstU16] = i32[src32 + pairs] & 0xffff;
+    }
+    if (gpuTmemValid) {
+      bindTex3(liveTmemTex);
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, start, 0, count, 1, gl.RED_INTEGER, gl.UNSIGNED_SHORT, curTmem, start);
+      bindTex3(null);
+    }
+    tmemDirty = true;
   }
 
   function executeBatch(
@@ -3425,193 +3733,171 @@ export function createWebGl2RdpRenderer(
       const lo = i32[i2];
       const hi = i32[i2 + 1];
       const tag = hi >>> 30;
-      if (tag === PKT_INIT_STATE) {
-        const includeTmem = (lo & 1) !== 0;
-        const pktWords = 1 + INIT_REG_WORDS + (includeTmem ? TMEM_PACKED_WORDS : 0);
-        if (i + pktWords > totalWords) break;
-        const b2 = i2 + 2;
-        const newOm1 = i32[b2], newOm0 = i32[b2 + 1];
-        const newComb1 = i32[b2 + 2], newComb0 = i32[b2 + 3];
-        if (regs[R_OM1] !== newOm1 || regs[R_OM0] !== newOm0) {
-          regs[R_OM1] = newOm1;
-          regs[R_OM0] = newOm0;
-          usageDirty = true;
-          pipelineKeyDirty = true;
-        }
-        if (regs[R_COMB1] !== newComb1 || regs[R_COMB0] !== newComb0) {
-          regs[R_COMB1] = newComb1;
-          regs[R_COMB0] = newComb0;
-          usageDirty = true;
-        }
-        updateScissor(i32[b2 + 5], i32[b2 + 4]);
-        regs[R_PRIM_LO] = i32[b2 + 6]; regs[R_PRIM_HI] = i32[b2 + 7];
-        regs[R_FOG] = i32[b2 + 8]; regs[R_ENV] = i32[b2 + 9];
-        regs[R_FILL] = i32[b2 + 10]; regs[R_BLEND] = i32[b2 + 11];
-        regs[R_MASK_IMAGE] = i32[b2 + 12]; regs[R_PRIM_DEPTH] = i32[b2 + 13];
-        regs[R_CONV_LO] = i32[b2 + 14]; regs[R_CONV_HI] = i32[b2 + 15];
-        regs[R_KEY_GB_LO] = i32[b2 + 16]; regs[R_KEY_GB_HI] = i32[b2 + 17];
-        regs[R_KEY_R_LO] = i32[b2 + 18]; regs[R_KEY_R_HI] = i32[b2 + 19];
-        // b+10 = tex_image
-        regs[R_COLOR_IMG_LO] = i32[b2 + 22]; regs[R_COLOR_IMG_HI] = i32[b2 + 23];
-        if (!tilesInitDone) {
-          for (let t = 0; t < 8; t++) {
-            const tb = b2 + 24 + (t << 1);
-            const sb = b2 + 40 + (t << 1);
-            tilesLo[t] = i32[tb];
-            tilesHi[t] = i32[tb + 1];
-            tileSzLo[t] = i32[sb];
-            tileSzHi[t] = i32[sb + 1];
+      if (tag !== PKT_RAW) {
+        if (tag === PKT_INIT_STATE) {
+          const includeTmem = (lo & 1) !== 0;
+          const pktWords = 1 + INIT_REG_WORDS + (includeTmem ? TMEM_PACKED_WORDS : 0);
+          if (i + pktWords > totalWords) break;
+          const b2 = i2 + 2;
+          const newOm1 = i32[b2], newOm0 = i32[b2 + 1];
+          const newComb1 = i32[b2 + 2], newComb0 = i32[b2 + 3];
+          if (regs[R_OM1] !== newOm1 || regs[R_OM0] !== newOm0) {
+            regs[R_OM1] = newOm1;
+            regs[R_OM0] = newOm0;
+            usageDirty = true;
+            pipelineKeyDirty = true;
           }
-          tilesDirtyMask = 0xff;
-          tilesInitDone = true;
-        } else {
-          for (let t = 0; t < 8; t++) {
-            const tb = b2 + 24 + (t << 1);
-            const sb = b2 + 40 + (t << 1);
-            const tLo = i32[tb];
-            const tHi = i32[tb + 1];
-            const szLo = i32[sb];
-            const szHi = i32[sb + 1];
-            if (tilesLo[t] !== tLo || tilesHi[t] !== tHi || tileSzLo[t] !== szLo || tileSzHi[t] !== szHi) {
-              tilesLo[t] = tLo;
-              tilesHi[t] = tHi;
-              tileSzLo[t] = szLo;
-              tileSzHi[t] = szHi;
-              tilesDirtyMask |= 1 << t;
+          if (regs[R_COMB1] !== newComb1 || regs[R_COMB0] !== newComb0) {
+            regs[R_COMB1] = newComb1;
+            regs[R_COMB0] = newComb0;
+            usageDirty = true;
+          }
+          updateScissor(i32[b2 + 5], i32[b2 + 4]);
+          regs[R_PRIM_LO] = i32[b2 + 6]; regs[R_PRIM_HI] = i32[b2 + 7];
+          regs[R_FOG] = i32[b2 + 8]; regs[R_ENV] = i32[b2 + 9];
+          regs[R_FILL] = i32[b2 + 10]; regs[R_BLEND] = i32[b2 + 11];
+          regs[R_MASK_IMAGE] = i32[b2 + 12]; regs[R_PRIM_DEPTH] = i32[b2 + 13];
+          regs[R_CONV_LO] = i32[b2 + 14]; regs[R_CONV_HI] = i32[b2 + 15];
+          regs[R_KEY_GB_LO] = i32[b2 + 16]; regs[R_KEY_GB_HI] = i32[b2 + 17];
+          regs[R_KEY_R_LO] = i32[b2 + 18]; regs[R_KEY_R_HI] = i32[b2 + 19];
+          // b+10 = tex_image
+          regs[R_COLOR_IMG_LO] = i32[b2 + 22]; regs[R_COLOR_IMG_HI] = i32[b2 + 23];
+          if (!tilesInitDone) {
+            for (let t = 0; t < 8; t++) {
+              const tb = b2 + 24 + (t << 1);
+              const sb = b2 + 40 + (t << 1);
+              tilesLo[t] = i32[tb];
+              tilesHi[t] = i32[tb + 1];
+              tileSzLo[t] = i32[sb];
+              tileSzHi[t] = i32[sb + 1];
+            }
+            tilesDirtyMask = 0xff;
+            curTileSetValidMask = 0;
+            tilesInitDone = true;
+          } else {
+            for (let t = 0; t < 8; t++) {
+              const tb = b2 + 24 + (t << 1);
+              const sb = b2 + 40 + (t << 1);
+              const tLo = i32[tb];
+              const tHi = i32[tb + 1];
+              const szLo = i32[sb];
+              const szHi = i32[sb + 1];
+              if (tilesLo[t] !== tLo || tilesHi[t] !== tHi || tileSzLo[t] !== szLo || tileSzHi[t] !== szHi) {
+                tilesLo[t] = tLo;
+                tilesHi[t] = tHi;
+                tileSzLo[t] = szLo;
+                tileSzHi[t] = szHi;
+                const bit = 1 << t;
+                tilesDirtyMask |= bit;
+                curTileSetValidMask &= ~bit;
+              }
             }
           }
+          regs[R_RDP_PRIMS] = i32[b2 + 56];
+          if (includeTmem) {
+            applyInitTmem(i32, b2 + (INIT_REG_WORDS << 1));
+          }
+          i += pktWords;
+          continue;
         }
-        regs[R_RDP_PRIMS] = i32[b2 + 56];
-        if (includeTmem) {
-          if (gpuTmemValid && primCount > primBase) {
+        if (tag === PKT_TMEM_PATCH) {
+          const tile = (hi >>> 24) & 7;
+          const start = (lo >>> 16) & 0xfff;
+          const count = lo & 0xfff;
+          const dataWords = (count + 3) >>> 2;
+          if (i + 2 + dataWords > totalWords || (count > 0 && start + count > 2048)) break;
+          const szLo = i32[i2 + 2];
+          const szHi = i32[i2 + 3];
+          if (tileSzLo[tile] !== szLo || tileSzHi[tile] !== szHi) {
+            tileSzLo[tile] = szLo;
+            tileSzHi[tile] = szHi;
+            const bit = 1 << tile;
+            tilesDirtyMask |= bit;
+            curTileSetValidMask &= ~bit;
+          }
+          if (count > 0) {
+            applyTmemPatch(i32, i2 + 4, start, count);
+          }
+          i += 2 + dataWords;
+          continue;
+        }
+        if (tag === PKT_FB_TO_TMEM) {
+          if (i + FB_TO_TMEM_WORDS > totalWords) break;
+          const isBlock = (hi >>> 29) & 1;
+          const tile = (hi >>> 24) & 7;
+          const srcFbBase = hi & 0x00ff_ffff;
+          const vramAddr = lo & 0x00ff_ffff;
+          const szLo = i32[i2 + 2];
+          const szHi = i32[i2 + 3];
+          if (tileSzLo[tile] !== szLo || tileSzHi[tile] !== szHi) {
+            tileSzLo[tile] = szLo;
+            tileSzHi[tile] = szHi;
+            const bit = 1 << tile;
+            tilesDirtyMask |= bit;
+            curTileSetValidMask &= ~bit;
+          }
+          const w2Lo = i32[i2 + 4];
+          const w2Hi = i32[i2 + 5];
+          const srcFbW = (w2Hi >>> 16) & 0x7ff;
+          const tiWidth = w2Hi & 0x7ff;
+          const tmemOff = (w2Lo >>> 16) & 0x7ff;
+          const tmemStride = w2Lo & 0xfff;
+          const w3Lo = i32[i2 + 6];
+          const w3Hi = i32[i2 + 7];
+          const width = (w3Hi >>> 16) & 0xfff;
+          const height = w3Hi & 0xfff;
+          const dxt = w3Lo;
+
+          // Flush queued draws first so same-target R2T (e.g. Mario Tennis 0x3ac000 -> 0x3ac000)
+          // samples the up-to-date ColorTarget FBO with zero feedback loop.
+          if (primCount > primBase) {
             flushDraws(true);
           }
-          const src32 = b2 + (INIT_REG_WORDS << 1);
-          for (let k = 0; k < 1024; k++) curTmemI32[k] = i32[src32 + k];
-          gpuTmemValid = false;
-          tmemDirty = true;
-        }
-        i += pktWords;
-        continue;
-      }
-      if (tag === PKT_TMEM_PATCH) {
-        const tile = (hi >>> 24) & 7;
-        const start = (lo >>> 16) & 0xfff;
-        const count = lo & 0xfff;
-        const dataWords = (count + 3) >>> 2;
-        if (i + 2 + dataWords > totalWords || (count > 0 && start + count > 2048)) break;
-        const szLo = i32[i2 + 2];
-        const szHi = i32[i2 + 3];
-        if (tileSzLo[tile] !== szLo || tileSzHi[tile] !== szHi) {
-          tileSzLo[tile] = szLo;
-          tileSzHi[tile] = szHi;
-          tilesDirtyMask |= 1 << tile;
-        }
-        if (count > 0) {
-          const src32 = i2 + 4;
-          if ((start & 1) === 0) {
-            const pairs = count >>> 1;
-            const dst32 = start >>> 1;
-            for (let k = 0; k < pairs; k++) curTmemI32[dst32 + k] = i32[src32 + k];
-            if ((count & 1) !== 0) curTmem[start + count - 1] = i32[src32 + pairs] & 0xffff;
-          } else {
-            const pairs = count >>> 1;
-            let dst = start;
-            for (let k = 0; k < pairs; k++) {
-              const w = i32[src32 + k];
-              curTmem[dst] = w & 0xffff;
-              curTmem[dst + 1] = (w >>> 16) & 0xffff;
-              dst += 2;
-            }
-            if ((count & 1) !== 0) curTmem[dst] = i32[src32 + pairs] & 0xffff;
-          }
-          if (gpuTmemValid) {
-            gl.activeTexture(gl.TEXTURE3);
-            gl.bindTexture(gl.TEXTURE_2D, liveTmemTex);
-            gl.texSubImage2D(gl.TEXTURE_2D, 0, start, 0, count, 1, gl.RED_INTEGER, gl.UNSIGNED_SHORT, curTmem, start);
-            gl.bindTexture(gl.TEXTURE_2D, null);
-          }
-          tmemDirty = true;
-        }
-        i += 2 + dataWords;
-        continue;
-      }
-      if (tag === PKT_FB_TO_TMEM) {
-        if (i + FB_TO_TMEM_WORDS > totalWords) break;
-        const isBlock = (hi >>> 29) & 1;
-        const tile = (hi >>> 24) & 7;
-        const srcFbBase = hi & 0x00ff_ffff;
-        const vramAddr = lo & 0x00ff_ffff;
-        const szLo = i32[i2 + 2];
-        const szHi = i32[i2 + 3];
-        if (tileSzLo[tile] !== szLo || tileSzHi[tile] !== szHi) {
-          tileSzLo[tile] = szLo;
-          tileSzHi[tile] = szHi;
-          tilesDirtyMask |= 1 << tile;
-        }
-        const w2Lo = i32[i2 + 4];
-        const w2Hi = i32[i2 + 5];
-        const srcFbW = (w2Hi >>> 16) & 0x7ff;
-        const tiWidth = w2Hi & 0x7ff;
-        const tmemOff = (w2Lo >>> 16) & 0x7ff;
-        const tmemStride = w2Lo & 0xfff;
-        const w3Lo = i32[i2 + 6];
-        const w3Hi = i32[i2 + 7];
-        const width = (w3Hi >>> 16) & 0xfff;
-        const height = w3Hi & 0xfff;
-        const dxt = w3Lo;
-
-        // Flush queued draws first so same-target R2T (e.g. Mario Tennis 0x3ac000 -> 0x3ac000)
-        // samples the up-to-date ColorTarget FBO with zero feedback loop.
-        if (primCount > primBase) {
-          flushDraws(true);
-        }
-        let srcTarget = findColorTarget(srcFbBase, srcFbW);
-        if (!srcTarget || !srcTarget.valid) {
-          srcTarget = undefined;
-          for (let k = 0; k < colorTargetList.length; k++) {
-            const ct = colorTargetList[k];
-            if (ct.valid && ct.cBase === srcFbBase) {
-              srcTarget = ct;
-              break;
+          let srcTarget = findColorTarget(srcFbBase, srcFbW);
+          if (!srcTarget || !srcTarget.valid) {
+            srcTarget = undefined;
+            for (let k = 0; k < colorTargetList.length; k++) {
+              const ct = colorTargetList[k];
+              if (ct.valid && ct.cBase === srcFbBase) {
+                srcTarget = ct;
+                break;
+              }
             }
           }
-        }
-        if (srcTarget && srcTarget.valid && srcFbW > 0 && width > 0 && height > 0) {
-          if (!gpuTmemValid) {
-            gl.activeTexture(gl.TEXTURE3);
-            gl.bindTexture(gl.TEXTURE_2D, liveTmemTex);
-            gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 2048, 1, gl.RED_INTEGER, gl.UNSIGNED_SHORT, curTmem, 0);
-            gl.bindTexture(gl.TEXTURE_2D, null);
-            gpuTmemValid = true;
+          if (srcTarget && srcTarget.valid && srcFbW > 0 && width > 0 && height > 0) {
+            if (!gpuTmemValid) {
+              bindTex3(liveTmemTex);
+              gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 2048, 1, gl.RED_INTEGER, gl.UNSIGNED_SHORT, curTmem, 0);
+              bindTex3(null);
+              gpuTmemValid = true;
+            }
+            const srcScale = srcTarget.physW >= srcTarget.width * 2 ? 2 : 1;
+            const basePix = (vramAddr - srcFbBase) >> 1;
+            setFbo(liveTmemFbo);
+            setViewport(2048, 1);
+            setScissor(false);
+            setDepth(false, glDepthFn, false);
+            setBlend(0);
+            setProgram(fbToTmemProg);
+            bindTex3(srcTarget.tex);
+            gl.uniform4i(uF2tP0, srcScale, srcTarget.physW, srcTarget.physH, srcFbW);
+            gl.uniform4i(uF2tP1, basePix, tiWidth, tmemOff, tmemStride);
+            gl.uniform4i(uF2tP2, width, height, isBlock, dxt);
+            setVao(emptyVao);
+            gl.drawArrays(gl.TRIANGLES, 0, 3);
+            bindTex3(null);
+            setFbo(curBatchTargetBound && activeColor ? activeColor.activeFbo : null);
+            if (curBatchTargetBound && activeColor) setViewport(activeColor.physW, activeColor.physH);
+            tmemDirty = true;
+            curTmemRow = -1;
           }
-          const srcScale = srcTarget.physW >= srcTarget.width * 2 ? 2 : 1;
-          const basePix = (vramAddr - srcFbBase) >> 1;
-          setFbo(liveTmemFbo);
-          setViewport(2048, 1);
-          setScissor(false);
-          setDepth(false, glDepthFn, false);
-          setBlend(0);
-          setProgram(fbToTmemProg);
-          gl.activeTexture(gl.TEXTURE3);
-          gl.bindTexture(gl.TEXTURE_2D, srcTarget.tex);
-          gl.uniform4i(uF2tP0, srcScale, srcTarget.physW, srcTarget.physH, srcFbW);
-          gl.uniform4i(uF2tP1, basePix, tiWidth, tmemOff, tmemStride);
-          gl.uniform4i(uF2tP2, width, height, isBlock, dxt);
-          setVao(emptyVao);
-          gl.drawArrays(gl.TRIANGLES, 0, 3);
-          gl.bindTexture(gl.TEXTURE_2D, null);
-          setFbo(curBatchTargetBound && activeColor ? activeColor.activeFbo : null);
-          if (curBatchTargetBound && activeColor) setViewport(activeColor.physW, activeColor.physH);
-          tmemDirty = true;
-          curTmemRow = -1;
+          i += FB_TO_TMEM_WORDS;
+          continue;
         }
-        i += FB_TO_TMEM_WORDS;
-        continue;
+        break;
       }
-      if (tag !== PKT_RAW) break;
 
-      const op = (hi >>> 24) & 0x3f;
+      const op = hi >>> 24;
       const need = COMMAND_WORDS[op];
       if (i + need > totalWords) break;
 
@@ -3638,7 +3924,9 @@ export function createWebGl2RdpRenderer(
           if (tileSzLo[tile] !== szLo || tileSzHi[tile] !== szHi) {
             tileSzLo[tile] = szLo;
             tileSzHi[tile] = szHi;
-            tilesDirtyMask |= 1 << tile;
+            const bit = 1 << tile;
+            tilesDirtyMask |= bit;
+            curTileSetValidMask &= ~bit;
           }
           break;
         }
@@ -3647,7 +3935,9 @@ export function createWebGl2RdpRenderer(
           if (tilesLo[tile] !== lo || tilesHi[tile] !== hi) {
             tilesLo[tile] = lo;
             tilesHi[tile] = hi;
-            tilesDirtyMask |= 1 << tile;
+            const bit = 1 << tile;
+            tilesDirtyMask |= bit;
+            curTileSetValidMask &= ~bit;
           }
           break;
         }
@@ -4004,12 +4294,27 @@ export function createWebGl2RdpRenderer(
     setBlend(0);
     setScissor(false);
     setProgram(presentProg);
-    gl.activeTexture(gl.TEXTURE3);
-    gl.bindTexture(gl.TEXTURE_2D, matched.tex);
-    gl.uniform2f(uUvOffset, uOff, vOff);
-    gl.uniform2f(uUvScale, uScale, vScale);
-    gl.uniform1f(uInvFbHeight, 1.0 / matched.height);
-    gl.uniform1f(uFieldRow, rowStep === 2 ? rowOffset : -1.0);
+    bindTex3(matched.tex);
+    if (lastUvOffX !== uOff || lastUvOffY !== vOff) {
+      gl.uniform2f(uUvOffset, uOff, vOff);
+      lastUvOffX = uOff;
+      lastUvOffY = vOff;
+    }
+    if (lastUvScaleX !== uScale || lastUvScaleY !== vScale) {
+      gl.uniform2f(uUvScale, uScale, vScale);
+      lastUvScaleX = uScale;
+      lastUvScaleY = vScale;
+    }
+    const invFbH = 1.0 / matched.height;
+    if (lastInvFbH !== invFbH) {
+      gl.uniform1f(uInvFbHeight, invFbH);
+      lastInvFbH = invFbH;
+    }
+    const fieldRow = rowStep === 2 ? rowOffset : -1.0;
+    if (lastFieldRow !== fieldRow) {
+      gl.uniform1f(uFieldRow, fieldRow);
+      lastFieldRow = fieldRow;
+    }
     setVao(emptyVao);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
     stats.fboPresents++;
@@ -4026,8 +4331,7 @@ export function createWebGl2RdpRenderer(
     setBlend(0);
     setScissor(false);
     setProgram(presentProg);
-    gl.activeTexture(gl.TEXTURE3);
-    gl.bindTexture(gl.TEXTURE_2D, swTex);
+    bindTex3(swTex);
     gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
     if (width !== swTexW || height !== swTexH) {
       gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, width, height, 0, gl.RGBA, gl.UNSIGNED_BYTE, rgba);
@@ -4036,10 +4340,24 @@ export function createWebGl2RdpRenderer(
     } else {
       gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, width, height, gl.RGBA, gl.UNSIGNED_BYTE, rgba);
     }
-    gl.uniform2f(uUvOffset, 0.0, 0.0);
-    gl.uniform2f(uUvScale, 1.0, 1.0);
-    gl.uniform1f(uInvFbHeight, 0.0);
-    gl.uniform1f(uFieldRow, -1.0);
+    if (lastUvOffX !== 0.0 || lastUvOffY !== 0.0) {
+      gl.uniform2f(uUvOffset, 0.0, 0.0);
+      lastUvOffX = 0.0;
+      lastUvOffY = 0.0;
+    }
+    if (lastUvScaleX !== 1.0 || lastUvScaleY !== 1.0) {
+      gl.uniform2f(uUvScale, 1.0, 1.0);
+      lastUvScaleX = 1.0;
+      lastUvScaleY = 1.0;
+    }
+    if (lastInvFbH !== 0.0) {
+      gl.uniform1f(uInvFbHeight, 0.0);
+      lastInvFbH = 0.0;
+    }
+    if (lastFieldRow !== -1.0) {
+      gl.uniform1f(uFieldRow, -1.0);
+      lastFieldRow = -1.0;
+    }
     setVao(emptyVao);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
     stats.swFallbacks++;
@@ -4074,6 +4392,7 @@ export function createWebGl2RdpRenderer(
       gl.deleteTexture(tmemTexs[r]);
       gl.deleteFramebuffer(tmemAtlasFbos[r]);
     }
+    gl.deleteBuffer(quadIbo);
     gl.deleteFramebuffer(liveTmemFbo);
     gl.deleteTexture(liveTmemTex);
     gl.deleteVertexArray(emptyVao);
@@ -4103,7 +4422,12 @@ export function createWebGl2RdpRenderer(
     gl,
     executeBatch,
     // Pictures are drawn only at 2x (executeBatch), so 1x neither allocates nor uploads.
-    uploadPicture: (slot, w, h, data) => scale === 2 && pictures.upload(slot, w, h, data),
+    uploadPicture: (slot, w, h, data) => {
+      if (scale !== 2) return false;
+      const ok = pictures.upload(slot, w, h, data);
+      if (ok) glActiveTex = gl.TEXTURE4;
+      return ok;
+    },
     invalidateSurface,
     invalidateAll,
     flush: () => {

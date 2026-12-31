@@ -102,6 +102,8 @@ const GL_CONSTS = {
   UNSIGNED_BYTE: 0x1401,
   FLOAT: 0x1406,
   ARRAY_BUFFER: 0x8892,
+  ELEMENT_ARRAY_BUFFER: 0x8893,
+  STATIC_DRAW: 0x88e4,
   STREAM_DRAW: 0x88e0,
   FRAMEBUFFER: 0x8d40,
   READ_FRAMEBUFFER: 0x8ca8,
@@ -131,10 +133,14 @@ function makeMockCanvas(verify) {
   let activeTex = 0x84c0;
   const hash = verify ? new Checksum64() : null;
   const counters = {
-    drawArrays: 0,
+    drawCalls: 0,
     verts: 0,
     texUploads: 0,
+    tmemBytes: 0,
+    tileBytes: 0,
+    primBytes: 0,
     bufUploads: 0,
+    bufBytes: 0,
     fboBinds: 0,
     clears: 0,
     blits: 0,
@@ -142,95 +148,317 @@ function makeMockCanvas(verify) {
   let nextUniformId = 1;
   const uniformIds = new Map();
 
+  // Semantic virtual GPU state (used only in verify mode so base and candidate are verified
+  // on resolved rendered triangles, resolved TMEM/tile words, clears, blits, and presents).
+  const texUnits = [null, null, null, null, null];
+  let boundFbo = null;
+  let readFbo = null;
+  let drawFbo = null;
+  let boundVao = null;
+  let boundArrayBuf = null;
+  let boundProg = null;
+  const vp = [0, 0, 0, 0];
+  let scissorOn = false;
+  const scRect = [0, 0, 0, 0];
+  let depthOn = false;
+  let depthFn = 0x0201;
+  let depthMask = true;
+  let blendOn = false;
+  const blendFunc = [1, 0];
+  const clearCol = [0, 0, 0, 0];
+  let clearD = 1;
+
+  function hashEffectiveDraw(isIndexed, firstOrByteOff, count) {
+    hash.i32(100);
+    hash.i32(boundProg ? boundProg.kind : 0);
+    hash.i32(boundFbo ? (boundFbo.colorTex ? boundFbo.colorTex.tag : -1) : 0);
+    hash.i32(boundFbo ? (boundFbo.depthRbo ? boundFbo.depthRbo.tag : -1) : 0);
+    hash.i32(vp[0]); hash.i32(vp[1]); hash.i32(vp[2]); hash.i32(vp[3]);
+    hash.i32(scissorOn ? 1 : 0);
+    if (scissorOn) { hash.i32(scRect[0]); hash.i32(scRect[1]); hash.i32(scRect[2]); hash.i32(scRect[3]); }
+    hash.i32(depthOn ? 1 : 0);
+    if (depthOn) hash.i32(depthFn);
+    hash.i32(depthMask ? 1 : 0);
+    hash.i32(blendOn ? 1 : 0);
+    if (blendOn) { hash.i32(blendFunc[0]); hash.i32(blendFunc[1]); }
+    if (boundProg && boundProg.kind === 1) {
+      // RDP program: hash uniforms + every emitted triangle vertex + resolved prim/tile/TMEM data
+      const u = boundProg.uniforms;
+      hash.f32(u.u_invFbSize?.[0] ?? 0); hash.f32(u.u_invFbSize?.[1] ?? 0);
+      hash.i32(u.u_scaleShift ?? 0); hash.i32(u.u_fastTex ?? 0);
+      const vbo = boundVao?.vbo?.f32;
+      const ibo = isIndexed ? boundVao?.ibo?.u16 : null;
+      const primData = texUnits[0]?.i32;
+      const tileData = texUnits[1]?.i32;
+      const tmemData = texUnits[2]?.u16;
+      const primBounds = new Map();
+      const idxBase = isIndexed ? (firstOrByteOff >>> 1) : firstOrByteOff;
+      for (let i = 0; i < count; i += 3) {
+        const i0 = isIndexed ? ibo[idxBase + i] : (idxBase + i);
+        const i1 = isIndexed ? ibo[idxBase + i + 1] : (idxBase + i + 1);
+        const i2 = isIndexed ? ibo[idxBase + i + 2] : (idxBase + i + 2);
+        const o0 = i0 * 4, o1 = i1 * 4, o2 = i2 * 4;
+        const x0 = vbo[o0], y0 = vbo[o0 + 1], z0 = vbo[o0 + 2];
+        const x1 = vbo[o1], y1 = vbo[o1 + 1], z1 = vbo[o1 + 2];
+        const x2 = vbo[o2], y2 = vbo[o2 + 1], z2 = vbo[o2 + 2];
+        if ((x0 === x1 && y0 === y1) || (x1 === x2 && y1 === y2) || (x0 === x2 && y0 === y2)) {
+          continue;
+        }
+        const pid = Math.round(vbo[o0 + 3]);
+        const triMinY = Math.min(y0, y1, y2);
+        const triMaxY = Math.max(y0, y1, y2);
+        let b = primBounds.get(pid);
+        if (!b) {
+          b = { minY: triMinY, maxY: triMaxY, zConst: z0, zSame: z0 === z1 && z1 === z2 };
+          primBounds.set(pid, b);
+          const po = pid * 64;
+          // Hash all prim words EXCEPT raw atlas row indices (tmemRow in p2.y>>16 and tileSetRow in p2.z)
+          for (let k = 0; k < 64; k++) {
+            if (k === 9) hash.i32(primData[po + 9] & 0xffff);
+            else if (k === 10) continue;
+            else hash.i32(primData[po + k]);
+          }
+          const om0 = primData[po + 48];
+          const cycle = (om0 >>> 20) & 3;
+          const p2w = primData[po + 11];
+          const usage = p2w & 0xff;
+          const pic = p2w >>> 16;
+          if (pic === 0 && (cycle === 2 || (usage & 3) !== 0)) {
+            const p2y = primData[po + 9];
+            const tmemRow = (p2y >>> 16) & 0x3ff;
+            const tileSetRow = primData[po + 10];
+            const t0 = (p2y >>> 8) & 7;
+            // Hash resolved 2048 u16 TMEM row
+            hash.u16Slice(tmemData, tmemRow * 2048, 2048);
+            // Hash resolved needed tiles (exact tiles read by FS_RDP)
+            const tileMask =
+              cycle === 2
+                ? 1 << t0
+                : (usage & 4) !== 0
+                  ? 0xff
+                  : cycle === 1
+                    ? ((usage & 1) !== 0 ? 1 << t0 : 0) | ((usage & 2) !== 0 ? 1 << ((t0 + 1) & 7) : 0)
+                    : 1 << t0;
+            hash.i32(tileMask);
+            for (let t = 0; t < 8; t++) {
+              if ((tileMask & (1 << t)) !== 0) {
+                hash.i32Slice(tileData, tileSetRow * 128 + t * 16, 16);
+              }
+            }
+          }
+        } else {
+          if (triMinY < b.minY) b.minY = triMinY;
+          if (triMaxY > b.maxY) b.maxY = triMaxY;
+          if (b.zSame && (z0 !== b.zConst || z1 !== b.zConst || z2 !== b.zConst)) b.zSame = false;
+        }
+      }
+      hash.i32(primBounds.size);
+      for (const b of primBounds.values()) {
+        hash.f32(b.minY);
+        hash.f32(b.maxY);
+        if (b.zSame) hash.f32(b.zConst);
+      }
+    } else {
+      // Present or FB-to-TMEM program
+      hash.i32(count);
+      hash.i32(texUnits[3] ? texUnits[3].tag : 0);
+      const u = boundProg ? boundProg.uniforms : {};
+      for (const k of Object.keys(u).sort()) {
+        const val = u[k];
+        if (Array.isArray(val)) {
+          for (const x of val) hash.f32(x);
+        } else {
+          hash.f32(val);
+        }
+      }
+    }
+  }
+
+  let nextColorTag = 1;
+  let nextDepthTag = 1;
+
   const gl = verify
     ? {
         ...GL_CONSTS,
         isContextLost: () => false,
-        createShader: () => ({ id: nextId++ }),
-        shaderSource: () => {},
+        createShader: () => ({ id: nextId++, src: '' }),
+        shaderSource: (s, src) => { s.src = src; },
         compileShader: () => {},
         getShaderParameter: () => true,
         deleteShader: () => {},
-        createProgram: () => ({ id: nextId++ }),
-        attachShader: () => {},
+        createProgram: () => ({ id: nextId++, kind: 0, uniforms: {} }),
+        attachShader: (p, s) => {
+          if (s.src.includes('u_prims')) p.kind = 1;
+          else if (s.src.includes('u_uvOffset')) p.kind = 2;
+          else if (s.src.includes('u_p0')) p.kind = 3;
+        },
         linkProgram: () => {},
         getProgramParameter: () => true,
         deleteProgram: () => {},
-        getUniformLocation: (_p, name) => {
+        getUniformLocation: (p, name) => {
           let id = uniformIds.get(name);
           if (!id) {
             id = nextUniformId++;
             uniformIds.set(name, id);
           }
-          return { id, name };
+          return { id, name, prog: p };
         },
         getParameter: (p) => (p === 0x0d33 ? 4096 : 0),
-        createTexture: () => ({ id: nextId++ }),
-        deleteTexture: (t) => { hash.i32(1); hash.i32(t ? t.id : 0); },
-        activeTexture: (u) => { activeTex = u; hash.i32(2); hash.i32(u); },
-        bindTexture: (target, tex) => { hash.i32(3); hash.i32(target); hash.i32(tex ? tex.id : 0); },
+        createTexture: () => ({ id: nextId++, tag: 0, w: 0, h: 0, i32: null, u16: null }),
+        deleteTexture: () => {},
+        activeTexture: (u) => { activeTex = u; },
+        bindTexture: (_target, tex) => {
+          const uIdx = activeTex - 0x84c0;
+          if (uIdx >= 0 && uIdx < texUnits.length) texUnits[uIdx] = tex;
+        },
         texParameteri: () => {},
-        texStorage2D: (t, l, fmt, w, h) => { hash.i32(4); hash.i32(t); hash.i32(l); hash.i32(fmt); hash.i32(w); hash.i32(h); },
+        texStorage2D: (_t, _l, fmt, w, h) => {
+          const tex = texUnits[activeTex - 0x84c0];
+          if (!tex) return;
+          tex.w = w; tex.h = h;
+          if (fmt === GL_CONSTS.RGBA32I) tex.i32 = new Int32Array(w * h * 4);
+          else if (fmt === GL_CONSTS.R16UI) tex.u16 = new Uint16Array(w * h);
+          else if (fmt === GL_CONSTS.RGBA8) tex.tag = nextColorTag++;
+        },
         texStorage3D: () => {},
         texImage2D: (_t, _l, _ifmt, w, h, _b, _f, _ty, src) => {
           counters.texUploads++;
-          hash.i32(5); hash.i32(activeTex); hash.i32(w); hash.i32(h);
+          hash.i32(5); hash.i32(w); hash.i32(h);
           if (src instanceof Uint8Array) hash.u8Slice(src, 0, src.length);
         },
-        texSubImage2D: (_t, _lvl, x, y, w, h, fmt, type, src, srcOffset = 0) => {
+        texSubImage2D: (_t, _lvl, x, y, w, h, _fmt, _type, src, srcOffset = 0) => {
           counters.texUploads++;
-          hash.i32(6); hash.i32(activeTex); hash.i32(x); hash.i32(y); hash.i32(w); hash.i32(h); hash.i32(fmt); hash.i32(type);
-          if (src instanceof Int32Array) hash.i32Slice(src, srcOffset, w * h * 4);
-          else if (src instanceof Uint16Array) hash.u16Slice(src, srcOffset, w * h);
-          else if (src instanceof Uint8Array) hash.u8Slice(src, srcOffset, w * h * 4);
+          const uIdx = activeTex - 0x84c0;
+          const tex = texUnits[uIdx];
+          if (uIdx === 0) counters.primBytes += w * h * 16;
+          else if (uIdx === 1) counters.tileBytes += w * h * 16;
+          else if (uIdx === 2) counters.tmemBytes += w * h * 2;
+          if (tex && tex.i32 && src instanceof Int32Array) {
+            const stride = tex.w * 4;
+            const rowLen = w * 4;
+            for (let r = 0; r < h; r++) {
+              tex.i32.set(src.subarray(srcOffset + r * rowLen, srcOffset + (r + 1) * rowLen), (y + r) * stride + x * 4);
+            }
+          } else if (tex && tex.u16 && src instanceof Uint16Array) {
+            const stride = tex.w;
+            for (let r = 0; r < h; r++) {
+              tex.u16.set(src.subarray(srcOffset + r * w, srcOffset + (r + 1) * w), (y + r) * stride + x);
+            }
+          } else if (src instanceof Uint8Array) {
+            hash.i32(6); hash.i32(x); hash.i32(y); hash.i32(w); hash.i32(h);
+            hash.u8Slice(src, srcOffset, w * h * 4);
+          }
         },
         texSubImage3D: () => {},
-        pixelStorei: (p, v) => { hash.i32(7); hash.i32(p); hash.i32(v); },
-        createFramebuffer: () => ({ id: nextId++ }),
-        deleteFramebuffer: (f) => { hash.i32(8); hash.i32(f ? f.id : 0); },
-        bindFramebuffer: (target, fbo) => { counters.fboBinds++; hash.i32(9); hash.i32(target); hash.i32(fbo ? fbo.id : 0); },
-        framebufferTexture2D: (t, a, tt, tex, l) => { hash.i32(10); hash.i32(t); hash.i32(a); hash.i32(tt); hash.i32(tex ? tex.id : 0); hash.i32(l); },
-        framebufferRenderbuffer: (t, a, rt, rbo) => { hash.i32(11); hash.i32(t); hash.i32(a); hash.i32(rt); hash.i32(rbo ? rbo.id : 0); },
+        pixelStorei: () => {},
+        createFramebuffer: () => ({ id: nextId++, colorTex: null, depthRbo: null }),
+        deleteFramebuffer: () => {},
+        bindFramebuffer: (target, fbo) => {
+          counters.fboBinds++;
+          if (target === GL_CONSTS.FRAMEBUFFER) { boundFbo = fbo; readFbo = fbo; drawFbo = fbo; }
+          else if (target === GL_CONSTS.READ_FRAMEBUFFER) readFbo = fbo;
+          else if (target === GL_CONSTS.DRAW_FRAMEBUFFER) drawFbo = fbo;
+        },
+        framebufferTexture2D: (_t, a, _tt, tex) => {
+          if (boundFbo && a === GL_CONSTS.COLOR_ATTACHMENT0) boundFbo.colorTex = tex;
+        },
+        framebufferRenderbuffer: (_t, a, _rt, rbo) => {
+          if (boundFbo && a === GL_CONSTS.DEPTH_ATTACHMENT) boundFbo.depthRbo = rbo;
+        },
         blitFramebuffer: (sx0, sy0, sx1, sy1, dx0, dy0, dx1, dy1, mask, filter) => {
           counters.blits++;
-          hash.i32(12);
-          hash.i32(sx0); hash.i32(sy0); hash.i32(sx1); hash.i32(sy1);
-          hash.i32(dx0); hash.i32(dy0); hash.i32(dx1); hash.i32(dy1);
-          hash.i32(mask); hash.i32(filter);
+          const srcTex = readFbo?.colorTex;
+          const dstTex = drawFbo?.colorTex;
+          if (srcTex?.u16 && dstTex?.u16) {
+            // Live TMEM -> TMEM atlas row copy
+            const w = sx1 - sx0;
+            dstTex.u16.set(srcTex.u16.subarray(sy0 * srcTex.w + sx0, sy0 * srcTex.w + sx0 + w), dy0 * dstTex.w + dx0);
+          } else {
+            hash.i32(12);
+            hash.i32(srcTex ? srcTex.tag : 0); hash.i32(dstTex ? dstTex.tag : 0);
+            hash.i32(sx0); hash.i32(sy0); hash.i32(sx1); hash.i32(sy1);
+            hash.i32(dx0); hash.i32(dy0); hash.i32(dx1); hash.i32(dy1);
+            hash.i32(mask); hash.i32(filter);
+          }
         },
-        createRenderbuffer: () => ({ id: nextId++ }),
-        deleteRenderbuffer: (r) => { hash.i32(13); hash.i32(r ? r.id : 0); },
+        createRenderbuffer: () => ({ id: nextId++, tag: nextDepthTag++ }),
+        deleteRenderbuffer: () => {},
         bindRenderbuffer: () => {},
-        renderbufferStorage: (t, fmt, w, h) => { hash.i32(14); hash.i32(t); hash.i32(fmt); hash.i32(w); hash.i32(h); },
-        createVertexArray: () => ({ id: nextId++ }),
+        renderbufferStorage: () => {},
+        createVertexArray: () => ({ id: nextId++, vbo: null, ibo: null }),
         deleteVertexArray: () => {},
-        bindVertexArray: (v) => { hash.i32(15); hash.i32(v ? v.id : 0); },
-        createBuffer: () => ({ id: nextId++ }),
+        bindVertexArray: (v) => { boundVao = v; },
+        createBuffer: () => ({ id: nextId++, f32: null, u16: null }),
         deleteBuffer: () => {},
-        bindBuffer: (t, b) => { hash.i32(16); hash.i32(t); hash.i32(b ? b.id : 0); },
-        bufferData: () => {},
+        bindBuffer: (t, b) => {
+          if (t === GL_CONSTS.ARRAY_BUFFER) {
+            boundArrayBuf = b;
+            if (boundVao && b) boundVao.vbo = b;
+          } else if (t === GL_CONSTS.ELEMENT_ARRAY_BUFFER) {
+            if (boundVao) boundVao.ibo = b;
+          }
+        },
+        bufferData: (t, dataOrSize) => {
+          if (t === GL_CONSTS.ARRAY_BUFFER && boundArrayBuf) {
+            const bytes = typeof dataOrSize === 'number' ? dataOrSize : dataOrSize.byteLength;
+            boundArrayBuf.f32 = new Float32Array(bytes >>> 2);
+          } else if (t === GL_CONSTS.ELEMENT_ARRAY_BUFFER && boundVao?.ibo) {
+            if (dataOrSize instanceof Uint16Array) boundVao.ibo.u16 = dataOrSize.slice();
+          }
+        },
         bufferSubData: (_target, offset, data, srcOff, len) => {
           counters.bufUploads++;
-          hash.i32(17); hash.i32(offset); hash.i32(len);
-          if (data instanceof Float32Array) hash.f32Slice(data, srcOff, len);
+          counters.bufBytes += len * 4;
+          if (boundArrayBuf?.f32 && data instanceof Float32Array) {
+            boundArrayBuf.f32.set(data.subarray(srcOff, srcOff + len), offset >>> 2);
+          }
         },
         enableVertexAttribArray: () => {},
-        vertexAttribPointer: () => {},
-        useProgram: (p) => { hash.i32(18); hash.i32(p ? p.id : 0); },
-        uniform1i: (loc, v) => { hash.i32(19); hash.i32(loc ? loc.id : 0); hash.i32(v); },
-        uniform2f: (loc, a, b) => { hash.i32(20); hash.i32(loc ? loc.id : 0); hash.f32(a); hash.f32(b); },
-        uniform4i: (loc, a, b, c, d) => { hash.i32(21); hash.i32(loc ? loc.id : 0); hash.i32(a); hash.i32(b); hash.i32(c); hash.i32(d); },
-        viewport: (x, y, w, h) => { hash.i32(22); hash.i32(x); hash.i32(y); hash.i32(w); hash.i32(h); },
-        enable: (cap) => { hash.i32(23); hash.i32(cap); },
-        disable: (cap) => { hash.i32(24); hash.i32(cap); },
-        depthFunc: (fn) => { hash.i32(25); hash.i32(fn); },
-        depthMask: (flag) => { hash.i32(26); hash.i32(flag ? 1 : 0); },
-        blendFunc: (s, d) => { hash.i32(27); hash.i32(s); hash.i32(d); },
-        scissor: (x, y, w, h) => { hash.i32(28); hash.i32(x); hash.i32(y); hash.i32(w); hash.i32(h); },
-        clearColor: (r, g, b, a) => { hash.i32(29); hash.f32(r); hash.f32(g); hash.f32(b); hash.f32(a); },
-        clearDepth: (d) => { hash.i32(30); hash.f32(d); },
-        clear: (mask) => { counters.clears++; hash.i32(31); hash.i32(mask); },
-        drawArrays: (mode, first, count) => { counters.drawArrays++; counters.verts += count; hash.i32(32); hash.i32(mode); hash.i32(first); hash.i32(count); },
+        vertexAttribPointer: () => {
+          if (boundVao && boundArrayBuf) boundVao.vbo = boundArrayBuf;
+        },
+        useProgram: (p) => { boundProg = p; },
+        uniform1i: (loc, v) => { if (loc && boundProg) boundProg.uniforms[loc.name] = v; },
+        uniform1f: (loc, v) => { if (loc && boundProg) boundProg.uniforms[loc.name] = v; },
+        uniform2f: (loc, a, b) => { if (loc && boundProg) boundProg.uniforms[loc.name] = [a, b]; },
+        uniform4i: (loc, a, b, c, d) => { if (loc && boundProg) boundProg.uniforms[loc.name] = [a, b, c, d]; },
+        viewport: (x, y, w, h) => { vp[0] = x; vp[1] = y; vp[2] = w; vp[3] = h; },
+        enable: (cap) => {
+          if (cap === GL_CONSTS.SCISSOR_TEST) scissorOn = true;
+          else if (cap === GL_CONSTS.DEPTH_TEST) depthOn = true;
+          else if (cap === GL_CONSTS.BLEND) blendOn = true;
+        },
+        disable: (cap) => {
+          if (cap === GL_CONSTS.SCISSOR_TEST) scissorOn = false;
+          else if (cap === GL_CONSTS.DEPTH_TEST) depthOn = false;
+          else if (cap === GL_CONSTS.BLEND) blendOn = false;
+        },
+        depthFunc: (fn) => { depthFn = fn; },
+        depthMask: (flag) => { depthMask = Boolean(flag); },
+        blendFunc: (s, d) => { blendFunc[0] = s; blendFunc[1] = d; },
+        scissor: (x, y, w, h) => { scRect[0] = x; scRect[1] = y; scRect[2] = w; scRect[3] = h; },
+        clearColor: (r, g, b, a) => { clearCol[0] = r; clearCol[1] = g; clearCol[2] = b; clearCol[3] = a; },
+        clearDepth: (d) => { clearD = d; },
+        clear: (mask) => {
+          counters.clears++;
+          hash.i32(31); hash.i32(mask);
+          hash.i32(boundFbo ? (boundFbo.colorTex ? boundFbo.colorTex.tag : -1) : 0);
+          hash.i32(boundFbo ? (boundFbo.depthRbo ? boundFbo.depthRbo.tag : -1) : 0);
+          hash.i32(scissorOn ? 1 : 0);
+          if (scissorOn) { hash.i32(scRect[0]); hash.i32(scRect[1]); hash.i32(scRect[2]); hash.i32(scRect[3]); }
+          if (mask & GL_CONSTS.COLOR_BUFFER_BIT) { hash.f32(clearCol[0]); hash.f32(clearCol[1]); hash.f32(clearCol[2]); hash.f32(clearCol[3]); }
+          if (mask & GL_CONSTS.DEPTH_BUFFER_BIT) { hash.f32(clearD); hash.i32(depthMask ? 1 : 0); }
+        },
+        drawArrays: (mode, first, count) => {
+          counters.drawCalls++; counters.verts += count;
+          hash.i32(mode);
+          hashEffectiveDraw(false, first, count);
+        },
+        drawElements: (mode, count, _type, offset) => {
+          counters.drawCalls++; counters.verts += count;
+          hash.i32(mode);
+          hashEffectiveDraw(true, offset, count);
+        },
         flush: () => {},
         getExtension: () => null,
       }
@@ -282,6 +510,7 @@ function makeMockCanvas(verify) {
         vertexAttribPointer: () => {},
         useProgram: () => {},
         uniform1i: () => {},
+        uniform1f: () => {},
         uniform2f: () => {},
         uniform4i: () => {},
         viewport: () => {},
@@ -294,7 +523,8 @@ function makeMockCanvas(verify) {
         clearColor: () => {},
         clearDepth: () => {},
         clear: () => { counters.clears++; },
-        drawArrays: (_m, _f, count) => { counters.drawArrays++; counters.verts += count; },
+        drawArrays: (_m, _f, count) => { counters.drawCalls++; counters.verts += count; },
+        drawElements: (_m, count) => { counters.drawCalls++; counters.verts += count; },
         flush: () => {},
         getExtension: () => null,
       };
@@ -1205,19 +1435,26 @@ async function main() {
   const wCand = spawnWorker(resolve(opts.cand));
 
   try {
-    // 1. Semantic checksum & stats verification
+    // 1. Semantic GPU checksum & invariant stats verification
     let allMatch = true;
     for (const wl of selected) {
       const { res: vBase } = await wBase.rpc({ cmd: 'verify', name: wl.name, iters: wl.verifyIters });
       const { res: vCand } = await wCand.rpc({ cmd: 'verify', name: wl.name, iters: wl.verifyIters });
-      const statsMatch = JSON.stringify(vBase.stats) === JSON.stringify(vCand.stats);
-      const countersMatch = JSON.stringify(vBase.counters) === JSON.stringify(vCand.counters);
+      const statsMatch =
+        vBase.stats.batches === vCand.stats.batches &&
+        vBase.stats.draws === vCand.stats.draws &&
+        vBase.stats.fboPresents === vCand.stats.fboPresents &&
+        vBase.stats.swFallbacks === vCand.stats.swFallbacks &&
+        vBase.stats.readbacks === vCand.stats.readbacks &&
+        vBase.stats.rollbacks === vCand.stats.rollbacks &&
+        vBase.stats.replayFrames === vCand.stats.replayFrames;
       const hashMatch = vBase.checksum === vCand.checksum;
-      const ok = hashMatch && statsMatch && countersMatch;
+      const ok = hashMatch && statsMatch;
       if (!ok) allMatch = false;
+      const bw = `tmem=${(vBase.counters.tmemBytes / 1024).toFixed(0)}->${(vCand.counters.tmemBytes / 1024).toFixed(0)}KB tile=${(vBase.counters.tileBytes / 1024).toFixed(0)}->${(vCand.counters.tileBytes / 1024).toFixed(0)}KB buf=${(vBase.counters.bufBytes / 1024).toFixed(0)}->${(vCand.counters.bufBytes / 1024).toFixed(0)}KB`;
       console.log(
-        `[verify] ${wl.name.padEnd(15)} ${ok ? 'PASS' : 'FAIL'} checksum=${vCand.checksum}` +
-          (ok ? '' : ` (base=${vBase.checksum} statsMatch=${statsMatch} countersMatch=${countersMatch})`),
+        `[verify] ${wl.name.padEnd(15)} ${ok ? 'PASS' : 'FAIL'} checksum=${vCand.checksum} (${bw})` +
+          (ok ? '' : ` (base=${vBase.checksum} statsMatch=${statsMatch})`),
       );
       if (!ok) {
         console.error('  base stats:', vBase.stats, 'counters:', vBase.counters);

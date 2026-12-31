@@ -44,6 +44,8 @@ function makeMockCanvas() {
     UNSIGNED_BYTE: 0x1401,
     FLOAT: 0x1406,
     ARRAY_BUFFER: 0x8892,
+    ELEMENT_ARRAY_BUFFER: 0x8893,
+    STATIC_DRAW: 0x88e4,
     STREAM_DRAW: 0x88e0,
     FRAMEBUFFER: 0x8d40,
     READ_FRAMEBUFFER: 0x8ca8,
@@ -172,6 +174,9 @@ function makeMockCanvas() {
     },
     drawArrays: (_mode: number, first: number, count: number) => {
       ops.push({ op: 'drawArrays', args: [first, count] });
+    },
+    drawElements: (_mode: number, count: number, _type: number, offset: number) => {
+      ops.push({ op: 'drawElements', args: [offset, count] });
     },
     flush: () => {},
     getExtension: () => null,
@@ -308,12 +313,12 @@ test('WebGL2 renderer coalesces !hasZ + hasZ batches, preserves depth attachment
   const detaches = mock.ops.filter((o) => o.op === 'framebufferRenderbuffer' && o.args[1] === null);
   assert.equal(detaches.length, 0, 'must not detach depth RBO on !hasZ passes');
 
-  // Verify drawArrays for Batch 1..3 happened BEFORE attaching second depth RBO!
+  // Verify RDP draw calls for Batch 1..3 happened BEFORE attaching second depth RBO!
   const attachIdx = mock.ops
     .map((o, idx) => (o.op === 'framebufferRenderbuffer' ? idx : -1))
     .filter((idx) => idx >= 0);
   const drawIdx = mock.ops
-    .map((o, idx) => (o.op === 'drawArrays' ? idx : -1))
+    .map((o, idx) => (o.op === 'drawArrays' || o.op === 'drawElements' ? idx : -1))
     .filter((idx) => idx >= 0);
   assert.equal(attachIdx.length, 2, 'only two depth attaches (dtA then dtB)');
   assert.ok(drawIdx.some((d) => d > attachIdx[0] && d < attachIdx[1]), 'dtA draws must execute before dtB attach');
@@ -630,9 +635,9 @@ test('WebGL2 renderer handles even and odd PKT_TMEM_PATCH offsets and subline kn
   for (let k = 0; k < evenVals.length; k++) {
     assert.equal(tmem[10 + k], evenVals[k], `even patch mismatch at offset ${10 + k}`);
   }
-  // Upper band [10..20) + knee [20..21) + lower band [21..30) = 3 quads = 18 vertices = 72 floats.
+  // Upper band [10..20) + knee [20..21) + lower band [21..30) = 3 indexed quads = 12 vertices = 48 floats.
   assert.equal(mock.vertUploads.length, 1);
-  assert.equal(mock.vertUploads[0].data.length, 72);
+  assert.equal(mock.vertUploads[0].data.length, 48);
   r.close();
 });
 
@@ -742,7 +747,7 @@ test('WebGL2 renderer evaluates targetIsKnownZ at batch start for parity with ma
   );
   r.flush!();
   assert.equal(mock.primUploads.length, 0, 'Z-clear via batch-start targetIsKnownZ must not emit a color prim');
-  assert.equal(mock.ops.filter((o) => o.op === 'drawArrays').length, 0);
+  assert.equal(mock.ops.filter((o) => o.op === 'drawArrays' || o.op === 'drawElements').length, 0);
   r.close();
 });
 
@@ -950,6 +955,7 @@ test('WebGL2 renderer never draws into a color/depth pair of different heights',
     }
   };
   gl.drawArrays = check('drawArrays');
+  gl.drawElements = check('drawElements');
   gl.clear = check('clear');
   const r = createWebGl2RdpRenderer(mock.canvas, { qualityTier: 1 })!;
 
@@ -1279,5 +1285,132 @@ test('WebGL2 renderer preserves invalidatedByHost across cropped VI scans, reall
     230,
   );
   assert.equal(r.presentFboIfFresh(vi2), true, 'deep-rollback target with full inset viewport covered may present');
+  r.close();
+});
+
+test('WebGL2 renderer deduplicates identical TMEM rows (with exact memcmp safety) and active-tile descriptors', () => {
+  const mock = makeMockCanvas();
+  const r = createWebGl2RdpRenderer(mock.canvas, { qualityTier: 1 })!;
+  mock.clearOps();
+
+  const makePatch = (tile: number, start: number, vals: number[]): bigint[] => {
+    const dataWords = (vals.length + 3) >>> 2;
+    const hdr = (1n << 62n) | (BigInt(tile & 7) << 56n) | (BigInt(start) << 16n) | BigInt(vals.length);
+    const sz = (BigInt(tile) << 40n) | BigInt((vals.length << 2) & 0xfff);
+    const out: bigint[] = [hdr, sz];
+    for (let w = 0; w < dataWords; w++) {
+      let v = 0n;
+      for (let k = 0; k < 4; k++) {
+        const idx = w * 4 + k;
+        if (idx < vals.length) v |= BigInt(vals[idx] & 0xffff) << BigInt(k * 16);
+      }
+      out.push(v);
+    }
+    return out;
+  };
+  const setTile = (tile: number, line: number, tmem: number): bigint => {
+    const hi = (0x35 << 24) | (2 << 19) | ((line & 0x1ff) << 9) | (tmem & 0x1ff);
+    const lo = (tile & 7) << 24;
+    return (BigInt(hi >>> 0) << 32n) | BigInt(lo >>> 0);
+  };
+
+  const combTex = 1n << 37n; // 1-cycle TEXEL0 on tile 0
+  const texA = Array.from({ length: 64 }, (_, i) => (0x1000 + i) & 0xffff);
+  const texB = Array.from({ length: 64 }, (_, i) => (0x2000 + i) & 0xffff);
+  // texACollide matches texA on EVERY strided fingerprint offset (k%32===0 and k%32===15 in i32)
+  // and differs ONLY at u16 index 10 (i32 index 5): exact memcmp MUST reject dedup!
+  const texACollide = [...texA];
+  texACollide[10] = 0xbeef;
+
+  const words: bigint[] = [
+    ...pktInitState({ cycleMode: 0, combine: combTex, includeTmem: true }),
+    setTile(0, 8, 0),
+    // Draw 0: load texA via load tile 7, draw on tile 0
+    ...makePatch(7, 0, texA),
+    ...nonShadedTriangleWords(10, 40, 10, 40),
+    // Draw 1: load texB via load tile 7 (changes unused tile 7 sz), draw on tile 0
+    ...makePatch(7, 0, texB),
+    ...nonShadedTriangleWords(50, 80, 10, 40),
+    // Draw 2: reload texA via load tile 7 -> MUST reuse Draw 0's TMEM row AND tile-set row!
+    ...makePatch(7, 0, texA),
+    ...nonShadedTriangleWords(90, 120, 10, 40),
+    // Draw 3: load texACollide (same strided fingerprint as texA, differs only at u16[10]) -> MUST allocate new TMEM row!
+    ...makePatch(7, 0, texACollide),
+    ...nonShadedTriangleWords(130, 160, 10, 40),
+    // Draw 4: change tile 0 to line=16 -> allocates tile row 1, then revert tile 0 to line=8 -> reuses tile row 0!
+    setTile(0, 16, 0),
+    ...nonShadedTriangleWords(170, 200, 10, 40),
+    setTile(0, 8, 0),
+    ...nonShadedTriangleWords(210, 240, 10, 40),
+  ];
+
+  r.executeBatch(makePacket(words), 0x300000, 0, false, 320, 240);
+  r.flush!();
+
+  assert.equal(mock.primUploads.length, 1);
+  assert.equal(mock.tmemUploads.length, 1);
+  // 3 unique TMEM states (texA, texB, texACollide) across 6 textured draws!
+  assert.equal(mock.tmemUploads[0].h, 3, 'duplicate texA must reuse TMEM row while unsampled-offset diff allocates new row');
+  const p = mock.primUploads[0].data;
+  const tmemRowOf = (i: number) => (p[i * 64 + 9] >>> 16) & 0x3ff;
+  const tileRowOf = (i: number) => p[i * 64 + 10];
+  assert.equal(tmemRowOf(0), 0);
+  assert.equal(tmemRowOf(1), 1);
+  assert.equal(tmemRowOf(2), 0, 'reloaded identical texA must reuse row 0');
+  assert.equal(tmemRowOf(3), 2, 'unsampled-offset difference must never collide with row 0');
+  assert.equal(mock.tmemUploads[0].data[2 * 2048 + 10], 0xbeef);
+
+  // Tile uploads: only 2 unique tile-0 states (line=8 and line=16); unused tile-7 changes never allocate rows!
+  const tileUploads = mock.ops.filter((o) => o.op === 'texSubImage2D' && o.args[0] === 0x84c1);
+  assert.equal(tileUploads.length, 1);
+  assert.equal(tileUploads[0].args[3], 2, 'only 2 unique tile-0 rows uploaded despite 4 tile-7 patches and tile-0 roundtrip');
+  assert.equal(tileRowOf(0), 0);
+  assert.equal(tileRowOf(1), 0, 'unused tile-7 patch must reuse tile-0 row');
+  assert.equal(tileRowOf(2), 0);
+  assert.equal(tileRowOf(4), 1);
+  assert.equal(tileRowOf(5), 0, 'reverting tile-0 descriptor must reuse cached row 0');
+  r.close();
+});
+
+test('WebGL2 renderer merges integer-aligned knees and packs short straddling triangles into one quad', () => {
+  const mock = makeMockCanvas();
+  const r = createWebGl2RdpRenderer(mock.canvas, { qualityTier: 1 })!;
+  mock.clearOps();
+
+  const makeTri = (yh: number, ym: number, yl: number): bigint[] => {
+    const hi = (0x08 << 24) | 0x0080_0000 | (yl & 0x3fff);
+    const lo = ((ym & 0x3fff) << 16) | (yh & 0x3fff);
+    return [
+      (BigInt(hi >>> 0) << 32n) | BigInt(lo >>> 0),
+      (BigInt((80 << 16) >>> 0) << 32n) | BigInt(((1 << 15) << 2) >>> 0),
+      (BigInt((20 << 16) >>> 0) << 32n) | BigInt(((1 << 15) << 2) >>> 0),
+      (BigInt((90 << 16) >>> 0) << 32n) | BigInt(((-1 << 15) << 2) >>> 0),
+    ];
+  };
+
+  // 1) Integer-aligned knee ym = 20*4 (split=0): upper [10..20) + merged lower [20..30) = 2 quads (8 verts = 32 floats).
+  r.executeBatch(
+    makePacket([...pktInitState({ cycleMode: 0 }), ...makeTri(10 * 4, 20 * 4, 30 * 4)]),
+    0x300000,
+    0,
+    false,
+    320,
+    240,
+  );
+  r.flush!();
+  assert.equal(mock.vertUploads[0].data.length, 32, 'integer-aligned knee must emit 2 quads (8 verts = 32 floats)');
+
+  // 2) Short triangle (height 3 scanlines) with fractional knee ym = 11*4+2: 1 tight quad (4 verts = 16 floats).
+  mock.clearOps();
+  r.executeBatch(
+    makePacket([...pktInitState({ cycleMode: 0 }), ...makeTri(10 * 4, 11 * 4 + 2, 13 * 4)]),
+    0x300000,
+    0,
+    false,
+    320,
+    240,
+  );
+  r.flush!();
+  assert.equal(mock.vertUploads[0].data.length, 16, 'short straddling triangle must emit 1 quad (4 verts = 16 floats)');
   r.close();
 });
