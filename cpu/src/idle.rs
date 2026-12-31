@@ -9,18 +9,25 @@
 //! bit-identical to single stepping.
 
 // @ref LLP 0002#d3 [implements] — skip only what the game can't notice
-use crate::{sext32, vi, Fault, Machine};
+use crate::{cop0, sext32, vi, Fault, Machine};
 
-/// Maximum number of instructions in a candidate idle loop (including the branch
-/// and its delay slot).
+/// Maximum number of instructions in a straight-line candidate idle loop
+/// (including the branch and its delay slot).
 pub(crate) const MAX_LOOP_LEN: usize = 8;
 
-/// Maximum `delay_pc - target` distance in bytes for a candidate loop.
-pub(crate) const MAX_BACK_BYTES: u64 = 4 * (MAX_LOOP_LEN as u64 - 1);
+/// Maximum `delay_pc - target` distance in bytes for a straight-line idle loop.
+pub(crate) const MAX_STRAIGHT_BACK_BYTES: u64 = 4 * (MAX_LOOP_LEN as u64 - 1);
+
+/// Maximum dynamic executed instructions in a forward-branching pure idle loop.
+const MAX_PATH_STEPS: usize = 20;
+
+/// Maximum `delay_pc - target` distance in bytes for any candidate idle loop
+/// (covers multi-flag forward-branching polling loops up to 17 words).
+pub(crate) const MAX_BACK_BYTES: u64 = 64;
 
 /// Returns true if `word` is in the pure, non-trapping, non-branch, side-effect-free
 /// instruction subset (ALU ops that cannot trap or write HI/LO, MFHI/MFLO, aligned
-/// integer loads, and on cartridge machines coherent `CACHE` no-ops).
+/// integer loads, read-only `MFC0 STATUS`, and on cartridge machines coherent `CACHE`).
 #[inline(always)]
 fn is_pure_body_op(word: u32, is_cartridge: bool) -> bool {
     let op = word >> 26;
@@ -55,9 +62,45 @@ fn is_pure_body_op(word: u32, is_cartridge: bool) -> bool {
                 | 63
         ),
         9..=15 | 25 | 32 | 33 | 35 | 36 | 37 | 39 | 55 => true,
+        16 => (word & 0x03E0_FFFF) == (cop0::STATUS << 11), // MFC0 rt, STATUS
         47 => is_cartridge,
         _ => false,
     }
+}
+
+#[inline(always)]
+fn is_mfc0_count(word: u32) -> bool {
+    (word >> 26) == 16 && (word & 0x03E0_FFFF) == (cop0::COUNT << 11)
+}
+
+#[inline(always)]
+fn is_mtc0_status(word: u32) -> bool {
+    (word >> 26) == 16 && (word & 0x03E0_FFFF) == ((4 << 21) | (cop0::STATUS << 11))
+}
+
+/// Returns true if `word` is an internal non-linking branch/jump (`BEQ..BGTZL`,
+/// `BLTZ`/`BGEZ`/`BLTZL`/`BGEZL`, or `J`), returning `(target_pc, is_likely)`.
+#[inline(always)]
+fn decode_internal_branch(word: u32, delay_pc: u64) -> Option<(u64, bool)> {
+    let op = word >> 26;
+    let rt = (word >> 16) & 31;
+    if op == 2 {
+        let target = (delay_pc & !0x0FFF_FFFF) | ((word as u64 & 0x03FF_FFFF) << 2);
+        return Some((target, false));
+    }
+    let (valid, likely) = match op {
+        4 | 5 => (true, false),
+        20 | 21 => (true, true),
+        6 | 7 => (rt == 0, false),
+        22 | 23 => (rt == 0, true),
+        1 => (rt <= 3, rt >= 2),
+        _ => (false, false),
+    };
+    if !valid {
+        return None;
+    }
+    let simm = (word as u16) as i16 as i64 as u64;
+    Some((delay_pc.wrapping_add(simm << 2), likely))
 }
 
 /// Returns true if `word` is a supported loop-closing branch/jump at `branch_pc`
@@ -355,6 +398,178 @@ fn detect_linear_counter(
     })
 }
 
+struct CountPoll {
+    cnt_idx: usize,
+    cnt_reg: usize,
+    sub_diff: Option<(usize, u32)>,
+    cmp_reg: usize,
+    cmp_val: u64,
+    max_iters: u64,
+}
+
+/// Recognize a straight-line cartridge `MFC0 COUNT` (`osGetCount()` / `osGetTime()`)
+/// spin-wait loop:
+/// - `mfc0 cnt, COUNT`
+/// - optional `subu diff, cnt, base` (where `base` is loop-invariant)
+/// - `sltu`/`sltiu` comparison against a loop-invariant limit
+/// - optional `NOP`/`CACHE` no-ops
+/// - closing `BEQ`/`BEQL`/`BNE`/`BNEL` testing `cmp` against `$0`
+/// Monotonic within a single 32-bit sign half-interval (`sext32`), matching `detect_linear_counter`.
+#[inline(never)]
+fn detect_count_poll(words: &[u32], gpr: &[u64; 32], count_0: u32) -> Option<CountPoll> {
+    let len = words.len();
+    if len > MAX_LOOP_LEN {
+        return None;
+    }
+    let branch_idx = len - 2;
+    let mut cnt: Option<(usize, usize)> = None;
+    let mut sub: Option<(usize, usize, usize, usize)> = None; // (idx, rd, rs, rt)
+    let mut cmp: Option<(usize, u32)> = None;
+
+    for (i, &w) in words.iter().enumerate() {
+        if i == branch_idx || w == 0 || (w >> 26) == 47 {
+            continue;
+        }
+        if is_mfc0_count(w) {
+            let rt = ((w >> 16) & 31) as usize;
+            if i < branch_idx && rt != 0 && cnt.is_none() {
+                cnt = Some((i, rt));
+                continue;
+            }
+            return None;
+        }
+        let op = w >> 26;
+        // SUBU rd, rs, rt
+        if op == 0 && (w & 0x7FF) == 35 {
+            let rs = ((w >> 21) & 31) as usize;
+            let rt = ((w >> 16) & 31) as usize;
+            let rd = ((w >> 11) & 31) as usize;
+            if i < branch_idx && rd != 0 && sub.is_none() {
+                sub = Some((i, rd, rs, rt));
+                continue;
+            }
+            return None;
+        }
+        // SLTU / SLTIU
+        let is_sltu = (op == 0 && (w & 0x7FF) == 43 && ((w >> 11) & 31) != 0)
+            || (op == 11 && ((w >> 16) & 31) != 0);
+        if is_sltu && i < branch_idx && cmp.is_none() {
+            cmp = Some((i, w));
+            continue;
+        }
+        return None;
+    }
+
+    let (cnt_idx, cnt_reg) = cnt?;
+    let (cmp_idx, cw) = cmp?;
+    if cnt_idx >= cmp_idx {
+        return None;
+    }
+
+    let (val_reg, sub_diff) = if let Some((sub_idx, rd, rs, rt)) = sub {
+        if sub_idx <= cnt_idx || sub_idx >= cmp_idx || rs != cnt_reg || rt == cnt_reg || rt == rd {
+            return None;
+        }
+        (rd, Some((rd, gpr[rt] as u32)))
+    } else {
+        (cnt_reg, None)
+    };
+
+    let cop = cw >> 26;
+    let (cmp_reg, reg_on_left, limit_val) = if cop == 0 {
+        let crs = ((cw >> 21) & 31) as usize;
+        let crt = ((cw >> 16) & 31) as usize;
+        let crd = ((cw >> 11) & 31) as usize;
+        if crd == val_reg || crd == cnt_reg {
+            return None;
+        }
+        if crs == val_reg && crt != val_reg && crt != cnt_reg && crt != crd {
+            (crd, true, gpr[crt])
+        } else if crt == val_reg && crs != val_reg && crs != cnt_reg && crs != crd {
+            (crd, false, gpr[crs])
+        } else {
+            return None;
+        }
+    } else {
+        let crs = ((cw >> 21) & 31) as usize;
+        let crt = ((cw >> 16) & 31) as usize;
+        if crt == val_reg || crt == cnt_reg || crs != val_reg {
+            return None;
+        }
+        let simm = (cw as u16) as i16 as i64 as u64;
+        (crt, true, simm)
+    };
+
+    // Ensure sub base register is not clobbered by cmp_reg.
+    if let Some((_, _, _, base_reg)) = sub {
+        if base_reg == cmp_reg {
+            return None;
+        }
+    }
+
+    let bw = words[branch_idx];
+    let bop = bw >> 26;
+    let brs = ((bw >> 21) & 31) as usize;
+    let brt = ((bw >> 16) & 31) as usize;
+    let want_true = match bop {
+        5 | 21 if (brs == cmp_reg && brt == 0) || (brt == cmp_reg && brs == 0) => true,
+        4 | 20 if (brs == cmp_reg && brt == 0) || (brt == cmp_reg && brs == 0) => false,
+        _ => return None,
+    };
+
+    let c0 = count_0.wrapping_add(cnt_idx as u32);
+    let base_u32 = sub_diff.map_or(0, |(_, b)| b);
+    let v0 = c0.wrapping_sub(base_u32);
+    let u0 = u128::from(sext32(u64::from(v0)));
+    let lim = u128::from(limit_val);
+    let hmax: u128 = if (v0 as i32) >= 0 {
+        0x7FFF_FFFF
+    } else {
+        u128::from(u64::MAX)
+    };
+    let step = len as u64;
+    let max_iters = if reg_on_left && want_true {
+        // u < lim
+        if u0 >= lim {
+            return None;
+        }
+        let hi = lim.min(hmax + 1);
+        let dist = (hi - u0) as u64;
+        dist.div_ceil(step)
+    } else if !reg_on_left && !want_true {
+        // u <= lim
+        if u0 > lim {
+            return None;
+        }
+        let hi = (lim + 1).min(hmax + 1);
+        let dist = (hi - u0) as u64;
+        dist.div_ceil(step)
+    } else {
+        return None;
+    };
+    if max_iters == 0 {
+        return None;
+    }
+    Some(CountPoll {
+        cnt_idx,
+        cnt_reg,
+        sub_diff,
+        cmp_reg,
+        cmp_val: u64::from(want_true),
+        max_iters,
+    })
+}
+
+/// One step in a traced forward-branching pure idle loop iteration.
+#[derive(Clone, Copy, Default)]
+struct PathStep {
+    word: u32,
+    is_branch: bool,
+    post_pc: u64,
+    post_next_pc: u64,
+    post_delay: bool,
+}
+
 /// Device reads one loop iteration makes that decide what can run beside it.
 #[derive(Default)]
 struct Reads {
@@ -368,11 +583,11 @@ struct Reads {
     ai: bool,
 }
 
-/// Tiny overlay tracking at most `MAX_LOOP_LEN` modified GPRs during dry-run,
+/// Tiny overlay tracking at most `MAX_PATH_STEPS` modified GPRs during dry-run,
 /// avoiding a 256-byte GPR array copy and compare on non-idle loops.
 struct GprOverlay<'a> {
     base: &'a [u64; 32],
-    writes: [(usize, u64); MAX_LOOP_LEN],
+    writes: [(usize, u64); MAX_PATH_STEPS],
     count: usize,
 }
 
@@ -381,7 +596,7 @@ impl<'a> GprOverlay<'a> {
     fn new(base: &'a [u64; 32]) -> Self {
         Self {
             base,
-            writes: [(0, 0); MAX_LOOP_LEN],
+            writes: [(0, 0); MAX_PATH_STEPS],
             count: 0,
         }
     }
@@ -474,98 +689,10 @@ impl Machine {
             return Ok(0);
         }
 
-        let mut safe_steps = remaining_budget;
-        if let Some(cart) = &self.cartridge {
-            if cart.state.remaining > 0 {
-                safe_steps = safe_steps.min(u64::from(cart.state.remaining - 1));
-            }
-            if cart.flash.busy_steps > 0 {
-                safe_steps = safe_steps.min(u64::from(cart.flash.busy_steps - 1));
-            }
-            if let Some(n) = cart.state.dp_steps_to_irq() {
-                safe_steps = safe_steps.min(u64::from(n - 1));
-            }
-            if cart.audio.state.is_clocking() {
-                let ai_hazard = cart.rdp_queue.active
-                    && cart
-                        .audio
-                        .state
-                        .dma_dram_range()
-                        .is_some_and(|(a, l)| cart.rdp_queue.overlaps(a, l));
-                let rem = if ai_hazard {
-                    u64::from(cart.audio.state.steps_to_next_sample())
-                } else {
-                    cart.audio.state.steps_to_fifo_empty()
-                };
-                if rem <= 1 {
-                    return Ok(0);
-                }
-                safe_steps = safe_steps.min(rem - 1);
-            }
-            if safe_steps < need {
-                return Ok(0);
-            }
-        }
-
-        if let Some(sys) = &self.system {
-            let diff = sys.compare.wrapping_sub(sys.count) as u64;
-            let ticks_to_match = if diff == 0 { 1u64 << 32 } else { diff };
-            let steps_to_match = if self.cartridge.is_some() {
-                ticks_to_match
-            } else {
-                ticks_to_match * 2 - (self.cpu.steps & 1)
-            };
-            safe_steps = safe_steps.min(steps_to_match - 1);
-            if safe_steps < need {
-                return Ok(0);
-            }
-        }
-
-        if let Some(si) = &self.serial {
-            let rem = si.remaining();
-            if rem > 0 {
-                safe_steps = safe_steps.min((rem - 1) as u64);
-                if safe_steps < need {
-                    return Ok(0);
-                }
-            }
-        }
-
-        if let Some(v) = &self.video {
-            let s = &v.state;
-            if s.v_sync != 0 {
-                let line_steps = s.line_steps();
-                if s.v_current % 2 != 0 || s.v_current > s.v_sync || s.phase >= line_steps {
-                    return Ok(0);
-                }
-                let line_steps_u64 = line_steps as u64;
-                let total_lines = (s.v_sync as u64 / 2) + 1;
-                let cur_idx = (s.v_current as u64) / 2;
-                let lines_to = |tgt: u32| -> u64 {
-                    let tgt_idx = (tgt as u64) / 2;
-                    if tgt_idx > cur_idx {
-                        tgt_idx - cur_idx
-                    } else {
-                        total_lines - cur_idx + tgt_idx
-                    }
-                };
-                let (intr, frame) = v.event_lines();
-                let mut min_lines = u64::MAX;
-                if let Some(line) = intr {
-                    min_lines = min_lines.min(lines_to(line));
-                }
-                if let Some(line) = frame {
-                    min_lines = min_lines.min(lines_to(line));
-                }
-                if min_lines != u64::MAX {
-                    let steps_to_event =
-                        (line_steps_u64 - s.phase as u64) + (min_lines - 1) * line_steps_u64;
-                    safe_steps = safe_steps.min(steps_to_event - 1);
-                    if safe_steps < need {
-                        return Ok(0);
-                    }
-                }
-            }
+        let reads = Reads::default();
+        let safe_steps = self.compute_idle_safe_steps(remaining_budget, need, &reads);
+        if safe_steps < need {
+            return Ok(0);
         }
 
         let (folded, rsp_fault) = if rsp_active {
@@ -852,52 +979,7 @@ impl Machine {
             (f, None)
         };
 
-        let prev_steps = self.cpu.steps;
-        self.cpu.steps = prev_steps.wrapping_add(folded);
-        if let Some(sys) = &mut self.system {
-            let count_inc = if self.cartridge.is_some() {
-                folded
-            } else {
-                (folded + (prev_steps & 1)) / 2
-            };
-            sys.count = sys.count.wrapping_add(count_inc as u32);
-        }
-        if let Some(cart) = &mut self.cartridge {
-            if cart.state.remaining > 0 {
-                cart.state.remaining -= folded as u32;
-            }
-            if cart.flash.busy_steps > 0 {
-                cart.flash.busy_steps -= folded as u32;
-            }
-            cart.state.dp_advance(folded as u32);
-            if cart.audio.state.is_clocking() {
-                let mut dummy_mi = 0u32;
-                let irq = cart.audio.advance(folded, &self.ram, &mut dummy_mi);
-                debug_assert!(!irq && dummy_mi == 0);
-            }
-        }
-        if let Some(si) = &mut self.serial {
-            if si.remaining() > 0 {
-                si.advance_idle(folded as u32);
-            }
-        }
-        if let Some(v) = &mut self.video {
-            let s = &mut v.state;
-            if s.v_sync != 0 {
-                let line_steps = s.line_steps() as u64;
-                let total_phase = s.phase as u64 + folded;
-                if total_phase < line_steps {
-                    s.phase = total_phase as u32;
-                } else {
-                    let total_lines = (s.v_sync as u64 / 2) + 1;
-                    let lines_crossed = total_phase / line_steps;
-                    s.phase = (total_phase % line_steps) as u32;
-                    let new_idx =
-                        ((s.v_current as u64 / 2) + (lines_crossed % total_lines)) % total_lines;
-                    s.v_current = (new_idx * 2) as u32;
-                }
-            }
-        }
+        self.commit_idle_clocks(folded);
 
         let end_at = (start_at + folded) & 1;
         if end_at == 0 {
@@ -943,7 +1025,6 @@ impl Machine {
         if back_bytes & 3 != 0 || back_bytes < 4 || back_bytes > MAX_BACK_BYTES {
             return Ok(0);
         }
-        let len = (back_bytes as usize >> 2) + 1;
         if self.fault.is_some()
             || self.frame_done
             || remaining_budget == 0
@@ -969,6 +1050,15 @@ impl Machine {
                 return Ok(0);
             }
         }
+        if back_bytes > MAX_STRAIGHT_BACK_BYTES {
+            return self.try_fold_branching_or_cop0_idle(
+                pc_0,
+                back_bytes,
+                remaining_budget,
+                rsp_active,
+            );
+        }
+        let len = (back_bytes as usize >> 2) + 1;
         // Whole iterations only, unless quiet RSP ticks set the length.
         let need = if rsp_active { 1 } else { len as u64 };
         if remaining_budget < need {
@@ -1015,15 +1105,40 @@ impl Machine {
                         code_bytes[off + 3],
                     ])
                 };
+                let mut need_extended = false;
                 for i in 0..branch_idx {
                     let w = read_word(i);
                     if !is_pure_body_op(w, is_cartridge) {
+                        if is_mfc0_count(w)
+                            || is_mtc0_status(w)
+                            || decode_internal_branch(w, pc_0.wrapping_add(4 * (i as u64 + 1)))
+                                .is_some()
+                        {
+                            need_extended = true;
+                            break;
+                        }
                         return Ok(0);
                     }
                     words[i] = w;
                 }
+                if need_extended {
+                    return self.try_fold_branching_or_cop0_idle(
+                        pc_0,
+                        back_bytes,
+                        remaining_budget,
+                        rsp_active,
+                    );
+                }
                 let delay_word = read_word(len - 1);
                 if !is_pure_body_op(delay_word, is_cartridge) {
+                    if is_mtc0_status(delay_word) {
+                        return self.try_fold_branching_or_cop0_idle(
+                            pc_0,
+                            back_bytes,
+                            remaining_budget,
+                            rsp_active,
+                        );
+                    }
                     return Ok(0);
                 }
                 words[len - 1] = delay_word;
@@ -1056,19 +1171,44 @@ impl Machine {
                         self.ram[p + 3],
                     ]))
                 };
+                let mut need_extended = false;
                 for i in 0..branch_idx {
                     let Some(w) = read_word_at(i) else {
                         return Ok(0);
                     };
                     if !is_pure_body_op(w, is_cartridge) {
+                        if is_mfc0_count(w)
+                            || is_mtc0_status(w)
+                            || decode_internal_branch(w, pc_0.wrapping_add(4 * (i as u64 + 1)))
+                                .is_some()
+                        {
+                            need_extended = true;
+                            break;
+                        }
                         return Ok(0);
                     }
                     words[i] = w;
+                }
+                if need_extended {
+                    return self.try_fold_branching_or_cop0_idle(
+                        pc_0,
+                        back_bytes,
+                        remaining_budget,
+                        rsp_active,
+                    );
                 }
                 let Some(delay_word) = read_word_at(len - 1) else {
                     return Ok(0);
                 };
                 if !is_pure_body_op(delay_word, is_cartridge) {
+                    if is_mtc0_status(delay_word) {
+                        return self.try_fold_branching_or_cop0_idle(
+                            pc_0,
+                            back_bytes,
+                            remaining_budget,
+                            rsp_active,
+                        );
+                    }
                     return Ok(0);
                 }
                 words[len - 1] = delay_word;
@@ -1126,113 +1266,9 @@ impl Machine {
         }
 
         // Compute the strict upper bound of steps before ANY external event.
-        let mut safe_steps = remaining_budget;
-        if let Some(cart) = &self.cartridge {
-            if cart.state.remaining > 0 {
-                safe_steps = safe_steps.min(u64::from(cart.state.remaining - 1));
-            }
-            if cart.flash.busy_steps > 0 {
-                safe_steps = safe_steps.min(u64::from(cart.flash.busy_steps - 1));
-            }
-            if let Some(n) = cart.state.dp_steps_to_irq() {
-                safe_steps = safe_steps.min(u64::from(n - 1));
-            }
-            if cart.audio.state.is_clocking() {
-                let ai_hazard = cart.rdp_queue.active
-                    && cart
-                        .audio
-                        .state
-                        .dma_dram_range()
-                        .is_some_and(|(a, l)| cart.rdp_queue.overlaps(a, l));
-                let rem = if reads.ai || ai_hazard {
-                    u64::from(cart.audio.state.steps_to_next_sample())
-                } else {
-                    cart.audio.state.steps_to_fifo_empty()
-                };
-                if rem <= 1 {
-                    return Ok(0);
-                }
-                safe_steps = safe_steps.min(rem - 1);
-            }
-            if safe_steps < need {
-                return Ok(0);
-            }
-        }
-
-        if let Some(sys) = &self.system {
-            let diff = sys.compare.wrapping_sub(sys.count) as u64;
-            let ticks_to_match = if diff == 0 { 1u64 << 32 } else { diff };
-            let steps_to_match = if self.cartridge.is_some() {
-                ticks_to_match
-            } else {
-                ticks_to_match * 2 - (self.cpu.steps & 1)
-            };
-            safe_steps = safe_steps.min(steps_to_match - 1);
-            if safe_steps < need {
-                return Ok(0);
-            }
-        }
-
-        if let Some(si) = &self.serial {
-            let rem = si.remaining();
-            if rem > 0 {
-                safe_steps = safe_steps.min((rem - 1) as u64);
-                if safe_steps < need {
-                    return Ok(0);
-                }
-            }
-        }
-
-        if let Some(v) = &self.video {
-            let s = &v.state;
-            if s.v_sync != 0 {
-                let line_steps = s.line_steps();
-                if s.v_current % 2 != 0 || s.v_current > s.v_sync || s.phase >= line_steps {
-                    return Ok(0);
-                }
-                let line_steps_u64 = line_steps as u64;
-                // Both progressive (odd V_SYNC) and interlaced (even V_SYNC)
-                // visit even half-lines 0, 2, ..., V_SYNC & !1.
-                let total_lines = (s.v_sync as u64 / 2) + 1;
-                let cur_idx = (s.v_current as u64) / 2;
-                let lines_to = |tgt: u32| -> u64 {
-                    let tgt_idx = (tgt as u64) / 2;
-                    if tgt_idx > cur_idx {
-                        tgt_idx - cur_idx
-                    } else {
-                        total_lines - cur_idx + tgt_idx
-                    }
-                };
-
-                let min_lines = if reads.v_current {
-                    Some(1u64)
-                } else {
-                    let mut m: Option<u64> = None;
-                    let mut consider = |d: u64| {
-                        m = Some(match m {
-                            Some(cur) => cur.min(d),
-                            None => d,
-                        });
-                    };
-                    let (intr, frame) = v.event_lines();
-                    if let Some(line) = intr {
-                        consider(lines_to(line));
-                    }
-                    if let Some(line) = frame {
-                        consider(lines_to(line));
-                    }
-                    m
-                };
-
-                if let Some(d) = min_lines {
-                    let steps_to_event =
-                        (line_steps_u64 - s.phase as u64) + (d - 1) * line_steps_u64;
-                    safe_steps = safe_steps.min(steps_to_event - 1);
-                    if safe_steps < need {
-                        return Ok(0);
-                    }
-                }
-            }
+        let safe_steps = self.compute_idle_safe_steps(remaining_budget, need, &reads);
+        if safe_steps < need {
+            return Ok(0);
         }
 
         let (folded, rsp_fault) = if rsp_active {
@@ -1280,58 +1316,7 @@ impl Machine {
         }
 
         // Apply exact state updates for `folded` completed instructions.
-        let prev_steps = self.cpu.steps;
-        self.cpu.steps = prev_steps.wrapping_add(folded);
-
-        if let Some(sys) = &mut self.system {
-            // `folded < (1 << 32)` on cartridge machines and `< (1 << 33)` on half-rate
-            // machines, so `count_inc < (1 << 32)` and cannot cross `compare`.
-            let count_inc = if self.cartridge.is_some() {
-                folded
-            } else {
-                (folded + (prev_steps & 1)) / 2
-            };
-            sys.count = sys.count.wrapping_add(count_inc as u32);
-        }
-
-        if let Some(cart) = &mut self.cartridge {
-            if cart.state.remaining > 0 {
-                cart.state.remaining -= folded as u32;
-            }
-            if cart.flash.busy_steps > 0 {
-                cart.flash.busy_steps -= folded as u32;
-            }
-            cart.state.dp_advance(folded as u32);
-            if cart.audio.state.is_clocking() {
-                let mut dummy_mi = 0u32;
-                let irq = cart.audio.advance(folded, &self.ram, &mut dummy_mi);
-                debug_assert!(!irq && dummy_mi == 0);
-            }
-        }
-        if let Some(si) = &mut self.serial {
-            if si.remaining() > 0 {
-                si.advance_idle(folded as u32);
-            }
-        }
-
-        if let Some(v) = &mut self.video {
-            let s = &mut v.state;
-            if s.v_sync != 0 {
-                let line_steps = s.line_steps() as u64;
-                let total_lines = (s.v_sync as u64 / 2) + 1;
-                // phase < 2^32 and folded < 2^33: no overflow.
-                let total_phase = s.phase as u64 + folded;
-                if total_phase < line_steps {
-                    s.phase = total_phase as u32;
-                } else {
-                    let lines_crossed = total_phase / line_steps;
-                    s.phase = (total_phase % line_steps) as u32;
-                    let new_idx =
-                        ((s.v_current as u64 / 2) + (lines_crossed % total_lines)) % total_lines;
-                    s.v_current = (new_idx * 2) as u32;
-                }
-            }
-        }
+        self.commit_idle_clocks(folded);
 
         if rsp_active {
             let at = (folded % len as u64) as usize;
@@ -1354,6 +1339,484 @@ impl Machine {
             }
         }
         Ok(folded)
+    }
+
+    #[inline(never)]
+    fn read_ram_word_readonly(&self, va: u64) -> Option<u32> {
+        let p = self.translate_readonly(va, 4)? as usize;
+        if !crate::in_ram(p, 4, self.ram.len()) || self.rdp_guard_overlaps(p, 4) {
+            return None;
+        }
+        Some(u32::from_be_bytes([
+            self.ram[p],
+            self.ram[p + 1],
+            self.ram[p + 2],
+            self.ram[p + 3],
+        ]))
+    }
+
+    /// Extended exact idle folding for:
+    /// 1. Cartridge `MFC0 COUNT` (`osGetCount()` / `osGetTime()`) polling loops (<= 8 words).
+    /// 2. Forward-branching pure fixed-point polling loops (up to 17 words / 20 dynamic steps,
+    ///    such as multi-flag wait loops skipping cold `JAL`s) and balanced `MTC0 STATUS`
+    ///    (`osSetIntMask()`) save/restore spin-wait loops.
+    #[cold]
+    #[inline(never)]
+    fn try_fold_branching_or_cop0_idle(
+        &mut self,
+        pc_0: u64,
+        back_bytes: u64,
+        remaining_budget: u64,
+        rsp_active: bool,
+    ) -> Result<u64, Fault> {
+        let is_cartridge = self.cartridge.is_some();
+        let delay_pc = pc_0.wrapping_add(back_bytes);
+        let branch_pc = delay_pc.wrapping_sub(4);
+
+        // 1. Cartridge `MFC0 COUNT` polling loop (`<= 8` words, `!rsp_active`).
+        if !rsp_active && is_cartridge && back_bytes <= MAX_STRAIGHT_BACK_BYTES {
+            let len = (back_bytes as usize >> 2) + 1;
+            if remaining_budget >= len as u64 {
+                if let Some(sys) = &self.system {
+                    let mut words = [0u32; MAX_LOOP_LEN];
+                    let mut ok = true;
+                    let mut has_count = false;
+                    for i in 0..len {
+                        let Some(w) = self.read_ram_word_readonly(pc_0.wrapping_add(4 * i as u64))
+                        else {
+                            ok = false;
+                            break;
+                        };
+                        if is_mfc0_count(w) {
+                            has_count = true;
+                        }
+                        words[i] = w;
+                    }
+                    if ok && has_count && is_loop_branch_to(words[len - 2], delay_pc, pc_0) {
+                        if let Some(poll) = detect_count_poll(&words[..len], &self.cpu.gpr, sys.count)
+                        {
+                            let reads = Reads::default();
+                            let safe_steps =
+                                self.compute_idle_safe_steps(remaining_budget, len as u64, &reads);
+                            let iters = (safe_steps / len as u64).min(poll.max_iters);
+                            if iters > 0 {
+                                let folded = iters * (len as u64);
+                                let c_last = sys.count.wrapping_add(
+                                    ((iters - 1) * (len as u64) + poll.cnt_idx as u64) as u32,
+                                );
+                                self.cpu.gpr[poll.cnt_reg] = sext32(u64::from(c_last));
+                                if let Some((diff_reg, base_u32)) = poll.sub_diff {
+                                    self.cpu.gpr[diff_reg] =
+                                        sext32(u64::from(c_last.wrapping_sub(base_u32)));
+                                }
+                                self.cpu.gpr[poll.cmp_reg] = poll.cmp_val;
+                                self.commit_idle_clocks(folded);
+                                return Ok(folded);
+                            }
+                            return Ok(0);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Forward-branching pure fixed-point polling loop (and/or balanced `MTC0 STATUS`).
+        let mut path = [PathStep::default(); MAX_PATH_STEPS];
+        let mut path_len = 0usize;
+        let mut reads = Reads::default();
+        let init_status = self.system.as_ref().map_or(0, |s| s.status);
+        let init_cause = self.system.as_ref().map_or(0, |s| s.cause);
+        let mut sim_status = init_status;
+        let mut touched_status = false;
+
+        let ok = {
+            let mut gpr = GprOverlay::new(&self.cpu.gpr);
+            let mut cur = pc_0;
+            let mut closed = false;
+            loop {
+                if path_len >= MAX_PATH_STEPS || cur.wrapping_sub(pc_0) > back_bytes {
+                    break;
+                }
+                let Some(word) = self.read_ram_word_readonly(cur) else {
+                    break;
+                };
+                let d_pc = cur.wrapping_add(4);
+                let is_closing = cur == branch_pc;
+                let branch_dest = if is_closing {
+                    if !is_loop_branch_to(word, delay_pc, pc_0) {
+                        break;
+                    }
+                    let rs = ((word >> 21) & 31) as usize;
+                    let rt = ((word >> 16) & 31) as usize;
+                    if !eval_branch(word, gpr.get(rs), gpr.get(rt)) {
+                        break;
+                    }
+                    Some((pc_0, false))
+                } else if let Some((target, likely)) = decode_internal_branch(word, d_pc) {
+                    let cur_off = cur.wrapping_sub(pc_0);
+                    let tgt_off = target.wrapping_sub(pc_0);
+                    if tgt_off <= cur_off || tgt_off > back_bytes - 4 {
+                        break;
+                    }
+                    let rs = ((word >> 21) & 31) as usize;
+                    let rt = ((word >> 16) & 31) as usize;
+                    let taken = eval_branch(word, gpr.get(rs), gpr.get(rt));
+                    if taken {
+                        Some((target, false))
+                    } else {
+                        Some((cur.wrapping_add(8), likely))
+                    }
+                } else {
+                    None
+                };
+
+                if let Some((next_cur, annul_delay)) = branch_dest {
+                    if annul_delay {
+                        path[path_len] = PathStep {
+                            word,
+                            is_branch: true,
+                            post_pc: next_cur,
+                            post_next_pc: next_cur.wrapping_add(4),
+                            post_delay: false,
+                        };
+                        path_len += 1;
+                    } else {
+                        if path_len + 2 > MAX_PATH_STEPS {
+                            break;
+                        }
+                        let Some(d_word) = self.read_ram_word_readonly(d_pc) else {
+                            break;
+                        };
+                        path[path_len] = PathStep {
+                            word,
+                            is_branch: true,
+                            post_pc: d_pc,
+                            post_next_pc: next_cur,
+                            post_delay: true,
+                        };
+                        path_len += 1;
+                        if !self.dry_exec_pure_or_status(
+                            d_word,
+                            is_cartridge,
+                            &mut gpr,
+                            &mut reads,
+                            init_status,
+                            init_cause,
+                            &mut sim_status,
+                            &mut touched_status,
+                        ) {
+                            break;
+                        }
+                        path[path_len] = PathStep {
+                            word: d_word,
+                            is_branch: false,
+                            post_pc: next_cur,
+                            post_next_pc: next_cur.wrapping_add(4),
+                            post_delay: false,
+                        };
+                        path_len += 1;
+                    }
+                    if is_closing {
+                        closed = true;
+                        break;
+                    }
+                    cur = next_cur;
+                    continue;
+                }
+                if !self.dry_exec_pure_or_status(
+                    word,
+                    is_cartridge,
+                    &mut gpr,
+                    &mut reads,
+                    init_status,
+                    init_cause,
+                    &mut sim_status,
+                    &mut touched_status,
+                ) {
+                    break;
+                }
+                path[path_len] = PathStep {
+                    word,
+                    is_branch: false,
+                    post_pc: d_pc,
+                    post_next_pc: d_pc.wrapping_add(4),
+                    post_delay: false,
+                };
+                path_len += 1;
+                cur = d_pc;
+            }
+            closed && path_len >= 2 && gpr.is_unchanged() && sim_status == init_status
+        };
+        if !ok {
+            return Ok(0);
+        }
+        if rsp_active && (reads.sp_pc || touched_status) {
+            return Ok(0);
+        }
+        let need = if rsp_active { 1 } else { path_len as u64 };
+        let safe_steps = self.compute_idle_safe_steps(remaining_budget, need, &reads);
+        if safe_steps < need {
+            return Ok(0);
+        }
+        let (folded, rsp_fault) = if rsp_active {
+            let batch = self.run_quiet_rsp(safe_steps, reads.sp_mem);
+            if batch.ticks == 0 && batch.fault.is_none() {
+                return Ok(0);
+            }
+            (batch.ticks, batch.fault)
+        } else {
+            let iters = safe_steps / (path_len as u64);
+            if iters == 0 {
+                return Ok(0);
+            }
+            (iters * (path_len as u64), None)
+        };
+        self.commit_idle_clocks(folded);
+        if rsp_active {
+            let at = (folded % path_len as u64) as usize;
+            self.run_path_span(&path[..path_len], 0, at);
+            if let Some(rf) = rsp_fault {
+                let pc = self.cpu.pc;
+                self.run_path_span(&path[..path_len], at, at + 1);
+                return Err(self.finish_rsp_fault_step(pc, rf));
+            }
+        }
+        Ok(folded)
+    }
+
+    #[inline(never)]
+    fn compute_idle_safe_steps(&self, remaining_budget: u64, need: u64, reads: &Reads) -> u64 {
+        let mut safe_steps = remaining_budget;
+        if safe_steps < need {
+            return 0;
+        }
+        if let Some(cart) = &self.cartridge {
+            if cart.state.remaining > 0 {
+                safe_steps = safe_steps.min(u64::from(cart.state.remaining - 1));
+            }
+            if cart.flash.busy_steps > 0 {
+                safe_steps = safe_steps.min(u64::from(cart.flash.busy_steps - 1));
+            }
+            if let Some(n) = cart.state.dp_steps_to_irq() {
+                safe_steps = safe_steps.min(u64::from(n - 1));
+            }
+            if cart.audio.state.is_clocking() {
+                let ai_hazard = cart.rdp_queue.active
+                    && cart
+                        .audio
+                        .state
+                        .dma_dram_range()
+                        .is_some_and(|(a, l)| cart.rdp_queue.overlaps(a, l));
+                let rem = if reads.ai || ai_hazard {
+                    u64::from(cart.audio.state.steps_to_next_sample())
+                } else {
+                    cart.audio.state.steps_to_fifo_empty()
+                };
+                if rem <= 1 {
+                    return 0;
+                }
+                safe_steps = safe_steps.min(rem - 1);
+            }
+            if safe_steps < need {
+                return 0;
+            }
+        }
+        if let Some(sys) = &self.system {
+            let diff = sys.compare.wrapping_sub(sys.count) as u64;
+            let ticks_to_match = if diff == 0 { 1u64 << 32 } else { diff };
+            let steps_to_match = if self.cartridge.is_some() {
+                ticks_to_match
+            } else {
+                ticks_to_match * 2 - (self.cpu.steps & 1)
+            };
+            safe_steps = safe_steps.min(steps_to_match - 1);
+            if safe_steps < need {
+                return 0;
+            }
+        }
+        if let Some(si) = &self.serial {
+            let rem = si.remaining();
+            if rem > 0 {
+                safe_steps = safe_steps.min((rem - 1) as u64);
+                if safe_steps < need {
+                    return 0;
+                }
+            }
+        }
+        if let Some(v) = &self.video {
+            let s = &v.state;
+            if s.v_sync != 0 {
+                let line_steps = s.line_steps();
+                if s.v_current % 2 != 0 || s.v_current > s.v_sync || s.phase >= line_steps {
+                    return 0;
+                }
+                let line_steps_u64 = line_steps as u64;
+                let total_lines = (s.v_sync as u64 / 2) + 1;
+                let cur_idx = (s.v_current as u64) / 2;
+                let lines_to = |tgt: u32| -> u64 {
+                    let tgt_idx = (tgt as u64) / 2;
+                    if tgt_idx > cur_idx {
+                        tgt_idx - cur_idx
+                    } else {
+                        total_lines - cur_idx + tgt_idx
+                    }
+                };
+                let min_lines = if reads.v_current {
+                    Some(1u64)
+                } else {
+                    let mut m: Option<u64> = None;
+                    let mut consider = |d: u64| {
+                        m = Some(match m {
+                            Some(cur) => cur.min(d),
+                            None => d,
+                        });
+                    };
+                    let (intr, frame) = v.event_lines();
+                    if let Some(line) = intr {
+                        consider(lines_to(line));
+                    }
+                    if let Some(line) = frame {
+                        consider(lines_to(line));
+                    }
+                    m
+                };
+                if let Some(d) = min_lines {
+                    let steps_to_event =
+                        (line_steps_u64 - s.phase as u64) + (d - 1) * line_steps_u64;
+                    safe_steps = safe_steps.min(steps_to_event - 1);
+                    if safe_steps < need {
+                        return 0;
+                    }
+                }
+            }
+        }
+        safe_steps
+    }
+
+    #[inline(never)]
+    fn commit_idle_clocks(&mut self, folded: u64) {
+        let prev_steps = self.cpu.steps;
+        self.cpu.steps = prev_steps.wrapping_add(folded);
+        if let Some(sys) = &mut self.system {
+            let count_inc = if self.cartridge.is_some() {
+                folded
+            } else {
+                (folded + (prev_steps & 1)) / 2
+            };
+            sys.count = sys.count.wrapping_add(count_inc as u32);
+        }
+        if let Some(cart) = &mut self.cartridge {
+            if cart.state.remaining > 0 {
+                cart.state.remaining -= folded as u32;
+            }
+            if cart.flash.busy_steps > 0 {
+                cart.flash.busy_steps -= folded as u32;
+            }
+            cart.state.dp_advance(folded as u32);
+            if cart.audio.state.is_clocking() {
+                let mut dummy_mi = 0u32;
+                let irq = cart.audio.advance(folded, &self.ram, &mut dummy_mi);
+                debug_assert!(!irq && dummy_mi == 0);
+            }
+        }
+        if let Some(si) = &mut self.serial {
+            if si.remaining() > 0 {
+                si.advance_idle(folded as u32);
+            }
+        }
+        if let Some(v) = &mut self.video {
+            let s = &mut v.state;
+            if s.v_sync != 0 {
+                let line_steps = s.line_steps() as u64;
+                let total_lines = (s.v_sync as u64 / 2) + 1;
+                let total_phase = s.phase as u64 + folded;
+                if total_phase < line_steps {
+                    s.phase = total_phase as u32;
+                } else {
+                    let lines_crossed = total_phase / line_steps;
+                    s.phase = (total_phase % line_steps) as u32;
+                    let new_idx =
+                        ((s.v_current as u64 / 2) + (lines_crossed % total_lines)) % total_lines;
+                    s.v_current = (new_idx * 2) as u32;
+                }
+            }
+        }
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn dry_exec_pure_or_status(
+        &self,
+        word: u32,
+        is_cartridge: bool,
+        gpr: &mut GprOverlay<'_>,
+        reads: &mut Reads,
+        init_status: u32,
+        init_cause: u32,
+        sim_status: &mut u32,
+        touched_status: &mut bool,
+    ) -> bool {
+        if (word >> 26) == 16 {
+            if self.system.is_none() {
+                return false;
+            }
+            let rt = ((word >> 16) & 31) as usize;
+            if (word & 0x03E0_FFFF) == (cop0::STATUS << 11) {
+                gpr.set(rt, sext32(u64::from(*sim_status)));
+                return true;
+            }
+            if is_mtc0_status(word) {
+                let v = gpr.get(rt) as u32;
+                if (v & (cop0::KSU | cop0::RE)) != 0 {
+                    return false;
+                }
+                let ns = v & cop0::STATUS_WRITABLE;
+                if ((ns ^ init_status) & (cop0::CU1 | cop0::FR)) != 0
+                    || ns == cop0::STATUS_RESET
+                    || ((ns & (cop0::IE | cop0::EXL | cop0::ERL)) == cop0::IE
+                        && (init_cause & ns & 0xFF00) != 0)
+                {
+                    return false;
+                }
+                *sim_status = ns;
+                *touched_status = true;
+                return true;
+            }
+            return false;
+        }
+        if !is_pure_body_op(word, is_cartridge) {
+            return false;
+        }
+        self.dry_exec_pure(word, gpr, reads)
+    }
+
+    #[inline(never)]
+    fn run_path_span(&mut self, path: &[PathStep], from: usize, to: usize) {
+        if from == to {
+            return;
+        }
+        let mut writes = [(0usize, 0u64); MAX_PATH_STEPS];
+        let count = {
+            let mut gpr = GprOverlay::new(&self.cpu.gpr);
+            let mut reads = Reads::default();
+            for step in &path[from..to] {
+                if !step.is_branch {
+                    let ok = self.dry_exec_pure(step.word, &mut gpr, &mut reads);
+                    debug_assert!(ok, "verified path step failed");
+                }
+            }
+            writes[..gpr.count].copy_from_slice(&gpr.writes[..gpr.count]);
+            gpr.count
+        };
+        for &(r, v) in &writes[..count] {
+            self.cpu.gpr[r] = v;
+        }
+        let last = path[to - 1];
+        self.cpu.pc = last.post_pc;
+        self.cpu.next_pc = last.post_next_pc;
+        if let Some(sys) = &mut self.system {
+            sys.delay = last.post_delay;
+        }
     }
 
     /// Move the CPU from position `from` to position `to` (`from <= to <= len`)
@@ -1499,6 +1962,13 @@ impl Machine {
                     _ => unreachable!(),
                 };
                 (rt, v)
+            }
+            16 => {
+                // MFC0 rt, STATUS (pre-screened by is_pure_body_op)
+                let Some(sys) = &self.system else {
+                    return false;
+                };
+                (rt, sext32(u64::from(sys.status)))
             }
             47 => {
                 return self.cartridge.is_some();

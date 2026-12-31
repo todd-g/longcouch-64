@@ -1476,3 +1476,136 @@ fn libultra_cache_and_compare_counter_loops_fold_bit_exact() {
         );
     }
 }
+
+#[test]
+fn branching_polling_mfc0_count_and_status_loops_fold_bit_exact() {
+    use longcouch_64::cartridge;
+
+    let sltu_op = |rd: u32, rs: u32, rt: u32| -> u32 { (rs << 21) | (rt << 16) | (rd << 11) | 43 };
+    let lbu_op = |rt: u32, off: i16, rs: u32| -> u32 {
+        (36 << 26) | (rs << 21) | (rt << 16) | (off as u16 as u32)
+    };
+    let make_cart = |body: &[u32]| -> Vec<u8> {
+        let mut c = vec![
+            lui(T0, 0xA440),
+            ori(T1, ZERO, 0x0302),
+            sw(T1, 0x00, T0),
+            lui(T1, 0x0010),
+            sw(T1, 0x04, T0),
+            ori(T1, ZERO, 320),
+            sw(T1, 0x08, T0),
+            ori(T1, ZERO, 0x0200),
+            sw(T1, 0x0C, T0),
+            ori(T1, ZERO, 0x020D),
+            sw(T1, 0x18, T0),
+            ori(T1, ZERO, 120),
+            sw(T1, 0x1C, T0),
+            ori(T1, ZERO, 320),
+            sw(T1, 0x24, T0),
+            ori(T1, ZERO, 0x01E0),
+            sw(T1, 0x28, T0),
+            ori(T1, ZERO, 0x0400),
+            sw(T1, 0x30, T0),
+            sw(T1, 0x34, T0),
+        ];
+        c.extend_from_slice(body);
+        c.extend([addiu(S7, S7, 1), beq(ZERO, ZERO, -1), 0]);
+        let mut rom = vec![0u8; 0x1000 + (1 << 20)];
+        rom[..4].copy_from_slice(&0x8037_1240u32.to_be_bytes());
+        rom[8..12].copy_from_slice(&0x8000_1000u32.to_be_bytes());
+        for (i, w) in c.iter().enumerate() {
+            rom[0x1000 + i * 4..0x1000 + i * 4 + 4].copy_from_slice(&w.to_be_bytes());
+        }
+        rom
+    };
+
+    // 1. Multi-flag forward-branching polling loop (16 words, 12 dynamic steps skipping 2 JALs).
+    let branching_poll = [
+        lui(S0, 0x8002),
+        sw(ZERO, 0, S0),
+        ori(S1, ZERO, 1),
+        sw(S1, 4, S0),
+        // Loop start (16 words -> back_bytes = 60):
+        lw(A0, 0, S0),
+        beq(A0, ZERO, 3), // taken -> skips JAL
+        NOP,
+        jal(0x8000_1000),
+        NOP,
+        lbu_op(V0, 7, S0), // reads 1
+        bne(V0, ZERO, 3),  // taken -> skips JAL
+        NOP,
+        jal(0x8000_1000),
+        NOP,
+        lw(V0, 0, S0),
+        beq(V0, ZERO, -12),
+        NOP,
+    ];
+
+    // 2. Cartridge `osGetCount()` delta poll: `while ((COUNT - start) < 4000) {}`
+    let count_delta_poll = [
+        ori(S2, ZERO, 4000),
+        mfc0(S1, COUNT),
+        mfc0(T0, COUNT),
+        subu(T1, T0, S1),
+        sltu_op(AT, T1, S2),
+        bne(AT, ZERO, -4),
+        NOP,
+    ];
+
+    // 3. Cartridge `MFC0 COUNT` crossing 0x7FFF_FFFF -> 0x8000_0000 sign half-interval!
+    let count_half_wrap = [
+        lui(T0, 0x7FFF),
+        ori(T0, T0, 0xFC00),
+        mtc0(T0, COUNT),
+        ori(S2, ZERO, 3000),
+        mfc0(S1, COUNT),
+        mfc0(T0, COUNT),
+        subu(T1, T0, S1),
+        sltu_op(AT, T1, S2),
+        bne(AT, ZERO, -4),
+        NOP,
+    ];
+
+    // 4. Balanced `osSetIntMask()` (`MFC0 STATUS` -> mask -> `MTC0 STATUS` -> restore) poll.
+    let status_balanced_poll = [
+        lui(T0, 0x2400),
+        ori(T0, T0, 0xFF01),
+        mtc0(T0, STATUS),
+        lui(S0, 0x8002),
+        sw(ZERO, 0, S0),
+        // Loop: save STATUS, mask IE, load flag, restore STATUS, branch back
+        mfc0(T1, STATUS),
+        addiu(T2, ZERO, -2), // 0xFFFF_FFFE
+        and(T2, T1, T2),
+        mtc0(T2, STATUS),
+        lw(T3, 0, S0),
+        mtc0(T1, STATUS),
+        beq(T3, ZERO, -7),
+        NOP,
+    ];
+
+    for (name, prog, expect_exit) in [
+        ("branching_poll", &branching_poll[..], false),
+        ("count_delta_poll", &count_delta_poll[..], true),
+        ("count_half_wrap", &count_half_wrap[..], true),
+        ("status_balanced_poll", &status_balanced_poll[..], false),
+    ] {
+        let rom = make_cart(prog);
+        let mut fast = cartridge::load(&rom, 4).unwrap();
+        let mut slow = cartridge::load(&rom, 4).unwrap();
+        for f in 0..3 {
+            let rf = fast.step_frame_fast(Pad::default(), 200_000).unwrap();
+            let rs = slow.step_frame(Pad::default(), 200_000).unwrap();
+            assert_eq!(rf, rs, "{name} frame {f} steps");
+            assert_identical(&slow, &fast, &format!("{name} frame {f}"));
+        }
+        if expect_exit {
+            assert_eq!(fast.cpu().gpr[S7 as usize], 1, "{name} did not exit loop");
+        }
+        assert!(
+            fast.frame_profile().idle_steps > 500,
+            "{name} expected idle folding, got {}",
+            fast.frame_profile().idle_steps
+        );
+    }
+}

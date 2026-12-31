@@ -852,7 +852,11 @@ fn ram_burst_store_slow(ctx_ptr: *mut BurstSlowCtx, p: usize, val: u64, size_tag
             && (ctx.rdp_z_len == 0 || pp >= ctx.rdp_z_lo + ctx.rdp_z_len || ctx.rdp_z_lo >= pp + 4096)
         {
             unsafe {
-                *ctx.safe_map.add(pg) = 1;
+                core::ptr::write_bytes(
+                    ctx.safe_map.add(pg * vr4300_jit::SAFE_MAP_SUBS_PER_PAGE),
+                    1,
+                    vr4300_jit::SAFE_MAP_SUBS_PER_PAGE,
+                );
             }
         }
     } else {
@@ -2050,8 +2054,10 @@ impl Machine {
                         }
                     }
                 }
-                let kuseg = self.cartridge.is_some()
-                    && self.cpu.pc.wrapping_sub(0xFFFF_FFFF_8000_0000) >= 0x4000_0000;
+                let kuseg = self.cartridge.as_deref().is_some_and(|c| {
+                    c.tlb.has_active_mappings()
+                        || self.cpu.pc.wrapping_sub(0xFFFF_FFFF_8000_0000) >= 0x4000_0000
+                });
                 let rdp_active = self.rdp_guard_active;
                 let (done, prev_pc) = if rsp_mode == 0 {
                     match (rdp_active, kuseg) {
@@ -2459,7 +2465,7 @@ impl Machine {
     }
 
     /// Runtime helper imported by compiled VR4300 JIT modules (`e.s`): slow-path RAM store
-    /// when `safe_store_map[phys >> 12] == 0`. Returns `0` = committed, `1` = hazard BEFORE store
+    /// when `safe_store_map[phys >> SAFE_MAP_SHIFT] == 0`. Returns `0` = committed, `1` = hazard BEFORE store
     /// (side-exit), `2` = committed to a compiled code page (exit cleanly at next PC).
     pub(crate) fn cpu_jit_store_slow(&mut self, phys: u32, bytes: u32, val: u64) -> i32 {
         let p = phys as usize;
@@ -2491,52 +2497,67 @@ impl Machine {
         let words = if bytes == 8 { 2 } else { 1 };
         let jit_watched = self.dirty.is_jit_watched(pg);
         let (not_code_clean, hit_jit) = self.dirty.mark_store_if_not_code(p, words);
-        if not_code_clean {
-            if hit_jit {
-                return 2;
+        if hit_jit {
+            if !not_code_clean {
+                let wlen = self.ram.len() >> 2;
+                let wmask = wlen - 1;
+                let ram4 = unsafe {
+                    core::slice::from_raw_parts(self.ram.as_ptr() as *const [u8; 4], wlen)
+                };
+                let (ic_p2s, _, _, ic_pages, _, _, _) = self.icache.split_mut();
+                pages::ICache::sync_store(ic_p2s, ic_pages, p, words, ram4, wmask);
             }
-            let mut safe_dirty = !jit_watched;
-            if safe_dirty {
-                if let Some(cart) = self.cartridge.as_deref() {
-                    if let Some((a, l)) = cart.audio.state.dma_dram_range() {
-                        let lo = a & !7;
-                        let hi = (a + l + 7) & !7;
-                        let ai_pg_lo = lo >> 12;
-                        let ai_pg_hi = (hi - 1) >> 12;
-                        if pg >= ai_pg_lo && pg <= ai_pg_hi {
-                            safe_dirty = false;
-                        }
+            return 2;
+        }
+        // Safe to clear `code_clean` from Wasm JIT (never inside `ram_burst`), eliminating
+        // repeated host calls when decompressing/writing into former ICache pages or mixed
+        // `.text+.data` pages; any future `ram_burst` fetch on `pg` refills from live RAM.
+        if !not_code_clean {
+            self.dirty.clear_code_clean(pg);
+            self.dirty.bump_code_epoch();
+        }
+        let mut hazard_free = true;
+        if let Some(cart) = self.cartridge.as_deref() {
+            if let Some((a, l)) = cart.audio.state.dma_dram_range() {
+                let lo = a & !7;
+                let hi = (a + l + 7) & !7;
+                let ai_pg_lo = lo >> 12;
+                let ai_pg_hi = (hi - 1) >> 12;
+                if pg >= ai_pg_lo && pg <= ai_pg_hi {
+                    hazard_free = false;
+                }
+            }
+            if hazard_free && self.rdp_guard_active {
+                let q = &cart.rdp_queue;
+                let pp = pg << 12;
+                if (pp < q.guard_c_lo + q.guard_c_len && q.guard_c_lo < pp + 4096)
+                    || (q.guard_z_len != 0
+                        && pp < q.guard_z_lo + q.guard_z_len
+                        && q.guard_z_lo < pp + 4096)
+                {
+                    hazard_free = false;
+                }
+            }
+        }
+        if hazard_free && pg < vr4300_jit::SAFE_MAP_PAGES {
+            let base_sub = pg * vr4300_jit::SAFE_MAP_SUBS_PER_PAGE;
+            if !jit_watched {
+                self.cpu_jit.safe_store_map[base_sub..base_sub + vr4300_jit::SAFE_MAP_SUBS_PER_PAGE]
+                    .fill(1);
+            } else if let Some(&mask) = self.cpu_jit.watched_phys_mask(pg) {
+                let words_per_sub = 16 / vr4300_jit::SAFE_MAP_SUBS_PER_PAGE;
+                for sub in 0..vr4300_jit::SAFE_MAP_SUBS_PER_PAGE {
+                    let mut bits = 0u64;
+                    for k in 0..words_per_sub {
+                        bits |= mask[sub * words_per_sub + k];
                     }
-                    if safe_dirty && self.rdp_guard_active {
-                        let q = &cart.rdp_queue;
-                        let pp = pg << 12;
-                        if (pp < q.guard_c_lo + q.guard_c_len && q.guard_c_lo < pp + 4096)
-                            || (q.guard_z_len != 0
-                                && pp < q.guard_z_lo + q.guard_z_len
-                                && q.guard_z_lo < pp + 4096)
-                        {
-                            safe_dirty = false;
-                        }
+                    if bits == 0 {
+                        self.cpu_jit.safe_store_map[base_sub + sub] = 1;
                     }
                 }
             }
-            if safe_dirty && pg < vr4300_jit::SAFE_MAP_PAGES {
-                self.cpu_jit.safe_store_map[pg] = 1;
-            }
-            0
-        } else {
-            let wlen = self.ram.len() >> 2;
-            let wmask = wlen - 1;
-            let ram4 =
-                unsafe { core::slice::from_raw_parts(self.ram.as_ptr() as *const [u8; 4], wlen) };
-            let (ic_p2s, _, _, ic_pages, _, _, _) = self.icache.split_mut();
-            pages::ICache::sync_store(ic_p2s, ic_pages, p, words, ram4, wmask);
-            if hit_jit {
-                2
-            } else {
-                0
-            }
         }
+        0
     }
 
     /// Runtime helper imported by compiled VR4300 JIT modules (`e.r`): refill RSP chunk budget
@@ -2548,6 +2569,7 @@ impl Machine {
             return cur_rem;
         }
         let cache = unsafe { &*cache_ptr };
+        self.cpu_jit.rsp_refills = self.cpu_jit.rsp_refills.saturating_add(1);
         let ran_cpu = self.cpu_jit.rsp_chunk_rem.saturating_sub(cur_rem);
         self.cpu_jit.rsp_total_done += ran_cpu;
         self.cpu_jit.rsp_debt += ran_cpu;
@@ -2795,13 +2817,13 @@ impl Machine {
             return 0;
         }
         self.par_frame.calls += jit_done;
-        // Self-tuning profitability guard: if after 512 entries average steps/entry is < 64
-        // (e.g. tight RSP microcode forcing frequent short bursts), detach cleanly so we incur
-        // 0.0% overhead on RSP-chopped workloads while keeping wins on medium/long-trip loops!
-        if self.cpu_jit.hits == 512 && self.cpu_jit.jit_steps < 512 * 64 {
+        // Self-tuning profitability guard: if after 512 entries this module averaged < 64
+        // steps/entry (e.g. RSP-chopped early boot/menu phase), detach into a deterministic
+        // frame-counted cooldown + re-profile cycle so later gameplay phases still compile!
+        if self.cpu_jit.check_profitability() {
             self.icache.clear_jit_traps(&mut self.cpu_jit.jit_traps, &self.ram);
             self.icache.invalidate_v2s();
-            self.cpu_jit.disable_for_session(&self.dirty);
+            self.cpu_jit.pause_for_cooldown(&self.dirty);
             self.cpu_jit_active = false;
             self.cpu_jit_collecting = false;
         }
@@ -2898,6 +2920,7 @@ impl Machine {
             .unwrap_or((0, 0));
         self.cpu_jit.sync_safe_store_map(
             self.dirty.safe_store_gen(),
+            self.ram.len(),
             rdp_c_lo,
             rdp_c_len,
             rdp_z_lo,
@@ -2942,6 +2965,10 @@ impl Machine {
             return (0, pc);
         }
 
+        let (cop0_cause, cop0_compare, cop0_count, cop0_epc) = self
+            .system
+            .as_ref()
+            .map_or((0, 0, 0, 0), |s| (s.cause, s.compare, s.count, s.epc as u32));
         let jit = &mut *self.cpu_jit;
         jit.ctx = vr4300_jit::CpuJitCtx {
             pc,
@@ -2960,6 +2987,11 @@ impl Machine {
             self_mod: 0,
             fpu_flags: 1 | (u32::from(fpu_fr) << 1),
             exit_reason: 7,
+            cop0_status: init_status,
+            cop0_cause,
+            cop0_compare,
+            cop0_count,
+            cop0_epc,
         };
         let ctx_ptr = (&mut jit.ctx as *mut vr4300_jit::CpuJitCtx) as usize as u32;
         let lut_ptr = jit.lut.as_ptr() as usize as u32;
@@ -3019,6 +3051,9 @@ impl Machine {
             self.cpu.lo = ctx.lo;
             self.cpu.pc = ctx.pc;
             self.cpu.next_pc = ctx.next_pc;
+            if let Some(sys) = self.system.as_mut() {
+                sys.status = ctx.cop0_status;
+            }
             self.commit_burst_clocks(u64::from(total_done), ctx.in_delay != 0);
         }
         (u64::from(total_done), ctx.prev_pc)
@@ -3336,10 +3371,10 @@ impl Machine {
                         };
                         if jit_done > 0 {
                             calls += jit_done;
-                            if self.cpu_jit.hits == 512 && self.cpu_jit.jit_steps < 512 * 64 {
+                            if self.cpu_jit.check_profitability() {
                                 self.icache.clear_jit_traps(&mut self.cpu_jit.jit_traps, &self.ram);
                                 self.icache.invalidate_v2s();
-                                self.cpu_jit.disable_for_session(&self.dirty);
+                                self.cpu_jit.pause_for_cooldown(&self.dirty);
                                 self.cpu_jit_active = false;
                                 self.cpu_jit_collecting = false;
                             }
@@ -3364,8 +3399,10 @@ impl Machine {
                     }
                 }
                 let rsp_active = self.cartridge.as_ref().is_some_and(|c| c.rsp.is_active());
-                let kuseg = self.cartridge.is_some()
-                    && self.cpu.pc.wrapping_sub(0xFFFF_FFFF_8000_0000) >= 0x4000_0000;
+                let kuseg = self.cartridge.as_deref().is_some_and(|c| {
+                    c.tlb.has_active_mappings()
+                        || self.cpu.pc.wrapping_sub(0xFFFF_FFFF_8000_0000) >= 0x4000_0000
+                });
                 let (done, prev_pc) = match (rsp_active, kuseg) {
                     (false, false) => self.run_ram_burst(max_burst, fold_idle, skip_idle_pc),
                     (true, false) => self.run_ram_burst_rsp(max_burst, fold_idle, skip_idle_pc)?,
@@ -3801,6 +3838,7 @@ impl Machine {
             });
         self.cpu_jit.sync_safe_store_map(
             dirty.safe_store_gen(),
+            ram_len,
             rdp_c_lo,
             rdp_c_len,
             rdp_z_lo,
@@ -3997,7 +4035,7 @@ impl Machine {
         macro_rules! commit_ram_st {
             ($p:expr, $size_tag:expr, $val:expr, $write_op:expr) => {{
                 let p = $p;
-                if unsafe { *safe_map_ptr.add(p >> 12) } != 0 {
+                if unsafe { *safe_map_ptr.add(p >> vr4300_jit::SAFE_MAP_SHIFT) } != 0 {
                     $write_op;
                 } else if !ram_burst_store_slow(slow_ctx, p, $val, $size_tag) {
                     break;
@@ -4073,7 +4111,11 @@ impl Machine {
                         if refilled {
                             if pg < vr4300_jit::SAFE_MAP_PAGES {
                                 unsafe {
-                                    *safe_map_ptr.add(pg) = 0;
+                                    core::ptr::write_bytes(
+                                        safe_map_ptr.add(pg * vr4300_jit::SAFE_MAP_SUBS_PER_PAGE),
+                                        0,
+                                        vr4300_jit::SAFE_MAP_SUBS_PER_PAGE,
+                                    );
                                 }
                             }
                             if TLB {
@@ -4455,9 +4497,6 @@ impl Machine {
                         if a != 0 {
                             gpr[a] = sext32(v);
                         }
-                        if b == 9 {
-                            last_store_done = done + 1;
-                        }
                     } else {
                         let r = ram_burst_cop0_mut(slow_ctx, gpr[a], b, c, done, in_delay, TLB);
                         if r == 0 {
@@ -4467,7 +4506,9 @@ impl Machine {
                             delay = r;
                             next = r.wrapping_add(4);
                         }
-                        last_store_done = done + 1;
+                        if !(c == 1 && b == 12) {
+                            last_store_done = done + 1;
+                        }
                     }
                 }
                 77 => {
@@ -4494,7 +4535,7 @@ impl Machine {
                     let p = resolve_ram!(addr & !3, 3, 4, true, st_vpage, st_ppage);
                     let m = u32::from_be_bytes(unsafe { *(ram_ptr.add(p) as *const [u8; 4]) });
                     let v = swl(gpr[a], m, addr as u32 & 3);
-                    if unsafe { *safe_map_ptr.add(p >> 12) } != 0 {
+                    if unsafe { *safe_map_ptr.add(p >> vr4300_jit::SAFE_MAP_SHIFT) } != 0 {
                         unsafe { *(ram_ptr.add(p) as *mut [u8; 4]) = v.to_be_bytes() };
                     } else if !ram_burst_store_slow(slow_ctx, p, u64::from(v), 2) {
                         break;
@@ -4507,7 +4548,7 @@ impl Machine {
                     let p = resolve_ram!(addr & !3, 3, 4, true, st_vpage, st_ppage);
                     let m = u32::from_be_bytes(unsafe { *(ram_ptr.add(p) as *const [u8; 4]) });
                     let v = swr(gpr[a], m, addr as u32 & 3);
-                    if unsafe { *safe_map_ptr.add(p >> 12) } != 0 {
+                    if unsafe { *safe_map_ptr.add(p >> vr4300_jit::SAFE_MAP_SHIFT) } != 0 {
                         unsafe { *(ram_ptr.add(p) as *mut [u8; 4]) = v.to_be_bytes() };
                     } else if !ram_burst_store_slow(slow_ctx, p, u64::from(v), 2) {
                         break;
@@ -4535,12 +4576,18 @@ impl Machine {
             }
             if was_delay && stop_on_back_branch && pc != skip_idle_pc {
                 let back = prev_pc.wrapping_sub(pc);
-                if back.wrapping_sub(4) <= idle::MAX_BACK_BYTES - 4 {
+                if back.wrapping_sub(4) <= idle::MAX_STRAIGHT_BACK_BYTES - 4 {
                     let loop_len = ((back >> 2) + 1) as u32;
                     if done < loop_len || last_store_done <= done - loop_len {
                         stop_outer = true;
                         break;
                     }
+                } else if back <= idle::MAX_BACK_BYTES
+                    && done >= 128
+                    && last_store_done <= done - 128
+                {
+                    stop_outer = true;
+                    break;
                 }
             }
         }

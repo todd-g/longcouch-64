@@ -105,26 +105,36 @@ impl JitLutBlock {
     }
 }
 
-/// Per-page safe-store byte table size (covers up to 8 MiB RDRAM = 2048 4 KiB pages).
+/// Per-page safe-store table coverage (up to 8 MiB RDRAM = 2048 4 KiB pages).
 pub const SAFE_MAP_PAGES: usize = 2048;
+/// Fine-grained 1 KiB sub-block shift (`1 << 10 = 1024` bytes = 256 MIPS instructions =
+/// 4 `u64` words of each page's 1024-bit compiled-code bitmap; 4 KiB table for 4 MiB RDRAM).
+pub const SAFE_MAP_SHIFT: usize = 10;
+/// Number of 1 KiB sub-blocks per 4 KiB page (`4`).
+pub const SAFE_MAP_SUBS_PER_PAGE: usize = 1 << (12 - SAFE_MAP_SHIFT);
+/// Total byte length of `safe_store_map` (`2048 * 4 = 8 KiB` covering 8 MiB RDRAM).
+pub const SAFE_MAP_LEN: usize = SAFE_MAP_PAGES * SAFE_MAP_SUBS_PER_PAGE;
 
 /// Profiling hash table size (distinct sampled PCs).
 const PROF_PC_TABLE_SIZE: usize = 4096;
 
 /// Number of frames to uniformly sample PCs before compiling the initial hot-loop module.
 const PROFILE_FRAMES: u32 = 6;
-/// Single-frame profiling window used for deterministic boot-escape re-profiling
+/// Single-frame profiling window used for deterministic phase-change re-profiling
 /// (extends automatically if the frame is quiet and collects fewer than 200 samples).
 const REPROFILE_FRAMES: u32 = 1;
-/// Maximum deterministic boot-escape re-profile attempts per session (bounds profiling
-/// overhead so late gameplay is never throttled by repeated unsuccessful re-profiles).
-const MAX_REPROFILE_ATTEMPTS: u32 = 1;
-/// Initial cooldown in frames between dead-module phase-change re-profiles.
+/// Maximum deterministic phase-change re-profile attempts per session (allows boot ->
+/// logo -> gameplay transitions while bounding compile churn).
+const MAX_REPROFILE_ATTEMPTS: u32 = 2;
+/// Initial cooldown in emulated frames between dead-module phase-change re-profiles.
 const INIT_REPROFILE_COOLDOWN: u32 = 24;
-/// Maximum backed-off cooldown in frames when re-profiling finds no better module.
-const MAX_REPROFILE_COOLDOWN: u32 = 180;
-/// Dead-module miss threshold over a 24-frame window (when active module has gone cold
-/// after a boot/overlay transition).
+/// Initial cooldown in emulated frames after detaching an unprofitable early-phase module.
+#[cfg(any(test, target_arch = "wasm32"))]
+const PAUSE_INIT_COOLDOWN: u32 = 180;
+/// Maximum backed-off cooldown in emulated frames when re-profiling finds no better module.
+const MAX_REPROFILE_COOLDOWN: u32 = 720;
+/// Cold-module miss threshold over a cooldown window (when active module has gone cold
+/// after a boot/decompression/overlay transition).
 const DEAD_REPROFILE_MISSES: u32 = 4_000;
 
 /// Shared context struct passed to compiled Wasm functions via linear memory.
@@ -148,6 +158,11 @@ pub struct CpuJitCtx {
     pub self_mod: u32,
     pub fpu_flags: u32,
     pub exit_reason: u32,
+    pub cop0_status: u32,
+    pub cop0_cause: u32,
+    pub cop0_compare: u32,
+    pub cop0_count: u32,
+    pub cop0_epc: u32,
 }
 
 impl Default for CpuJitCtx {
@@ -169,6 +184,11 @@ impl Default for CpuJitCtx {
             self_mod: 0,
             fpu_flags: 0,
             exit_reason: 0,
+            cop0_status: 0,
+            cop0_cause: 0,
+            cop0_compare: 0,
+            cop0_count: 0,
+            cop0_epc: 0,
         }
     }
 }
@@ -190,6 +210,11 @@ impl CpuJitCtx {
     pub const OFF_SELF_MOD: u32 = core::mem::offset_of!(Self, self_mod) as u32;
     pub const OFF_FPU_FLAGS: u32 = core::mem::offset_of!(Self, fpu_flags) as u32;
     pub const OFF_EXIT_REASON: u32 = core::mem::offset_of!(Self, exit_reason) as u32;
+    pub const OFF_COP0_STATUS: u32 = core::mem::offset_of!(Self, cop0_status) as u32;
+    pub const OFF_COP0_CAUSE: u32 = core::mem::offset_of!(Self, cop0_cause) as u32;
+    pub const OFF_COP0_COMPARE: u32 = core::mem::offset_of!(Self, cop0_compare) as u32;
+    pub const OFF_COP0_COUNT: u32 = core::mem::offset_of!(Self, cop0_count) as u32;
+    pub const OFF_COP0_EPC: u32 = core::mem::offset_of!(Self, cop0_epc) as u32;
 }
 
 /// One 4 KiB virtual code page referenced by the compiled hot-loop module.
@@ -232,16 +257,22 @@ fn compute_page_word_masks(page_count: usize, blocks: &[HotBlock]) -> Vec<[u64; 
     masks
 }
 
-/// Merge surviving unmodified blocks from `prev` into `plan` (up to `MAX_JIT_BLOCKS` /
-/// `MAX_JIT_PAGES`) so intermittent hot loops (e.g. decompression/audio) are preserved
+/// Merge surviving unmodified blocks from `prev` into `plan` (keeping a single-chunk
+/// plan within `CHUNK_BLOCKS` so merging never introduces multi-chunk trampoline overhead,
+/// and capping multi-chunk plans at `MAX_JIT_BLOCKS`) so intermittent hot loops are preserved
 /// across phase transitions.
 fn merge_surviving_plan(plan: &mut PendingPlan, prev: &PendingPlan) {
-    if plan.blocks.len() >= MAX_JIT_BLOCKS {
+    let cap = if plan.blocks.len() <= CHUNK_BLOCKS {
+        CHUNK_BLOCKS
+    } else {
+        MAX_JIT_BLOCKS
+    };
+    if plan.blocks.len() >= cap {
         return;
     }
     let mut added = false;
     for blk in &prev.blocks {
-        if plan.blocks.len() >= MAX_JIT_BLOCKS {
+        if plan.blocks.len() >= cap {
             break;
         }
         if plan.blocks.iter().any(|b| b.start_vpc == blk.start_vpc) {
@@ -297,11 +328,18 @@ pub struct Vr4300Jit {
     pub active_has_rdp_guard: bool,
     pub rdp_guard_seen: bool,
     pub active_pages: Vec<JitPageMeta>,
+    /// Merged 1024-bit compiled-instruction word masks per watched physical 4 KiB page.
+    /// Every 4 `u64` words cover one 1 KiB sub-block (`SAFE_MAP_SHIFT = 10`), so non-compiled
+    /// 1 KiB `.data` regions on mixed `.text+.data` pages stay on the fast inline store
+    /// path (`safe_store_map[phys >> 10] == 1`) with zero extra Wasm branches while any store
+    /// into a sub-block containing compiled instructions hits `oc_cpu_jit_store_slow`.
+    pub watched_phys_masks: Vec<(usize, [u64; 16])>,
     pub jit_traps: Vec<(usize, usize)>,
     pub jit_check_epoch: u32,
-    /// Per-page safe-store byte table (`1` = safe inline store: already dirty, not code_clean,
-    /// not in `active_pages`, not overlapping `rdp_guard`).
-    pub safe_store_map: Box<[u8; SAFE_MAP_PAGES]>,
+    /// Fine-grained 1 KiB safe-store byte table (`1` = safe inline store: page already
+    /// dirty, `!code_clean`, zero compiled instructions in this 1 KiB sub-block, and
+    /// no overlapping RDP/AI hazard).
+    pub safe_store_map: Box<[u8; SAFE_MAP_LEN]>,
     pub safe_map_key: (u32, usize, usize, usize, usize, usize, usize),
     /// Cached bitmask of active pages NOT overlapping active RDP_GUARD buffers.
     pub rdp_page_mask: u64,
@@ -320,6 +358,8 @@ pub struct Vr4300Jit {
     pub buf: Vec<u8>,
     pub hits: u32,
     pub misses: u32,
+    /// Per-module `oc_cpu_jit_rsp_refill` host boundary crossings (for profitability guard).
+    pub rsp_refills: u32,
     /// Per-burst `lookup_vpc` miss counter accumulated deterministically between frames.
     lookup_misses: Cell<u32>,
     /// Rolling-window counters for deterministic phase-change re-profiling.
@@ -332,6 +372,7 @@ pub struct Vr4300Jit {
     reprofile_attempts: u32,
     no_plan_cooldown: u32,
     no_plan_wait: u32,
+    pause_cooldown: u32,
     pub recompiles: u32,
     pub jit_steps: u64,
     pub active_blocks: u32,
@@ -362,9 +403,10 @@ impl Vr4300Jit {
             active_has_rdp_guard: false,
             rdp_guard_seen: false,
             active_pages: Vec::new(),
+            watched_phys_masks: Vec::new(),
             jit_traps: Vec::new(),
             jit_check_epoch: 0,
-            safe_store_map: Box::new([0u8; SAFE_MAP_PAGES]),
+            safe_store_map: Box::new([0u8; SAFE_MAP_LEN]),
             safe_map_key: (u32::MAX, usize::MAX, 0, usize::MAX, 0, usize::MAX, 0),
             rdp_page_mask: u64::MAX,
             rdp_mask_key: (usize::MAX, 0, 0, 0),
@@ -380,6 +422,7 @@ impl Vr4300Jit {
             buf: Vec::new(),
             hits: 0,
             misses: 0,
+            rsp_refills: 0,
             lookup_misses: Cell::new(0),
             win_misses: 0,
             win_hits_base: 0,
@@ -390,6 +433,7 @@ impl Vr4300Jit {
             reprofile_attempts: 0,
             no_plan_cooldown: 0,
             no_plan_wait: 0,
+            pause_cooldown: 0,
             recompiles: 0,
             jit_steps: 0,
             active_blocks: 0,
@@ -402,6 +446,7 @@ impl Vr4300Jit {
         self.fn_idx = 0;
         self.active_hash = 0;
         self.active_pages.clear();
+        self.watched_phys_masks.clear();
         self.pending_hash = 0;
         self.pending_plan = None;
         self.lut.lut.fill(0xFFFF_FFFFu64);
@@ -415,6 +460,7 @@ impl Vr4300Jit {
         self.rdp_mask_key = (usize::MAX, 0, 0, 0);
         self.hits = 0;
         self.misses = 0;
+        self.rsp_refills = 0;
         self.lookup_misses.set(0);
         self.win_misses = 0;
         self.win_hits_base = 0;
@@ -429,6 +475,7 @@ impl Vr4300Jit {
         self.last_plan = None;
         self.no_plan_wait = 0;
         self.no_plan_cooldown = 0;
+        self.pause_cooldown = 0;
         self.reprofile_cooldown = INIT_REPROFILE_COOLDOWN;
         self.reprofile_attempts = 0;
         self.detach_active(dirty);
@@ -448,14 +495,50 @@ impl Vr4300Jit {
         }
     }
 
-    /// Clear `last_plan` and stop profiling/execution (used by the profitability guard).
-    #[cfg(target_arch = "wasm32")]
-    pub(crate) fn disable_for_session(&mut self, dirty: &crate::pages::DirtyPages) {
+    /// Check the per-module profitability guard at 512 entries: returns `true` when this
+    /// module averaged `< 64` steps per weighted Wasm/host crossing (`hits + rsp_refills / 4`),
+    /// e.g. RSP-chopped early boot/menu loops. Resets `pause_cooldown` once profitable.
+    #[cfg(any(test, target_arch = "wasm32"))]
+    #[inline]
+    pub(crate) fn check_profitability(&mut self) -> bool {
+        if self.hits != 512 {
+            return false;
+        }
+        let cur_steps = self.jit_steps.saturating_sub(self.attach_steps_base);
+        let crossings = 512u64 + u64::from(self.rsp_refills >> 2);
+        if cur_steps < crossings * 64 {
+            true
+        } else {
+            self.pause_cooldown = 0;
+            false
+        }
+    }
+
+    /// Detach an unprofitable early-phase module and schedule a deterministic frame-counted
+    /// cooldown + re-profile cycle (never permanently disabling JIT for the session and never
+    /// consulting wall-clock time, per `LLP 0001#d2` and `LLP 0002#d1`).
+    #[cfg(any(test, target_arch = "wasm32"))]
+    pub(crate) fn pause_for_cooldown(&mut self, dirty: &crate::pages::DirtyPages) {
         self.last_plan = None;
-        self.no_plan_wait = 0;
-        self.no_plan_cooldown = 0;
         self.detach_active(dirty);
         self.collecting = false;
+        let next = if self.pause_cooldown == 0 {
+            PAUSE_INIT_COOLDOWN
+        } else {
+            self.pause_cooldown
+                .saturating_mul(2)
+                .min(MAX_REPROFILE_COOLDOWN)
+        };
+        self.pause_cooldown = next;
+        self.no_plan_wait = next;
+    }
+
+    /// Return the merged 1024-bit compiled-instruction word mask for watched physical page `pg`.
+    #[inline]
+    pub(crate) fn watched_phys_mask(&self, pg: usize) -> Option<&[u64; 16]> {
+        self.watched_phys_masks
+            .iter()
+            .find_map(|(p, m)| (*p == pg).then_some(m))
     }
 
     /// True if any active or pending JIT code page overlaps `changed_mask`.
@@ -549,6 +632,7 @@ impl Vr4300Jit {
     pub fn sync_safe_store_map(
         &mut self,
         safe_gen: u32,
+        ram_len: usize,
         c_lo: usize,
         c_len: usize,
         z_lo: usize,
@@ -581,14 +665,17 @@ impl Vr4300Jit {
             return;
         }
         if safe_gen != self.safe_map_key.0 {
-            self.safe_store_map.fill(0);
+            let active_subs = (ram_len >> SAFE_MAP_SHIFT).min(SAFE_MAP_LEN);
+            self.safe_store_map[..active_subs].fill(0);
         } else {
             // `safe_gen` is unchanged, so every `1` entry already satisfies
-            // `!code_clean && !jit_watched && dirty`; only clear pages overlapping
+            // `!code_clean && non_compiled_subblock && dirty`; only clear pages overlapping
             // the newly active RDP/AI hazard ranges.
             for (p0, p1) in [(c0, c1), (z0, z1), (a0, a1)] {
                 if p0 <= p1 {
-                    self.safe_store_map[p0..=p1].fill(0);
+                    let s0 = p0 * SAFE_MAP_SUBS_PER_PAGE;
+                    let s1 = (p1 + 1) * SAFE_MAP_SUBS_PER_PAGE;
+                    self.safe_store_map[s0..s1].fill(0);
                 }
             }
         }
@@ -710,11 +797,10 @@ impl Vr4300Jit {
                 return false;
             }
         }
-        // Deterministic boot-escape phase-change detection: if the initial compiled module
-        // has never done substantial work (`jit_steps < 50_000`) and goes completely cold
-        // (`win_hits == 0` with >= `DEAD_REPROFILE_MISSES` misses over a full cooldown window
-        // after boot), re-profile deterministically to capture post-boot gameplay loops
-        // without evicting proven profitable modules.
+        // Fast zero-hit boot escape: if the freshly attached module has NEVER been entered
+        // (`self.hits == 0`) after 4 emulated frames while accumulating >= 8,000 burst lookup
+        // misses (e.g. IPL3/boot stub finished and cold-boot decompression started), re-profile
+        // immediately instead of waiting 72 frames.
         if !self.collecting
             && self.pending_hash == 0
             && self.fn_idx != 0
@@ -722,8 +808,19 @@ impl Vr4300Jit {
         {
             self.frames_since_reprofile = self.frames_since_reprofile.saturating_add(1);
             if self.reprofile_attempts < MAX_REPROFILE_ATTEMPTS {
-                // Skip the first 48 frames after `rec=1` (intro/logo fade-in) before
-                // opening the 24-frame dead-module measurement window.
+                if self.hits == 0
+                    && self.frames_since_reprofile >= 4
+                    && self.win_misses >= 8_000
+                {
+                    self.win_misses = 0;
+                    self.win_hits_base = 0;
+                    self.win_steps_base = self.jit_steps;
+                    self.frames_since_reprofile = 0;
+                    self.reprofile_attempts = self.reprofile_attempts.saturating_add(1);
+                    self.reset_profiler_with(REPROFILE_FRAMES);
+                    return self.collecting;
+                }
+                // Allow a short settle window after initial compile before measuring deadness.
                 let wait = if self.recompiles == 1 && self.reprofile_cooldown == INIT_REPROFILE_COOLDOWN {
                     48
                 } else {
@@ -886,12 +983,17 @@ impl Vr4300Jit {
         let (blocks, vpc_to_target) = build_selected_blocks(ram, &plan);
         fill_lut(&vpc_to_target, &mut lut);
         let ensure_pgs: Vec<usize> = plan.pages.iter().map(|p| p.ppage >> 12).collect();
-        let watched_entries: Vec<(usize, [u64; 16])> = plan
-            .pages
-            .iter()
-            .zip(plan.page_word_masks.iter())
-            .map(|(p, &m)| (p.ppage >> 12, m))
-            .collect();
+        let mut watched_entries: Vec<(usize, [u64; 16])> = Vec::with_capacity(plan.pages.len());
+        for (p, &m) in plan.pages.iter().zip(plan.page_word_masks.iter()) {
+            let pg = p.ppage >> 12;
+            if let Some((_, existing)) = watched_entries.iter_mut().find(|(epg, _)| *epg == pg) {
+                for (dst, src) in existing.iter_mut().zip(m.iter()) {
+                    *dst |= *src;
+                }
+            } else {
+                watched_entries.push((pg, m));
+            }
+        }
         let mut traps: Vec<(usize, usize)> = Vec::new();
         for (&vpc, &target) in &vpc_to_target {
             if (target & 0x8000_0000) != 0 {
@@ -905,6 +1007,7 @@ impl Vr4300Jit {
         traps.dedup();
         icache.set_jit_traps(&ensure_pgs, traps, &mut self.jit_traps, ram, dirty);
         dirty.set_jit_watched(&watched_entries);
+        self.watched_phys_masks = watched_entries;
         let saved_hash = self.pending_hash;
         self.last_plan = Some((plan.clone(), saved_hash));
         self.lut.lut = lut;
@@ -925,6 +1028,7 @@ impl Vr4300Jit {
         self.tlb_mask_gen = 0;
         self.hits = 0;
         self.misses = 0;
+        self.rsp_refills = 0;
         self.lookup_misses.set(0);
         self.win_misses = 0;
         self.win_hits_base = 0;
@@ -1112,7 +1216,7 @@ fn is_block_idle_foldable(blk: &HotBlock) -> bool {
         return false;
     }
     let back = br_vpc.wrapping_add(4).wrapping_sub(tgt);
-    if back.wrapping_sub(4) > idle::MAX_BACK_BYTES - 4 {
+    if back.wrapping_sub(4) > idle::MAX_STRAIGHT_BACK_BYTES - 4 {
         return false;
     }
     if !matches!(br.tag, 62 | 63 | 66 | 68..=73) && !(br.tag == 74 && (br.c & 16) == 0) {
@@ -2518,7 +2622,8 @@ impl WasmBuf {
         self.local_set(L_T1); // k = addr & 3
     }
 
-    /// Fast per-page `safe_store_map[phys >> 12]` store commit (2 Wasm ops on hit!).
+    /// Fast 1 KiB sub-block `safe_store_map[phys >> 10]` store commit (2 Wasm ops on hit,
+    /// keeping non-compiled `.data` regions on mixed `.text+.data` pages inline at zero extra cost!).
     fn emit_commit_store(
         &mut self,
         bytes: u32,
@@ -2527,7 +2632,7 @@ impl WasmBuf {
     ) {
         self.local_get(L_SAFE_MAP);
         self.local_get(L_T0);
-        self.i32_const(12);
+        self.i32_const(SAFE_MAP_SHIFT as i32);
         self.op(0x76); // shr_u
         self.op(0x6A); // add
         self.i32_load8_u(0);
@@ -3797,6 +3902,98 @@ impl WasmBuf {
                 self.local_set(L_X1);
                 self.emit_commit_store(4, side_exit, self_mod_exit);
             }
+            76 if c == 0 && matches!(b, 9 | 11 | 12 | 13 | 14) => {
+                // Inline read-only MFC0 COUNT/COMPARE/STATUS/CAUSE/EPC (zero GPR flush / host call!).
+                if a != 0 {
+                    match b {
+                        9 => {
+                            self.local_get(L_CTX);
+                            self.i32_load(2, CpuJitCtx::OFF_COP0_COUNT);
+                            self.local_get(L_DONE);
+                            self.op(0x6A);
+                            if step_idx != 0 {
+                                self.i32_const(step_idx as i32);
+                                self.op(0x6A);
+                            }
+                            self.op(0xAC);
+                        }
+                        11 => {
+                            self.local_get(L_CTX);
+                            self.i32_load(2, CpuJitCtx::OFF_COP0_COMPARE);
+                            self.op(0xAC);
+                        }
+                        12 => {
+                            self.local_get(L_CTX);
+                            self.i32_load(2, CpuJitCtx::OFF_COP0_STATUS);
+                            self.op(0xAC);
+                        }
+                        13 => {
+                            self.local_get(L_CTX);
+                            self.i32_load(2, CpuJitCtx::OFF_COP0_CAUSE);
+                            self.op(0xAC);
+                        }
+                        14 => {
+                            self.local_get(L_CTX);
+                            self.i32_load(2, CpuJitCtx::OFF_COP0_EPC);
+                            self.op(0xAC);
+                        }
+                        _ => unreachable!(),
+                    }
+                    self.set_gpr(a);
+                }
+            }
+            76 if c == 1 && b == 12 => {
+                // Inline MTC0 STATUS (e.g. `osSetIntMask()` inside hot loops): side-exits on
+                // KSU/RE, CU1/FR toggle, STATUS_RESET, or newly-enabled pending interrupt.
+                self.get_gpr(a);
+                self.op(0xA7);
+                self.local_tee(L_T0);
+                self.i32_const((crate::cop0::KSU | crate::cop0::RE) as i32);
+                self.op(0x71);
+                self.if_();
+                side_exit.emit(self, 6);
+                self.end();
+
+                self.local_get(L_T0);
+                self.i32_const(crate::cop0::STATUS_WRITABLE as i32);
+                self.op(0x71);
+                self.local_tee(L_T0);
+
+                // ((ns ^ cop0_status) & (CU1 | FR)) != 0
+                self.local_get(L_CTX);
+                self.i32_load(2, CpuJitCtx::OFF_COP0_STATUS);
+                self.op(0x73);
+                self.i32_const((crate::cop0::CU1 | crate::cop0::FR) as i32);
+                self.op(0x71);
+                // || ns == STATUS_RESET
+                self.local_get(L_T0);
+                self.i32_const(crate::cop0::STATUS_RESET as i32);
+                self.op(0x46);
+                self.op(0x72);
+                // || (((ns & (IE | EXL | ERL)) == IE) && ((cop0_cause & ns & 0xFF00) != 0))
+                self.local_get(L_T0);
+                self.i32_const((crate::cop0::IE | crate::cop0::EXL | crate::cop0::ERL) as i32);
+                self.op(0x71);
+                self.i32_const(crate::cop0::IE as i32);
+                self.op(0x46);
+                self.local_get(L_CTX);
+                self.i32_load(2, CpuJitCtx::OFF_COP0_CAUSE);
+                self.local_get(L_T0);
+                self.op(0x71);
+                self.i32_const(0xFF00);
+                self.op(0x71);
+                self.i32_const(0);
+                self.op(0x47);
+                self.op(0x71);
+                self.op(0x72);
+                self.if_();
+                side_exit.emit(self, 6);
+                self.end();
+
+                self.local_get(L_CTX);
+                self.local_get(L_T0);
+                self.i32_store(2, CpuJitCtx::OFF_COP0_STATUS);
+            }
             32 | 76 => {
                 // Rare burst-safe ops via `oc_cpu_jit_misc`: sync pinned GPRs around call.
                 self.flush_pinned_written();
@@ -3844,7 +4041,7 @@ impl WasmBuf {
     ) {
         if is_taken_branch {
             let back = prev_pc.wrapping_sub(target_vpc);
-            if back.wrapping_sub(4) <= idle::MAX_BACK_BYTES - 4 {
+            if back.wrapping_sub(4) <= idle::MAX_STRAIGHT_BACK_BYTES - 4 {
                 let loop_len = ((back >> 2) + 1) as i32;
                 self.local_get(L_CTX);
                 self.i32_load(2, CpuJitCtx::OFF_STOP_ON_BACK);
@@ -9149,28 +9346,62 @@ mod tests {
     #[test]
     fn sync_safe_store_map_quantizes_pages_and_clears_hazards_surgically() {
         let mut jit = Vr4300Jit::new();
+        let ram_len = 4 << 20;
+        let sub = |pg: usize, s: usize| pg * SAFE_MAP_SUBS_PER_PAGE + s;
         // Initial sync with safe_gen=1, AI DMA on page 10 (0x0A000..0x0A100).
-        jit.sync_safe_store_map(1, 0, 0, 0, 0, 0x0A000, 0x100);
-        jit.safe_store_map[5] = 1;
-        jit.safe_store_map[11] = 1;
-        jit.safe_store_map[20] = 1;
+        jit.sync_safe_store_map(1, ram_len, 0, 0, 0, 0, 0x0A000, 0x100);
+        jit.safe_store_map[sub(5, 0)] = 1;
+        jit.safe_store_map[sub(11, 1)] = 1;
+        jit.safe_store_map[sub(20, 3)] = 1;
 
         // Advancing AI DMA by 4 bytes within page 10 must NOT clear safe_store_map.
-        jit.sync_safe_store_map(1, 0, 0, 0, 0, 0x0A004, 0xFC);
-        assert_eq!(jit.safe_store_map[5], 1);
-        assert_eq!(jit.safe_store_map[11], 1);
-        assert_eq!(jit.safe_store_map[20], 1);
+        jit.sync_safe_store_map(1, ram_len, 0, 0, 0, 0, 0x0A004, 0xFC);
+        assert_eq!(jit.safe_store_map[sub(5, 0)], 1);
+        assert_eq!(jit.safe_store_map[sub(11, 1)], 1);
+        assert_eq!(jit.safe_store_map[sub(20, 3)], 1);
 
-        // New RDP color buffer overlapping page 11 clears ONLY page 11 when safe_gen is unchanged.
-        jit.sync_safe_store_map(1, 0x0B000, 0x800, 0, 0, 0x0A004, 0xFC);
-        assert_eq!(jit.safe_store_map[5], 1);
-        assert_eq!(jit.safe_store_map[11], 0);
-        assert_eq!(jit.safe_store_map[20], 1);
+        // New RDP color buffer overlapping page 11 clears ONLY page 11's sub-blocks when safe_gen is unchanged.
+        jit.sync_safe_store_map(1, ram_len, 0x0B000, 0x800, 0, 0, 0x0A004, 0xFC);
+        assert_eq!(jit.safe_store_map[sub(5, 0)], 1);
+        assert_eq!(jit.safe_store_map[sub(11, 1)], 0);
+        assert_eq!(jit.safe_store_map[sub(20, 3)], 1);
 
-        // Bumping safe_gen wipes the entire map.
-        jit.sync_safe_store_map(2, 0x0B000, 0x800, 0, 0, 0x0A004, 0xFC);
-        assert_eq!(jit.safe_store_map[5], 0);
-        assert_eq!(jit.safe_store_map[20], 0);
+        // Bumping safe_gen wipes the active map range.
+        jit.sync_safe_store_map(2, ram_len, 0x0B000, 0x800, 0, 0, 0x0A004, 0xFC);
+        assert_eq!(jit.safe_store_map[sub(5, 0)], 0);
+        assert_eq!(jit.safe_store_map[sub(20, 3)], 0);
+    }
+
+    #[test]
+    fn pause_for_cooldown_recovers_deterministically_across_emulated_frames() {
+        let ram = vec![0u8; 4096];
+        let dirty = crate::pages::DirtyPages::new(ram.len());
+        let mut jit = Vr4300Jit::new();
+        jit.fn_idx = 7;
+        jit.hits = 512;
+        jit.jit_steps = 512 * 32; // < 64 steps/entry -> unprofitable early phase
+        assert!(jit.check_profitability());
+
+        jit.pause_for_cooldown(&dirty);
+        assert_eq!(jit.fn_idx, 0);
+        assert!(!jit.collecting);
+
+        // Stays paused for PAUSE_INIT_COOLDOWN - 1 emulated frames, then re-enables profiling.
+        for _ in 0..PAUSE_INIT_COOLDOWN - 1 {
+            assert!(!jit.on_frame_begin(&ram, true, false));
+        }
+        assert!(
+            jit.on_frame_begin(&ram, true, false),
+            "must deterministically resume profiling after emulated-frame cooldown"
+        );
+
+        // A profitable module (>= 64 steps/weighted crossing) resets pause_cooldown backoff.
+        jit.fn_idx = 9;
+        jit.attach_steps_base = 100_000;
+        jit.jit_steps = 100_000 + 512 * 128;
+        jit.hits = 512;
+        assert!(!jit.check_profitability());
+        assert_eq!(jit.pause_cooldown, 0);
     }
 
     #[test]

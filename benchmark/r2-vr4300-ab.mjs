@@ -1122,6 +1122,99 @@ function buildFpuSOpsParityRom() {
   return makeCartRom(ENTRY, c, [[DATA_OFF, dataBuf]]);
 }
 
+// Mixed `.text+.data` watched-page fast-path + exact SMC invalidation parity ROM:
+// Code lives in sub-block 1 (`0x8000_0400..0x8000_0500`), hot `.data` lives in
+// sub-block 3 (`0x8000_0C00..0x8000_0FF8`) on the SAME 4 KiB physical page 0.
+// Every inner iteration commits inline stores to sub-block 3 via `$t1` and `$t5`;
+// on `outer == 2000` (well after JIT attaches), `$t5` is pointed at the compiled
+// instruction `patchTargetIdx` in sub-block 1 so the compiled `sw` itself hits the
+// watched-code bitmap and triggers mid-JIT SMC invalidation (`exits[6] > 0`).
+function buildMixedPageSmcRom() {
+  const ENTRY = 0x8000_0400;
+  const c = [];
+  emitViSetup(c);
+  const patchedWord = mips.addiu(R.S2, R.S2, 31);
+  c.push(mips.lui(R.S0, 0x8000));
+  c.push(mips.ori(R.S0, R.S0, 0x0C00)); // .data in sub-block 3 of physical page 0
+  c.push(mips.lui(R.S3, 0x8000));
+  c.push(mips.ori(R.S3, R.S3, 0x0FF0)); // safe scratch slot in sub-block 3
+  c.push(mips.lui(R.T4, (patchedWord >>> 16) & 0xffff));
+  c.push(mips.ori(R.T4, R.T4, patchedWord & 0xffff));
+  c.push(mips.ori(R.S1, R.ZERO, 0));    // outer loop counter
+  c.push(mips.ori(R.S2, R.ZERO, 0x1357));
+
+  const outer = c.length;
+  c.push(mips.addiu(R.S1, R.S1, 1));
+  c.push(mips.ori(R.T0, R.ZERO, 120));
+  c.push(mips.or(R.T1, R.S0, R.ZERO));
+  c.push(mips.or(R.T5, R.S3, R.ZERO));  // default target: safe .data in sub-block 3
+  c.push(mips.ori(R.T3, R.ZERO, 2000));
+  const skipSmc = c.length;
+  c.push(mips.bne(R.S1, R.T3, 0));
+  c.push(mips.nop());
+  const patchLoadIdx = c.length;
+  c.push(mips.lui(R.T5, 0x8000));       // patched below to point at patchTargetIdx
+  c.push(mips.ori(R.T5, R.T5, 0));
+  const afterSmc = c.length;
+  c[skipSmc] = mips.bne(R.S1, R.T3, afterSmc - skipSmc - 1);
+
+  const inner = c.length;
+  const patchTargetIdx = c.length;
+  c.push(mips.addiu(R.S2, R.S2, 7));    // patched to `addiu s2, s2, 31` mid-JIT on outer == 2000!
+  c.push(mips.sw(R.S2, 0, R.T1));
+  c.push(mips.sb(R.S2, 4, R.T1));
+  c.push(mips.sh(R.S2, 6, R.T1));
+  c.push(mips.sw(R.T4, 0, R.T5));       // compiled store: safe sub-block 3 normally, SMC on outer == 2000!
+  c.push(mips.or(R.T5, R.S3, R.ZERO));  // reset to safe slot after first iter
+  c.push(mips.addiu(R.T0, R.T0, -1));
+  c.push(mips.bne(R.T0, R.ZERO, inner - c.length - 1));
+  c.push(mips.addiu(R.T1, R.T1, 8));
+
+  c.push(mips.j(ENTRY + outer * 4));
+  c.push(mips.nop());
+
+  const patchAddr = ENTRY + patchTargetIdx * 4;
+  c[patchLoadIdx] = mips.lui(R.T5, (patchAddr >>> 16) & 0xffff);
+  c[patchLoadIdx + 1] = mips.ori(R.T5, R.T5, patchAddr & 0xffff);
+  return makeCartRom(ENTRY, c);
+}
+
+// Inline `MFC0 STATUS`/`COUNT`/`COMPARE`/`CAUSE` + `MTC0 STATUS` parity ROM:
+// Exercises `osSetIntMask()` save/mask/restore + `MFC0 COUNT` inside a hot compiled loop
+// and verifies bit-exact parity of COUNT deltas, STATUS updates, and RAM log vs interpreter.
+function buildCop0StatusCountRom() {
+  const ENTRY = 0x8000_0400;
+  const c = [];
+  emitViSetup(c);
+  // Enable CU1 | FR | IE (0x2400_0001)
+  c.push(mips.lui(R.T0, 0x2400));
+  c.push(mips.ori(R.T0, R.T0, 0x0001));
+  c.push(mips.mtc0(R.T0, 12));
+  c.push(mips.lui(R.S0, 0x8002));
+  c.push(mips.ori(R.S1, R.ZERO, 0));
+  const outer = c.length;
+  c.push(mips.ori(R.T0, R.ZERO, 128));
+  c.push(mips.or(R.T1, R.S0, R.ZERO));
+  const inner = c.length;
+  c.push(mips.mfc0(R.T2, 12));      // MFC0 STATUS (inline)
+  c.push(mips.addiu(R.T3, R.ZERO, -2));
+  c.push(mips.and(R.T3, R.T2, R.T3));
+  c.push(mips.mtc0(R.T3, 12));      // MTC0 STATUS (inline mask IE)
+  c.push(mips.mfc0(R.T4, 9));       // MFC0 COUNT (inline)
+  c.push(mips.mfc0(R.T5, 13));      // MFC0 CAUSE (inline)
+  c.push(mips.mtc0(R.T2, 12));      // MTC0 STATUS (inline restore)
+  c.push(mips.xor(R.T4, R.T4, R.T5));
+  c.push(mips.addu(R.S1, R.S1, R.T4));
+  c.push(mips.sw(R.S1, 0, R.T1));
+  c.push(mips.sw(R.T2, 4, R.T1));
+  c.push(mips.addiu(R.T0, R.T0, -1));
+  c.push(mips.bne(R.T0, R.ZERO, inner - c.length - 1));
+  c.push(mips.addiu(R.T1, R.T1, 8));
+  c.push(mips.j(ENTRY + outer * 4));
+  c.push(mips.nop());
+  return makeCartRom(ENTRY, c);
+}
+
 const ROMS = {
   fpu_d: buildVr4300FpuDoubleRom(),
   fpu_edge: buildVr4300FpuEdgeRom(),
@@ -1134,6 +1227,8 @@ const ROMS = {
   tlb_mod_asid: buildTlbModAsidRom(),
   fpu_d_traps: buildFpuDTrapsFr0Rom(),
   fpu_s_ops: buildFpuSOpsParityRom(),
+  mixed_page_smc: buildMixedPageSmcRom(),
+  cop0_status_count: buildCop0StatusCountRom(),
 };
 
 function runVr4300(which, name, { enableCpuJit = true, warmup = 14, frames = 30, captureRam = false } = {}) {
@@ -1343,6 +1438,8 @@ const paritySpecs = [
   ['tlb_mod_asid', 'TLB D=0 EXC_MOD trap + ASID switch', 12, 8],
   ['fpu_d_traps', 'FPU.D FR=0 + subnorm/sNaN/inexact/TRUNC traps', 12, 8],
   ['fpu_s_ops', 'FPU.S SQRT/DIV/CVT.S.W/ROUND..CVT.W.S + inline CTC1', 12, 8],
+  ['mixed_page_smc', 'Mixed .text+.data watched-page stores + SMC invalidation', 12, 8],
+  ['cop0_status_count', 'Inline MFC0 STATUS/COUNT/CAUSE + MTC0 STATUS', 12, 8],
 ];
 
 if (want('parity')) {
@@ -1361,8 +1458,8 @@ if (want('parity')) {
     assert(resB.diag.cpuAttached > 0, `${key} candidate JIT failed to attach`);
     assert(resB.diag.blocks > 0, `${key} candidate JIT compiled 0 blocks`);
     assert(resB.diag.jitSteps > 0n, `${key} candidate JIT executed 0 steps`);
-    if (key === 'jalr_selfmod') {
-      assert(resB.diag.exits[6] > 0, `${key} expected mid-JIT delay-slot self-mod exit`);
+    if (key === 'jalr_selfmod' || key === 'mixed_page_smc') {
+      assert(resB.diag.exits[6] > 0, `${key} expected mid-JIT self-mod exit`);
     }
     console.log(
       `[parity:${key}] ${title}: PASS (B blocks=${resB.diag.blocks} jitSteps=${resB.diag.jitSteps} exits=[${resB.diag.exits.join(',')}])`
