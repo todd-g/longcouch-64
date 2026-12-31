@@ -2783,11 +2783,55 @@ export function createWebGl2RdpRenderer(
   }
 
   function hasFullInnerOpaqueCoverage(ct: ColorTarget, firstRow: number, lastRow: number, step: number): boolean {
-    if (!ct.hadOpaqueTri || ct.width < 256 || ct.validRows < 200) return false;
+    if (ct.width < 256 || ct.validRows < 200 || lastRow >= ct.validRows) return false;
+    // Exact near-full-width check: if every sampled scanline [firstRow..lastRow] (step `step`)
+    // is contiguously covered by proven-opaque draws across [2..width-2) (<=2px edge scissor
+    // inset, e.g. tiled 0..511 opaque repaints on a 512px interlaced buffer), accept directly.
+    if (firstRow >= 0 && lastRow >= firstRow) {
+      const lx0 = 2;
+      const rx0 = ct.width - 2;
+      const w0 = lx0 >>> 5;
+      const w1 = (rx0 - 1) >>> 5;
+      const loMask = (0xffffffff << (lx0 & 31)) >>> 0;
+      const hiBits = rx0 & 31;
+      const hiMask = hiBits === 0 ? 0xffffffff : ((1 << hiBits) - 1) >>> 0;
+      const bits = ct.covBits;
+      const rowFull = ct.rowFull;
+      const stride = ct.rowStrideWords;
+      let allCovered = true;
+      for (let y = firstRow; y <= lastRow; y += step) {
+        if (rowFull[y] !== 0) continue;
+        const rowOff = y * stride;
+        if (w0 === w1) {
+          const mask = (loMask & hiMask) >>> 0;
+          if (((bits[rowOff + w0] & mask) >>> 0) !== mask) {
+            allCovered = false;
+            break;
+          }
+        } else {
+          if (((bits[rowOff + w0] & loMask) >>> 0) !== loMask) {
+            allCovered = false;
+            break;
+          }
+          for (let wi = w0 + 1; wi < w1; wi++) {
+            if (bits[rowOff + wi] !== 0xffffffff) {
+              allCovered = false;
+              break;
+            }
+          }
+          if (!allCovered || ((bits[rowOff + w1] & hiMask) >>> 0) !== hiMask) {
+            allCovered = false;
+            break;
+          }
+        }
+      }
+      if (allCovered) return true;
+    }
+    if (!ct.hadOpaqueTri) return false;
     const xMargin = 10;
     const yTopMargin = 8 * step;
     const yBotMargin = 18 * step;
-    if (firstRow > yTopMargin || lastRow >= ct.validRows) return false;
+    if (firstRow > yTopMargin) return false;
     let y0 = Math.max(firstRow, yTopMargin);
     if (step === 2 && ((y0 ^ firstRow) & 1) !== 0) y0++;
     const y1 = Math.min(lastRow, ct.validRows - 1 - yBotMargin);

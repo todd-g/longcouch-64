@@ -2146,5 +2146,39 @@ test('WebGL2 renderer handles >1024 distinct 2-cycle tile sets without hash-tabl
   }
   r.executeBatch(makePacket(words), 0x100000, 0, false, 320, 240);
   r.flush!();
+
+  // 3) Host-invalidated 512x447 interlaced target tiled across [0..511) (1px right-edge scissor
+  // inset) must recover and present on both even and odd interlaced fields.
+  const fbHi = 0x790000;
+  const setInterlacedScissor = (w: number, h: number, odd: 0 | 1): bigint =>
+    (BigInt((0x2d << 24) >>> 0) << 32n) |
+    BigInt(((1 << 25) | (odd << 24) | (((w * 4) & 0xfff) << 12) | ((h * 4) & 0xfff)) >>> 0);
+  r.executeBatch(
+    makePacket([...pktInitState({ cycleMode: 3, fill: 0xf801f801, scXhi: 512, scYhi: 447 }), fillRectWord(0, 0, 511, 446)]),
+    fbHi, 0, false, 512, 447,
+  );
+  r.invalidateSurface(fbHi, 0, false);
+  for (const odd of [0, 1] as const) {
+    const tileWords: bigint[] = [
+      ...pktInitState({ cycleMode: 3, fill: 0x07c107c1, scXhi: 511, scYhi: 447 }),
+      setInterlacedScissor(511, 447, odd),
+    ];
+    for (let y = 0; y < 447; y += 32) {
+      for (let x = 0; x < 511; x += 64) {
+        tileWords.push(fillRectWord(x, y, Math.min(510, x + 63), Math.min(446, y + 31)));
+      }
+    }
+    r.executeBatch(makePacket(tileWords), fbHi, 0, false, 512, 447);
+    const viField = {
+      origin: fbHi + (odd === 0 ? 2 : 1) * 512 * 2,
+      width: 1024,
+      ctrl: 0x3246,
+      hVideo: (108 << 16) | 748,
+      vVideo: (37 << 16) | (37 + 221 * 2),
+      xScale: 0x333,
+      yScale: 0x400,
+    };
+    assert.equal(r.presentFboIfFresh(viField), true, `tiled 0..511 interlaced field odd=${odd} must recover and present`);
+  }
   r.close();
 });
