@@ -844,25 +844,26 @@ impl RdpState {
     }
 
     /// Apply a pure 1-word register-setting RDP command (`0x2a..=0x2f`, `0x32`, `0x35`,
-    /// `0x37..=0x3c`, `0x3e`, `0x3f`). Returns `true` if any field changed.
+    /// `0x37..=0x3c`, `0x3e`, `0x3f`). Returns the corresponding `RdpHostQueue::dirty_regs`
+    /// bit index (`0..=28`) if any field changed (`29` for `0x3f`), or `-1` if unchanged.
     #[inline(never)]
-    pub(super) fn apply_reg_word(&mut self, op: u8, word: u64) -> bool {
+    pub(super) fn apply_reg_word(&mut self, op: u8, word: u64) -> i32 {
         let w1 = word as u32;
         match op {
-            0x2a => if self.key_gb != word { self.key_gb = word; self.scratch.invalidate_ctx(); true } else { false },
-            0x2b => if self.key_r != word { self.key_r = word; self.scratch.invalidate_ctx(); true } else { false },
-            0x2c => if self.convert != word { self.convert = word; self.scratch.invalidate_ctx(); true } else { false },
+            0x2a => if self.key_gb != word { self.key_gb = word; self.scratch.invalidate_ctx(); 26 } else { -1 },
+            0x2b => if self.key_r != word { self.key_r = word; self.scratch.invalidate_ctx(); 27 } else { -1 },
+            0x2c => if self.convert != word { self.convert = word; self.scratch.invalidate_ctx(); 25 } else { -1 },
             0x2d => if self.scissor != word {
                 if (self.scissor ^ word) & (1 << 25) != 0 {
                     self.scratch.invalidate_ctx();
                 }
                 self.scissor = word;
-                true
+                18
             } else {
-                false
+                -1
             },
-            0x2e => if self.prim_depth != w1 { self.prim_depth = w1; self.scratch.invalidate_ctx(); true } else { false },
-            0x2f => if self.other_modes != word { self.other_modes = word; self.scratch.invalidate_ctx(); true } else { false },
+            0x2e => if self.prim_depth != w1 { self.prim_depth = w1; self.scratch.invalidate_ctx(); 24 } else { -1 },
+            0x2f => if self.other_modes != word { self.other_modes = word; self.scratch.invalidate_ctx(); 16 } else { -1 },
             0x32 => {
                 let w0 = (word >> 32) as u32;
                 let tile = ((w1 >> 24) & 7) as usize;
@@ -870,9 +871,9 @@ impl RdpState {
                 if self.tile_sizes[tile] != sz {
                     self.tile_sizes[tile] = sz;
                     self.scratch.invalidate_tile(tile);
-                    true
+                    8 + tile as i32
                 } else {
-                    false
+                    -1
                 }
             }
             0x35 => {
@@ -880,29 +881,29 @@ impl RdpState {
                 if self.tiles[tile] != word {
                     self.tiles[tile] = word;
                     self.scratch.invalidate_tile(tile);
-                    true
+                    tile as i32
                 } else {
-                    false
+                    -1
                 }
             }
-            0x37 => if self.fill != w1 { self.fill = w1; self.scratch.invalidate_ctx(); true } else { false },
-            0x38 => if self.fog != w1 { self.fog = w1; self.scratch.invalidate_ctx(); true } else { false },
-            0x39 => if self.blend != w1 { self.blend = w1; self.scratch.invalidate_ctx(); true } else { false },
-            0x3a => if self.prim != word { self.prim = word; self.scratch.invalidate_ctx(); true } else { false },
-            0x3b => if self.env != w1 { self.env = w1; self.scratch.invalidate_ctx(); true } else { false },
-            0x3c => if self.combine != word { self.combine = word; self.scratch.invalidate_ctx(); true } else { false },
+            0x37 => if self.fill != w1 { self.fill = w1; self.scratch.invalidate_ctx(); 23 } else { -1 },
+            0x38 => if self.fog != w1 { self.fog = w1; self.scratch.invalidate_ctx(); 21 } else { -1 },
+            0x39 => if self.blend != w1 { self.blend = w1; self.scratch.invalidate_ctx(); 22 } else { -1 },
+            0x3a => if self.prim != word { self.prim = word; self.scratch.invalidate_ctx(); 19 } else { -1 },
+            0x3b => if self.env != w1 { self.env = w1; self.scratch.invalidate_ctx(); 20 } else { -1 },
+            0x3c => if self.combine != word { self.combine = word; self.scratch.invalidate_ctx(); 17 } else { -1 },
             0x3e => {
                 let m = w1 & 0x00ff_ffff;
                 if self.mask_image != m {
                     self.mask_image = m;
                     self.scratch.invalidate_ctx();
-                    true
+                    28
                 } else {
-                    false
+                    -1
                 }
             }
-            0x3f => if self.color_image != word { self.color_image = word; self.scratch.invalidate_ctx(); true } else { false },
-            _ => false,
+            0x3f => if self.color_image != word { self.color_image = word; self.scratch.invalidate_ctx(); 29 } else { -1 },
+            _ => -1,
         }
     }
 
