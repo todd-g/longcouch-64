@@ -53,73 +53,23 @@ const L_F_VCC_HI: u32 = L_F_VCO_LO + 3;
 const L_F_VCE: u32 = L_F_VCO_LO + 4;
 
 // Fixed type-section indices inside the generated multi-function Wasm module.
-const TY_E_H: u32 = 0; // (i32, i32) -> ()  [also used by ShWrap]
+const TY_E_H: u32 = 0; // (i32, i32) -> ()
 const TY_RUN: u32 = 1; // (i32, i32, i32, i32, i32) -> (i32)
 const TY_LOOP: u32 = 2; // (i32, i32, i32, i32, i32, v128, v128, v128) -> (i32, i32, v128, v128, v128)
-const TY_IIV_V: u32 = 3; // (i32, i32, v128) -> (v128)
-const TY_IIV_0: u32 = 4; // (i32, i32, v128) -> ()
-const TY_IIIV_V: u32 = 5; // (i32, i32, i32, v128) -> (v128)
-const TY_II_I: u32 = 6; // (i32, i32) -> (i32)
-const TY_III_0: u32 = 7; // (i32, i32, i32) -> ()
-const TY_II_V: u32 = 8; // (i32, i32) -> (v128)
-const TY_I_I: u32 = 9; // (i32) -> (i32)
-const TY_VVI_VV: u32 = 10; // (v128, v128, i32) -> (v128, v128)
 
-/// Shared cold/out-of-line internal Wasm helper functions, emitted lazily once per module
-/// only when referenced outside hot loops. Keeps `run()` compact for V8 TurboFan while
-/// keeping extracted hot loops 100% call-free on ARM64/x86_64.
-#[derive(Clone, Copy, PartialEq, Eq)]
-#[repr(u8)]
-enum Helper {
-    LqvUnalign = 0,
-    SqvUnalign = 1,
-    Lrv = 2,
-    LwWrap = 3,
-    SwWrap = 4,
-    LdWrap = 5,
-    SdWrap = 6,
-    LhuWrap = 7,
-    ShWrap = 8,
-    DivCalc = 9,
-    VaddCarry = 10,
-    VsubCarry = 11,
-}
-const NUM_HELPERS: usize = 12;
-
-struct HelperPool {
-    fn_ids: [u32; NUM_HELPERS],
-    /// Internal functions starting at func index 2: `(type_idx, encoded_body)`.
-    funcs: Vec<(u32, Vec<u8>)>,
+/// Pool of extracted hot loop Wasm functions (starting at func index 2, all `TY_LOOP`).
+struct LoopPool {
+    funcs: Vec<Vec<u8>>,
 }
 
-impl HelperPool {
+impl LoopPool {
     fn new() -> Self {
-        Self {
-            fn_ids: [0; NUM_HELPERS],
-            funcs: Vec::new(),
-        }
+        Self { funcs: Vec::new() }
     }
 
-    fn reserve_loop(&mut self) -> u32 {
+    fn push_loop(&mut self, body: Vec<u8>) -> u32 {
         let fn_id = 2 + self.funcs.len() as u32;
-        self.funcs.push((TY_LOOP, Vec::new()));
-        fn_id
-    }
-
-    fn finish_loop(&mut self, fn_id: u32, body: Vec<u8>) {
-        self.funcs[(fn_id - 2) as usize].1 = body;
-    }
-
-    #[inline(never)]
-    fn get_or_emit(&mut self, h: Helper) -> u32 {
-        let slot = h as usize;
-        if self.fn_ids[slot] != 0 {
-            return self.fn_ids[slot];
-        }
-        let fn_id = 2 + self.funcs.len() as u32;
-        self.fn_ids[slot] = fn_id;
-        let (ty, body) = emit_helper_body(h);
-        self.funcs.push((ty, body));
+        self.funcs.push(body);
         fn_id
     }
 }
@@ -172,10 +122,8 @@ impl Block {
     }
 }
 
-struct WasmBuf<'a> {
+struct WasmBuf {
     b: Vec<u8>,
-    pool: Option<&'a mut HelperPool>,
-    in_loop: bool,
     vcache: [u8; VC_SLOTS],
     vcache_dirty: [bool; VC_SLOTS],
     vcache_mut: [bool; VC_SLOTS],
@@ -199,12 +147,10 @@ struct WasmBuf<'a> {
     div_out_cached: bool,
 }
 
-impl<'a> WasmBuf<'a> {
-    fn new(cap: usize, pool: Option<&'a mut HelperPool>) -> Self {
+impl WasmBuf {
+    fn new(cap: usize) -> Self {
         Self {
             b: Vec::with_capacity(cap),
-            pool,
-            in_loop: false,
             vcache: [0xFF; VC_SLOTS],
             vcache_dirty: [false; VC_SLOTS],
             vcache_mut: [false; VC_SLOTS],
@@ -230,44 +176,26 @@ impl<'a> WasmBuf<'a> {
     }
 
     #[inline(never)]
-    fn call_helper_fn(&mut self, h: Helper) {
-        let fn_id = self.pool.as_mut().unwrap().get_or_emit(h);
-        self.op(0x10);
-        self.uleb(fn_id);
-    }
-
-    #[inline(never)]
     fn emit_lhu_wrap(&mut self, dmem: u32) {
-        if self.in_loop {
-            self.local_get(dmem);
-            self.i32_load8_u(4095);
-            self.i32_const(8);
-            self.op(0x74);
-            self.local_get(dmem);
-            self.i32_load8_u(0);
-            self.op(0x72);
-        } else {
-            self.local_get(dmem);
-            self.call_helper_fn(Helper::LhuWrap);
-        }
+        self.local_get(dmem);
+        self.i32_load8_u(4095);
+        self.i32_const(8);
+        self.op(0x74);
+        self.local_get(dmem);
+        self.i32_load8_u(0);
+        self.op(0x72);
     }
 
     #[inline(never)]
     fn emit_sh_wrap(&mut self, dmem: u32, val: u32) {
-        if self.in_loop {
-            self.local_get(dmem);
-            self.local_get(val);
-            self.i32_const(8);
-            self.op(0x76);
-            self.i32_store8(4095);
-            self.local_get(dmem);
-            self.local_get(val);
-            self.i32_store8(0);
-        } else {
-            self.local_get(dmem);
-            self.local_get(val);
-            self.call_helper_fn(Helper::ShWrap);
-        }
+        self.local_get(dmem);
+        self.local_get(val);
+        self.i32_const(8);
+        self.op(0x76);
+        self.i32_store8(4095);
+        self.local_get(dmem);
+        self.local_get(val);
+        self.i32_store8(0);
     }
 
     /// Compact SIMD wraparound 8-byte DMEM load for `da in 4089..=4095`:
@@ -335,51 +263,25 @@ impl<'a> WasmBuf<'a> {
 
     #[inline(never)]
     fn emit_lw_wrap(&mut self, dmem: u32, da: u32) {
-        if self.in_loop {
-            self.emit_lw_wrap_core(dmem, da);
-        } else {
-            self.local_get(dmem);
-            self.local_get(da);
-            self.call_helper_fn(Helper::LwWrap);
-        }
+        self.emit_lw_wrap_core(dmem, da);
     }
 
     #[inline(never)]
     fn emit_sw_wrap(&mut self, dmem: u32, da: u32, val: u32) {
-        if self.in_loop {
-            self.emit_sw_wrap_core(dmem, da, val);
-        } else {
-            self.local_get(dmem);
-            self.local_get(da);
-            self.local_get(val);
-            self.call_helper_fn(Helper::SwWrap);
-        }
+        self.emit_sw_wrap_core(dmem, da, val);
     }
 
     #[inline(never)]
     fn emit_ld_wrap(&mut self, dmem: u32, da: u32) {
-        if self.in_loop {
-            self.emit_ld_wrap_core(dmem, da);
-        } else {
-            self.local_get(dmem);
-            self.local_get(da);
-            self.call_helper_fn(Helper::LdWrap);
-        }
+        self.emit_ld_wrap_core(dmem, da);
     }
 
     #[inline(never)]
     fn emit_sd_wrap(&mut self, dmem: u32, da: u32, val: u32) {
-        if self.in_loop {
-            self.emit_sd_wrap_core(dmem, da, val, L_VT, L_VP0);
-        } else {
-            self.local_get(dmem);
-            self.local_get(da);
-            self.local_get(val);
-            self.call_helper_fn(Helper::SdWrap);
-        }
+        self.emit_sd_wrap_core(dmem, da, val, L_VT, L_VP0);
     }
 
-    // ---- Shared zero-duplication core emitters (used inline when `in_loop`, outlined via Helper when `!in_loop`) ----
+    // ---- Call-free inline cold/wrap core emitters ----
 
     #[inline(never)]
     fn emit_lqv_unalign_core(&mut self, dmem: u32, da: u32, old_vpr: Option<u32>, vpr_off: u32, tmp_i: u32, tmp_v: u32) {
@@ -1857,146 +1759,229 @@ impl<'a> WasmBuf<'a> {
             0x20 => {
                 // LB
                 if rt != 0 {
-                    self.emit_dmem_addr(rs, simm);
-                    self.store_gpr(rt, |w| {
-                        w.local_get(L_DMEM);
-                        w.local_get(L_T0);
-                        w.op(0x6A);
-                        w.i32_load8_s(0);
-                    });
+                    if rs == 0 {
+                        let da = (simm & 0xFFF) as u32;
+                        self.store_gpr(rt, |w| {
+                            w.local_get(L_DMEM);
+                            w.i32_load8_s(da);
+                        });
+                    } else {
+                        self.emit_dmem_addr(rs, simm);
+                        self.store_gpr(rt, |w| {
+                            w.local_get(L_DMEM);
+                            w.local_get(L_T0);
+                            w.op(0x6A);
+                            w.i32_load8_s(0);
+                        });
+                    }
                 }
             }
             0x24 => {
                 // LBU
                 if rt != 0 {
-                    self.emit_dmem_addr(rs, simm);
-                    self.store_gpr(rt, |w| {
-                        w.local_get(L_DMEM);
-                        w.local_get(L_T0);
-                        w.op(0x6A);
-                        w.i32_load8_u(0);
-                    });
+                    if rs == 0 {
+                        let da = (simm & 0xFFF) as u32;
+                        self.store_gpr(rt, |w| {
+                            w.local_get(L_DMEM);
+                            w.i32_load8_u(da);
+                        });
+                    } else {
+                        self.emit_dmem_addr(rs, simm);
+                        self.store_gpr(rt, |w| {
+                            w.local_get(L_DMEM);
+                            w.local_get(L_T0);
+                            w.op(0x6A);
+                            w.i32_load8_u(0);
+                        });
+                    }
                 }
             }
             0x21 | 0x25 => {
                 // LH / LHU: single 16-bit load + byte-swap for non-wrapping da <= 4094.
                 if rt != 0 {
                     let signed = op == 0x21;
-                    self.emit_dmem_addr(rs, simm);
-                    self.store_gpr(rt, |w| {
-                        w.local_get(L_T0);
-                        w.i32_const(4094);
-                        w.op(0x4D); // le_u
-                        w.op(0x04);
-                        w.op(0x7F); // if (result i32)
-                        w.local_get(L_DMEM);
-                        w.local_get(L_T0);
-                        w.op(0x6A);
-                        w.i32_load16_u(0, 0);
-                        w.local_tee(L_T1);
-                        if signed {
-                            w.i32_const(24);
-                            w.op(0x74); // shl 24
-                            w.i32_const(16);
-                            w.op(0x75); // shr_s 16
-                        } else {
-                            w.i32_const(0xFF);
-                            w.op(0x71);
+                    if rs == 0 && (simm & 0xFFF) <= 4094 {
+                        let da = (simm & 0xFFF) as u32;
+                        self.store_gpr(rt, |w| {
+                            w.local_get(L_DMEM);
+                            w.i32_load16_u(0, da);
+                            w.local_tee(L_T1);
+                            if signed {
+                                w.i32_const(24);
+                                w.op(0x74);
+                                w.i32_const(16);
+                                w.op(0x75);
+                            } else {
+                                w.i32_const(0xFF);
+                                w.op(0x71);
+                                w.i32_const(8);
+                                w.op(0x74);
+                            }
+                            w.local_get(L_T1);
                             w.i32_const(8);
-                            w.op(0x74);
-                        }
-                        w.local_get(L_T1);
-                        w.i32_const(8);
-                        w.op(0x76); // shr_u 8
-                        w.op(0x72); // or
-                        w.op(0x05); // else da == 4095 wrap
-                        w.emit_lhu_wrap(L_DMEM);
-                        if signed {
-                            w.i32_const(16);
-                            w.op(0x74);
-                            w.i32_const(16);
-                            w.op(0x75);
-                        }
-                        w.op(0x0B);
-                    });
+                            w.op(0x76);
+                            w.op(0x72);
+                        });
+                    } else {
+                        self.emit_dmem_addr(rs, simm);
+                        self.store_gpr(rt, |w| {
+                            w.local_get(L_T0);
+                            w.i32_const(4094);
+                            w.op(0x4D); // le_u
+                            w.op(0x04);
+                            w.op(0x7F); // if (result i32)
+                            w.local_get(L_DMEM);
+                            w.local_get(L_T0);
+                            w.op(0x6A);
+                            w.i32_load16_u(0, 0);
+                            w.local_tee(L_T1);
+                            if signed {
+                                w.i32_const(24);
+                                w.op(0x74); // shl 24
+                                w.i32_const(16);
+                                w.op(0x75); // shr_s 16
+                            } else {
+                                w.i32_const(0xFF);
+                                w.op(0x71);
+                                w.i32_const(8);
+                                w.op(0x74);
+                            }
+                            w.local_get(L_T1);
+                            w.i32_const(8);
+                            w.op(0x76); // shr_u 8
+                            w.op(0x72); // or
+                            w.op(0x05); // else da == 4095 wrap
+                            w.emit_lhu_wrap(L_DMEM);
+                            if signed {
+                                w.i32_const(16);
+                                w.op(0x74);
+                                w.i32_const(16);
+                                w.op(0x75);
+                            }
+                            w.op(0x0B);
+                        });
+                    }
                 }
             }
             0x23 => {
                 // LW
                 if rt != 0 {
-                    self.emit_dmem_addr(rs, simm);
-                    self.store_gpr(rt, |w| {
-                        w.local_get(L_T0);
-                        w.i32_const(4092);
-                        w.op(0x4D); // le_u
-                        w.op(0x04);
-                        w.op(0x7F); // if (result i32)
-                        w.local_get(L_DMEM);
-                        w.local_get(L_T0);
-                        w.op(0x6A);
-                        w.i32_load(0, 0);
-                        w.local_set(L_T1);
-                        w.emit_bswap32_local(L_T1);
-                        w.op(0x05); // else rare wrap
-                        w.emit_lw_wrap(L_DMEM, L_T0);
-                        w.op(0x0B);
-                    });
+                    if rs == 0 && (simm & 0xFFF) <= 4092 {
+                        let da = (simm & 0xFFF) as u32;
+                        self.store_gpr(rt, |w| {
+                            w.local_get(L_DMEM);
+                            w.i32_load(0, da);
+                            w.local_set(L_T1);
+                            w.emit_bswap32_local(L_T1);
+                        });
+                    } else {
+                        self.emit_dmem_addr(rs, simm);
+                        self.store_gpr(rt, |w| {
+                            w.local_get(L_T0);
+                            w.i32_const(4092);
+                            w.op(0x4D); // le_u
+                            w.op(0x04);
+                            w.op(0x7F); // if (result i32)
+                            w.local_get(L_DMEM);
+                            w.local_get(L_T0);
+                            w.op(0x6A);
+                            w.i32_load(0, 0);
+                            w.local_set(L_T1);
+                            w.emit_bswap32_local(L_T1);
+                            w.op(0x05); // else rare wrap
+                            w.emit_lw_wrap(L_DMEM, L_T0);
+                            w.op(0x0B);
+                        });
+                    }
                 }
             }
             0x28 => {
                 // SB
-                self.emit_dmem_addr(rs, simm);
-                self.local_get(L_DMEM);
-                self.local_get(L_T0);
-                self.op(0x6A);
-                self.load_gpr(rt);
-                self.i32_store8(0);
+                if rs == 0 {
+                    let da = (simm & 0xFFF) as u32;
+                    self.local_get(L_DMEM);
+                    self.load_gpr(rt);
+                    self.i32_store8(da);
+                } else {
+                    self.emit_dmem_addr(rs, simm);
+                    self.local_get(L_DMEM);
+                    self.local_get(L_T0);
+                    self.op(0x6A);
+                    self.load_gpr(rt);
+                    self.i32_store8(0);
+                }
             }
             0x29 => {
                 // SH: single 16-bit byte-swapped store for non-wrapping da <= 4094.
-                self.emit_dmem_addr(rs, simm);
-                self.load_gpr(rt);
-                self.local_set(L_T1);
-                self.local_get(L_T0);
-                self.i32_const(4094);
-                self.op(0x4D); // le_u
-                self.op(0x04);
-                self.op(0x40);
-                self.local_get(L_DMEM);
-                self.local_get(L_T0);
-                self.op(0x6A);
-                self.local_get(L_T1);
-                self.i32_const(8);
-                self.op(0x74);
-                self.local_get(L_T1);
-                self.i32_const(8);
-                self.op(0x76);
-                self.i32_const(0xFF);
-                self.op(0x71);
-                self.op(0x72);
-                self.i32_store16(0, 0);
-                self.op(0x05); // else da == 4095 wrap
-                self.emit_sh_wrap(L_DMEM, L_T1);
-                self.op(0x0B);
+                if rs == 0 && (simm & 0xFFF) <= 4094 {
+                    let da = (simm & 0xFFF) as u32;
+                    self.load_gpr(rt);
+                    self.local_set(L_T1);
+                    self.local_get(L_DMEM);
+                    self.local_get(L_T1);
+                    self.i32_const(8);
+                    self.op(0x74);
+                    self.local_get(L_T1);
+                    self.i32_const(8);
+                    self.op(0x76);
+                    self.i32_const(0xFF);
+                    self.op(0x71);
+                    self.op(0x72);
+                    self.i32_store16(0, da);
+                } else {
+                    self.emit_dmem_addr(rs, simm);
+                    self.load_gpr(rt);
+                    self.local_set(L_T1);
+                    self.local_get(L_T0);
+                    self.i32_const(4094);
+                    self.op(0x4D); // le_u
+                    self.op(0x04);
+                    self.op(0x40);
+                    self.local_get(L_DMEM);
+                    self.local_get(L_T0);
+                    self.op(0x6A);
+                    self.local_get(L_T1);
+                    self.i32_const(8);
+                    self.op(0x74);
+                    self.local_get(L_T1);
+                    self.i32_const(8);
+                    self.op(0x76);
+                    self.i32_const(0xFF);
+                    self.op(0x71);
+                    self.op(0x72);
+                    self.i32_store16(0, 0);
+                    self.op(0x05); // else da == 4095 wrap
+                    self.emit_sh_wrap(L_DMEM, L_T1);
+                    self.op(0x0B);
+                }
             }
             0x2B => {
                 // SW
-                self.emit_dmem_addr(rs, simm);
-                self.load_gpr(rt);
-                self.local_set(L_T1);
-                self.local_get(L_T0);
-                self.i32_const(4092);
-                self.op(0x4D); // le_u
-                self.op(0x04);
-                self.op(0x40);
-                self.local_get(L_DMEM);
-                self.local_get(L_T0);
-                self.op(0x6A);
-                self.emit_bswap32_local(L_T1);
-                self.i32_store(0, 0);
-                self.op(0x05); // else rare wrap
-                self.emit_sw_wrap(L_DMEM, L_T0, L_T1);
-                self.op(0x0B);
+                if rs == 0 && (simm & 0xFFF) <= 4092 {
+                    let da = (simm & 0xFFF) as u32;
+                    self.load_gpr(rt);
+                    self.local_set(L_T1);
+                    self.local_get(L_DMEM);
+                    self.emit_bswap32_local(L_T1);
+                    self.i32_store(0, da);
+                } else {
+                    self.emit_dmem_addr(rs, simm);
+                    self.load_gpr(rt);
+                    self.local_set(L_T1);
+                    self.local_get(L_T0);
+                    self.i32_const(4092);
+                    self.op(0x4D); // le_u
+                    self.op(0x04);
+                    self.op(0x40);
+                    self.local_get(L_DMEM);
+                    self.local_get(L_T0);
+                    self.op(0x6A);
+                    self.emit_bswap32_local(L_T1);
+                    self.i32_store(0, 0);
+                    self.op(0x05); // else rare wrap
+                    self.emit_sw_wrap(L_DMEM, L_T0, L_T1);
+                    self.op(0x0B);
+                }
             }
             0x32 => self.emit_lwc2(instr),
             0x3A => self.emit_swc2(instr),
@@ -2021,7 +2006,7 @@ impl<'a> WasmBuf<'a> {
         let byte_off = off.wrapping_mul(size);
 
         if lop == 4 && e == 0 {
-            // LQV (e == 0): aligned fast path inline, unaligned slow path via shared H_LQV_UNALIGN.
+            // LQV (e == 0): compile-time aligned constant fast path when rs == 0, else runtime check.
             let vpr_off = Rsp::OFF_VPR + (vt as u32) * 16;
             let mut_slot = self.vcache_mut_find(vt);
             if mut_slot.is_none() {
@@ -2039,38 +2024,38 @@ impl<'a> WasmBuf<'a> {
                 self.vcache_invalidate(vt);
                 None
             };
-            self.emit_dmem_addr(rs, byte_off);
-            if !defer {
-                self.local_get(L_RSP);
-            }
-            self.local_get(L_T0);
-            self.i32_const(15);
-            self.op(0x71);
-            self.op(0x45); // eqz (16-byte aligned)
-            self.op(0x04);
-            self.op(0x7B); // if (result v128)
-            self.local_get(L_DMEM);
-            self.local_get(L_T0);
-            self.op(0x6A);
-            self.v128_load(0, 0);
-            self.local_tee(L_VS);
-            self.local_get(L_VS);
-            self.i8x16_shuffle(SHUF_BSWAP16);
-            self.op(0x05);
-            if self.in_loop {
-                self.emit_lqv_unalign_core(L_DMEM, L_T0, old_slot, vpr_off, L_T2, L_VS);
+            if rs == 0 && (byte_off & 15) == 0 {
+                let da = (byte_off & 0xFFF) as u32;
+                if !defer {
+                    self.local_get(L_RSP);
+                }
+                self.local_get(L_DMEM);
+                self.v128_load(0, da);
+                self.local_tee(L_VS);
+                self.local_get(L_VS);
+                self.i8x16_shuffle(SHUF_BSWAP16);
             } else {
+                self.emit_dmem_addr(rs, byte_off);
+                if !defer {
+                    self.local_get(L_RSP);
+                }
+                self.local_get(L_T0);
+                self.i32_const(15);
+                self.op(0x71);
+                self.op(0x45); // eqz (16-byte aligned)
+                self.op(0x04);
+                self.op(0x7B); // if (result v128)
                 self.local_get(L_DMEM);
                 self.local_get(L_T0);
-                if let Some(os) = old_slot {
-                    self.local_get(os);
-                } else {
-                    self.local_get(L_RSP);
-                    self.v128_load(2, vpr_off);
-                }
-                self.call_helper_fn(Helper::LqvUnalign);
+                self.op(0x6A);
+                self.v128_load(0, 0);
+                self.local_tee(L_VS);
+                self.local_get(L_VS);
+                self.i8x16_shuffle(SHUF_BSWAP16);
+                self.op(0x05);
+                self.emit_lqv_unalign_core(L_DMEM, L_T0, old_slot, vpr_off, L_T2, L_VS);
+                self.op(0x0B);
             }
-            self.op(0x0B);
             if defer {
                 self.local_set(slot_opt.unwrap());
             } else {
@@ -2148,7 +2133,7 @@ impl<'a> WasmBuf<'a> {
             self.v128_store(2, vpr_off);
             self.vcache_invalidate(vt);
         } else if lop == 5 {
-            // LRV (any e): call-free inline inside hot loops, shared H_LRV outside loops.
+            // LRV (any e): call-free inline SIMD.
             let vpr_off = Rsp::OFF_VPR + (vt as u32) * 16;
             let mut_slot = self.vcache_mut_find(vt);
             let old_slot = mut_slot.or_else(|| self.vcache_find(vt));
@@ -2156,15 +2141,7 @@ impl<'a> WasmBuf<'a> {
             if mut_slot.is_none() {
                 self.local_get(L_RSP);
             }
-            if self.in_loop {
-                self.emit_lrv_core(L_DMEM, L_T0, Err(e as i32), old_slot, vpr_off, L_T1, L_VS);
-            } else {
-                self.local_get(L_DMEM);
-                self.local_get(L_T0);
-                self.i32_const(e as i32);
-                self.load_vpr_noalloc(vt);
-                self.call_helper_fn(Helper::Lrv);
-            }
+            self.emit_lrv_core(L_DMEM, L_T0, Err(e as i32), old_slot, vpr_off, L_T1, L_VS);
             if let Some(slot) = mut_slot {
                 self.local_set(slot);
             } else {
@@ -2662,34 +2639,37 @@ impl<'a> WasmBuf<'a> {
         let byte_off = off.wrapping_mul(size);
 
         if sop == 4 && e == 0 {
-            // SQV (e == 0): aligned fast path inline, unaligned slow path via H_SQV_UNALIGN.
-            self.emit_dmem_addr(rs, byte_off);
-            self.local_get(L_T0);
-            self.i32_const(15);
-            self.op(0x71);
-            self.op(0x45); // eqz
-            self.op(0x04);
-            self.op(0x40);
-            self.local_get(L_DMEM);
-            self.local_get(L_T0);
-            self.op(0x6A);
-            self.load_vpr_noalloc(vt);
-            self.local_tee(L_VS);
-            self.local_get(L_VS);
-            self.i8x16_shuffle(SHUF_BSWAP16);
-            self.v128_store(0, 0);
-            self.op(0x05);
-            if self.in_loop {
+            // SQV (e == 0): compile-time aligned constant fast path when rs == 0, else inline check.
+            if rs == 0 && (byte_off & 15) == 0 {
+                let da = (byte_off & 0xFFF) as u32;
+                self.local_get(L_DMEM);
+                self.load_vpr_noalloc(vt);
+                self.local_tee(L_VS);
+                self.local_get(L_VS);
+                self.i8x16_shuffle(SHUF_BSWAP16);
+                self.v128_store(0, da);
+            } else {
+                self.emit_dmem_addr(rs, byte_off);
+                self.local_get(L_T0);
+                self.i32_const(15);
+                self.op(0x71);
+                self.op(0x45); // eqz
+                self.op(0x04);
+                self.op(0x40);
+                self.local_get(L_DMEM);
+                self.local_get(L_T0);
+                self.op(0x6A);
+                self.load_vpr_noalloc(vt);
+                self.local_tee(L_VS);
+                self.local_get(L_VS);
+                self.i8x16_shuffle(SHUF_BSWAP16);
+                self.v128_store(0, 0);
+                self.op(0x05);
                 self.load_vpr_noalloc(vt);
                 self.local_set(L_VS);
                 self.emit_sqv_unalign_core(L_DMEM, L_T0, L_VS, L_T2, L_T1);
-            } else {
-                self.local_get(L_DMEM);
-                self.local_get(L_T0);
-                self.load_vpr_noalloc(vt);
-                self.call_helper_fn(Helper::SqvUnalign);
+                self.op(0x0B);
             }
-            self.op(0x0B);
         } else if sop == 4 && e > 0 {
             // Inline SIMD SQV for any e != 0 across ALL 4096 DMEM addresses (zero call_helper_mem!).
             let mask_ptr = crate::rsp::lqv_mask_table_ptr();
@@ -3928,26 +3908,8 @@ impl<'a> WasmBuf<'a> {
                     self.div_dp_state = Some(false);
                 }
 
-                // 3. Compute `div_out`: call-free inline inside hot loops (zero ARM64 NEON clobber!),
-                //    shared `H_DIV_CALC` outside loops to keep `run()` compact.
-                if self.in_loop {
-                    self.emit_div_calc_core(L_T0, None, sqrt, known_dp, L_T1, L_T2);
-                } else {
-                    self.local_get(L_T0);
-                    let sqrt_bit = if sqrt { 2i32 } else { 0i32 };
-                    match known_dp {
-                        Some(true) => self.i32_const(sqrt_bit | 1),
-                        Some(false) => self.i32_const(sqrt_bit),
-                        None => {
-                            self.local_get(L_T2);
-                            if sqrt_bit != 0 {
-                                self.i32_const(sqrt_bit);
-                                self.op(0x72); // or
-                            }
-                        }
-                    }
-                    self.call_helper_fn(Helper::DivCalc);
-                }
+                // 3. Compute `div_out`: call-free inline (zero ARM64 NEON clobber!).
+                self.emit_div_calc_core(L_T0, None, sqrt, known_dp, L_T1, L_T2);
                 self.local_set(L_DIV_OUT);
                 self.div_out_cached = true;
 
@@ -4065,45 +4027,22 @@ impl<'a> WasmBuf<'a> {
                     }
                     self.op(0x05);
                     if !dead_vd || !dead_accl {
-                        if self.in_loop {
-                            self.local_get(L_T0);
-                            self.i32_const(0xFF);
-                            self.op(0x71);
-                            self.emit_mask_from_u8_tos();
-                            self.local_set(L_VM0);
-                            if !dead_accl {
-                                self.local_get(L_VS);
-                                self.local_get(L_VT);
-                                self.simd(if is_add { 0x8E } else { 0x91 });
-                                self.local_get(L_VM0);
-                                self.simd(if is_add { 0x91 } else { 0x8E });
-                                self.local_set(L_ACCL);
-                            }
-                            if !dead_vd {
-                                self.emit_vadd_sub_carry_vd_core(is_add, L_VS, L_VT, L_VM0, L_VP0);
-                                self.local_set(L_VM0);
-                            }
-                        } else {
+                        self.local_get(L_T0);
+                        self.i32_const(0xFF);
+                        self.op(0x71);
+                        self.emit_mask_from_u8_tos();
+                        self.local_set(L_VM0);
+                        if !dead_accl {
                             self.local_get(L_VS);
                             self.local_get(L_VT);
-                            self.local_get(L_T0);
-                            self.i32_const(0xFF);
-                            self.op(0x71);
-                            self.call_helper_fn(if is_add {
-                                Helper::VaddCarry
-                            } else {
-                                Helper::VsubCarry
-                            });
-                            if !dead_vd {
-                                self.local_set(L_VM0);
-                            } else {
-                                self.op(0x1A);
-                            }
-                            if !dead_accl {
-                                self.local_set(L_ACCL);
-                            } else {
-                                self.op(0x1A);
-                            }
+                            self.simd(if is_add { 0x8E } else { 0x91 });
+                            self.local_get(L_VM0);
+                            self.simd(if is_add { 0x91 } else { 0x8E });
+                            self.local_set(L_ACCL);
+                        }
+                        if !dead_vd {
+                            self.emit_vadd_sub_carry_vd_core(is_add, L_VS, L_VT, L_VM0, L_VP0);
+                            self.local_set(L_VM0);
                         }
                     }
                     self.local_get(L_RSP);
@@ -5142,120 +5081,6 @@ impl<'a> WasmBuf<'a> {
     }
 }
 
-/// Emit the standalone Wasm function body (including local declarations and trailing `end`)
-/// for one shared internal cold/wrap helper, delegating to `WasmBuf`'s shared `*_core` methods.
-#[inline(never)]
-fn emit_helper_body(h: Helper) -> (u32, Vec<u8>) {
-    let mut w = WasmBuf::new(256, None);
-    let ty = match h {
-        Helper::LqvUnalign => {
-            w.uleb(2);
-            w.uleb(1);
-            w.op(0x7F); // 3: m16
-            w.uleb(1);
-            w.op(0x7B); // 4: tmp
-            w.emit_lqv_unalign_core(0, 1, Some(2), 0, 3, 4);
-            w.op(0x0B);
-            TY_IIV_V
-        }
-        Helper::SqvUnalign => {
-            w.uleb(1);
-            w.uleb(2);
-            w.op(0x7F); // 3: addr, 4: rem16
-            w.emit_sqv_unalign_core(0, 1, 2, 3, 4);
-            w.op(0x0B);
-            TY_IIV_0
-        }
-        Helper::Lrv => {
-            w.uleb(2);
-            w.uleb(1);
-            w.op(0x7F); // 4: m_eff / m16
-            w.uleb(1);
-            w.op(0x7B); // 5: tmp
-            w.emit_lrv_core(0, 1, Ok(2), Some(3), 0, 4, 5);
-            w.op(0x0B);
-            TY_IIIV_V
-        }
-        Helper::LwWrap => {
-            w.uleb(0);
-            w.emit_lw_wrap_core(0, 1);
-            w.op(0x0B);
-            TY_II_I
-        }
-        Helper::SwWrap => {
-            w.uleb(0);
-            w.emit_sw_wrap_core(0, 1, 2);
-            w.op(0x0B);
-            TY_III_0
-        }
-        Helper::LdWrap => {
-            w.uleb(0);
-            w.emit_ld_wrap_core(0, 1);
-            w.op(0x0B);
-            TY_II_V
-        }
-        Helper::SdWrap => {
-            w.uleb(1);
-            w.uleb(2);
-            w.op(0x7B); // 3: tmp_rot, 4: tmp_m
-            w.emit_sd_wrap_core(0, 1, 2, 3, 4);
-            w.op(0x0B);
-            TY_IIV_0
-        }
-        Helper::LhuWrap => {
-            w.uleb(0);
-            w.local_get(0);
-            w.i32_load8_u(4095);
-            w.i32_const(8);
-            w.op(0x74);
-            w.local_get(0);
-            w.i32_load8_u(0);
-            w.op(0x72);
-            w.op(0x0B);
-            TY_I_I
-        }
-        Helper::ShWrap => {
-            w.uleb(0);
-            w.local_get(0);
-            w.local_get(1);
-            w.i32_const(8);
-            w.op(0x76);
-            w.i32_store8(4095);
-            w.local_get(0);
-            w.local_get(1);
-            w.i32_store8(0);
-            w.op(0x0B);
-            TY_E_H
-        }
-        Helper::DivCalc => {
-            w.uleb(1);
-            w.uleb(2);
-            w.op(0x7F); // 2: data, 3: shift
-            w.emit_div_calc_core(0, Some(1), false, None, 2, 3);
-            w.op(0x0B);
-            TY_II_I
-        }
-        Helper::VaddCarry | Helper::VsubCarry => {
-            let is_add = h == Helper::VaddCarry;
-            w.uleb(1);
-            w.uleb(2);
-            w.op(0x7B); // 3: mask, 4: vp0
-            w.local_get(2);
-            w.emit_mask_from_u8_tos();
-            w.local_set(3);
-            w.local_get(0);
-            w.local_get(1);
-            w.simd(if is_add { 0x8E } else { 0x91 });
-            w.local_get(3);
-            w.simd(if is_add { 0x91 } else { 0x8E });
-            w.emit_vadd_sub_carry_vd_core(is_add, 0, 1, 3, 4);
-            w.op(0x0B);
-            TY_VVI_VV
-        }
-    };
-    (ty, w.b)
-}
-
 /// Tiny shared insertion sort for <= 32 register pinning candidates
 /// (descending by score, ascending by reg index), avoiding `slice::sort_unstable_by` Wasm bloat.
 fn sort_reg_cands(cands: &mut [(u16, u8, bool)]) {
@@ -5798,11 +5623,11 @@ fn analyze_cfg_jr(blocks: &[Block], lut: &[i16; 1024]) -> Vec<[(i32, i32); 2]> {
     jr_targets
 }
 
-/// Analyze VPR & GPR accesses across all blocks of a 1-to-10 block natural loop (plus any
+/// Analyze VPR & GPR accesses across all blocks of a 1-to-12 block natural loop (plus any
 /// inlined leaf `JAL` callees) and hoist the hottest read-only and mutable registers into
 /// pinned Wasm locals before `loop`.
 #[inline(never)]
-fn pin_loop_regs(w: &mut WasmBuf<'_>, all_blocks: &[Block], lut: &[i16; 1024], k0: usize, k1: usize) {
+fn pin_loop_regs(w: &mut WasmBuf, all_blocks: &[Block], lut: &[i16; 1024], k0: usize, k1: usize) {
     let mut vpr_reads = [0u16; 32];
     let mut vpr_writes = [0u16; 32];
     let mut gpr_reads = [0u16; 32];
@@ -6409,7 +6234,7 @@ fn analyze_block_liveness(
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn emit_inlined_leaf_callee(
-    w: &mut WasmBuf<'_>,
+    w: &mut WasmBuf,
     callee: &Block,
     target_pc: usize,
     in_loop: bool,
@@ -6471,12 +6296,12 @@ fn emit_inlined_leaf_callee(
 }
 
 /// Emit one basic block `blk` (index `cur_k`) inside outer `case_{outer_k}` (or inside an
-/// extracted loop / cold-tail function when `extracted == true`) and optional natural loop
+/// extracted loop function when `extracted == true`) and optional natural loop
 /// `loop_range = Some((k0, k1))`.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn emit_block_body(
-    w: &mut WasmBuf<'_>,
+    w: &mut WasmBuf,
     all_blocks: &[Block],
     cur_k: usize,
     outer_k: usize,
@@ -6486,6 +6311,7 @@ fn emit_block_body(
     in_flow: FlowState,
     mloop_flows: Option<&mut [FlowState; MAX_MLOOP_BLOCKS]>,
     jr_targets: &[[(i32, i32); 2]],
+    spin_desc: u32,
 ) {
     let blk = &all_blocks[cur_k];
     let n = all_blocks.len();
@@ -6498,19 +6324,10 @@ fn emit_block_body(
         }
     };
     let in_loop = loop_range.is_some();
-    let prev_in_loop = w.in_loop;
-    w.in_loop = in_loop;
     let rem_inner = loop_range.map_or(0u32, |(_, k1)| (k1 - cur_k) as u32);
     let outer_extra = if in_loop { rem_inner + 1 } else { 0 };
     let (dispatch_d, exit_d) = if extracted {
-        // Inside an extracted loop (`loop_range = Some`) or a single-block `$cold_resume` case
-        // (`loop_range = None`, `rem_inner = 0`, `outer_k = remaining tail blocks`):
-        if in_loop {
-            (rem_inner + 1, rem_inner + 2)
-        } else {
-            let rem_tail = outer_k as u32;
-            (rem_tail, rem_tail + 1)
-        }
+        (rem_inner + 1, rem_inner + 2)
     } else {
         let base_dispatch = (n - 1 - outer_k) as u32;
         let base_exit = (n - outer_k) as u32;
@@ -6543,7 +6360,6 @@ fn emit_block_body(
         w.i32_const(blk.start_pc as i32);
         w.local_set(L_PC);
         w.br(exit_d);
-        w.in_loop = prev_in_loop;
         return;
     }
 
@@ -6624,7 +6440,7 @@ fn emit_block_body(
     };
     let mut mloop_flows = mloop_flows;
 
-    // Returns `Some(depth)` if `target_blk` stays inside `loop_range` (no flush needed!).
+    // Returns `Some(depth)` if `target_blk` stays inside `loop_range` (zero register flush!).
     let inner_depth = |target_blk: i32| -> Option<u32> {
         let (k0, k1) = loop_range?;
         if target_blk == k0 as i32 {
@@ -6637,7 +6453,7 @@ fn emit_block_body(
     };
 
     // Emit an unconditional jump to `(target_blk, target_pc)` (handling inner vs outer & flushing mutables on exit).
-    let emit_target = |w: &mut WasmBuf<'_>, target_blk: i32, target_pc: usize, extra_d: u32, already_flushed: bool| {
+    let emit_target = |w: &mut WasmBuf, target_blk: i32, target_pc: usize, extra_d: u32, already_flushed: bool| {
         if let Some(id) = inner_depth(target_blk) {
             if id != 0 || extra_d != 0 || target_blk == loop_range.unwrap().0 as i32 {
                 w.br(id + extra_d);
@@ -6844,11 +6660,12 @@ fn emit_block_body(
                     w.emit_instr(delay_word, false, false, false, vco_zero, accl_zero, false, false);
                     update_flags_word(delay_word, &mut vco_zero, &mut accl_zero);
                     w.vcache_flush_all();
-                    // Inline single-block straight-line leaf `JAL` subroutines (e.g. Fast3D /
-                    // F3DEX / F3DEX2 / Factor5 `mtx_mul`) inside `$mloop` only, keeping emitted
-                    // JIT Wasm compact for V8 TurboFan while keeping inner vertex loops pinned.
-                    let inline_cb = if bop == 3 && in_loop {
+                    // Inline single-block straight-line leaf `JAL` subroutines: up to 40 instrs
+                    // inside loops (keeping inner vertex loops pinned), and up to 16 instrs in
+                    // `run()` (eliminating `JAL` + `JR $ra` `L_LUT` & `br_table` round-trips).
+                    let inline_cb = if bop == 3 {
                         inline_leaf_callee(all_blocks, lut, cur_k, branch_word, delay_word)
+                            .filter(|&cb| in_loop || all_blocks[cb].len() <= 16)
                     } else {
                         None
                     };
@@ -6879,9 +6696,19 @@ fn emit_block_body(
                         w.emit_instr(delay_word, false, false, false, vco_zero, accl_zero, false, false);
                         update_flags_word(delay_word, &mut vco_zero, &mut accl_zero);
                         w.vcache_flush_all();
-                        let tb = blk_of(target_pc);
-                        prop_flow(tb, make_out_flow(w, vco_zero, accl_zero), &mut mloop_flows);
-                        emit_target(w, tb, target_pc, 0, false);
+                        if spin_desc != 0 && (spin_desc & 7) == 5 {
+                            w.local_get(L_REM);
+                            w.i32_const(1);
+                            w.op(0x71);
+                            w.local_set(L_REM);
+                            w.i32_const(blk.start_pc as i32);
+                            w.local_set(L_PC);
+                            w.br(exit_d);
+                        } else {
+                            let tb = blk_of(target_pc);
+                            prop_flow(tb, make_out_flow(w, vco_zero, accl_zero), &mut mloop_flows);
+                            emit_target(w, tb, target_pc, 0, false);
+                        }
                     } else {
                         match bop {
                             1 => {
@@ -6943,9 +6770,46 @@ fn emit_block_body(
                         prop_flow(tb, out_flow, &mut mloop_flows);
                         prop_flow(fb, out_flow, &mut mloop_flows);
                         if let Some(tid) = inner_depth(tb) {
-                            // Taken stays inside loop (zero flush!)
-                            w.local_get(L_BR_TMP);
-                            w.br_if(tid);
+                            if spin_desc != 0 {
+                                // O(1) invariant polling-loop fold inside JIT: fold all remaining
+                                // full iterations (`rem % len`) and exit immediately.
+                                let kind = spin_desc & 7;
+                                w.local_get(L_BR_TMP);
+                                w.op(0x04); // if taken
+                                w.op(0x40);
+                                if kind == 2 {
+                                    w.load_gpr(((spin_desc >> 4) & 31) as usize);
+                                    w.op(0x04); // if newly-loaded MFC0 value != 0
+                                    w.op(0x40);
+                                    w.local_get(L_REM);
+                                    w.i32_const(1);
+                                    w.op(0x71); // i32.and
+                                    w.local_set(L_REM);
+                                    w.i32_const(blk.start_pc as i32);
+                                    w.local_set(L_PC);
+                                    w.br(exit_d + 2);
+                                    w.op(0x0B);
+                                    w.br(tid + 1);
+                                } else {
+                                    w.local_get(L_REM);
+                                    if kind == 4 {
+                                        w.i32_const(3);
+                                        w.op(0x71); // i32.and (rem % 4)
+                                    } else {
+                                        w.i32_const(3);
+                                        w.op(0x70); // i32.rem_u (rem % 3)
+                                    }
+                                    w.local_set(L_REM);
+                                    w.i32_const(blk.start_pc as i32);
+                                    w.local_set(L_PC);
+                                    w.br(exit_d + 1);
+                                }
+                                w.op(0x0B);
+                            } else {
+                                // Taken stays inside loop (zero flush!)
+                                w.local_get(L_BR_TMP);
+                                w.br_if(tid);
+                            }
                             emit_target(w, fb, fall_pc, 0, false);
                         } else if inner_depth(fb).is_some() {
                             // Taken exits loop; fallthrough stays inside loop (zero flush!)
@@ -6997,12 +6861,11 @@ fn emit_block_body(
             }
         }
     }
-    w.in_loop = prev_in_loop;
 }
 
 /// Emit the shared exit epilogue storing `ACC0`, `ACC1`, `ACCL`, `PC`, and `NEXT_PC` into `Rsp`.
 #[inline(never)]
-fn emit_exit_stores(w: &mut WasmBuf<'_>) {
+fn emit_exit_stores(w: &mut WasmBuf) {
     w.local_get(L_RSP);
     w.local_get(L_ACC0);
     w.v128_store(2, Rsp::OFF_ACC_HI_MD);
@@ -7024,22 +6887,160 @@ fn emit_exit_stores(w: &mut WasmBuf<'_>) {
     w.i32_store16(1, Rsp::OFF_NEXT_PC);
 }
 
+/// Detect an O(1)-foldable quiet invariant polling self-loop directly from `blk` at JIT
+/// compile time (zero runtime overhead on non-spin blocks).
+fn detect_block_spin(blk: &Block) -> u32 {
+    let Term::Branch {
+        branch_pc,
+        branch_word,
+        delay_word,
+    } = blk.term
+    else {
+        return 0;
+    };
+    let is_mfc0 = |w: u32| -> Option<(u32, u32)> {
+        if (w >> 21) == 0x200 {
+            let rt = (w >> 16) & 31;
+            let rd = (w >> 11) & 31;
+            if rt != 0 {
+                return Some((rt, rd));
+            }
+        }
+        None
+    };
+    let is_nz_br = |w: u32, reg: u32| -> bool {
+        let op = w >> 26;
+        let rs = (w >> 21) & 31;
+        let rt = (w >> 16) & 31;
+        (op == 5 && ((rs == reg && rt == 0) || (rs == 0 && rt == reg))) || (op == 7 && rs == reg)
+    };
+    let _ = branch_pc;
+    match blk.body.len() {
+        0 => {
+            // Pattern 5: BEQ $0, $0 -> self; NOP
+            if (branch_word >> 26) == 4
+                && ((branch_word >> 21) & 31) == 0
+                && ((branch_word >> 16) & 31) == 0
+                && delay_word == 0
+            {
+                return 5;
+            }
+            // Pattern 2: BNE/BGTZ rt,$0 -> self; MFC0 rt, SP_DMA_FULL|SP_DMA_BUSY
+            if let Some((rt, rd)) = is_mfc0(delay_word) {
+                if (rd == 5 || rd == 6) && is_nz_br(branch_word, rt) {
+                    return 2 | (rt << 4) | (rd << 9);
+                }
+            }
+            0
+        }
+        1 if delay_word == 0 => {
+            if let Some((rt, rd)) = is_mfc0(blk.body[0]) {
+                // Pattern 1: MFC0 rt, SP_DMA_FULL|SP_DMA_BUSY; BNE/BGTZ rt -> self; NOP
+                if (rd == 5 || rd == 6) && is_nz_br(branch_word, rt) {
+                    return 1 | (rt << 4) | (rd << 9);
+                }
+                // Pattern 3: MFC0 rt, DPC_*; BEQ/BNE rt, rs -> self (rs != rt); NOP
+                if (8..=11).contains(&rd) {
+                    let op = branch_word >> 26;
+                    if op == 4 || op == 5 {
+                        let rs1 = (branch_word >> 21) & 31;
+                        let rt1 = (branch_word >> 16) & 31;
+                        if (rs1 == rt && rt1 != rt) || (rt1 == rt && rs1 != rt) {
+                            return 3 | (rt << 4) | (rd << 9);
+                        }
+                    }
+                }
+            }
+            0
+        }
+        2 if delay_word == 0 => {
+            // Pattern 4: MFC0 rt, DPC_*; ANDI rt, rt, imm; BNE/BGTZ rt -> self; NOP
+            if let Some((rt, rd)) = is_mfc0(blk.body[0]) {
+                let w1 = blk.body[1];
+                if (8..=11).contains(&rd)
+                    && (w1 >> 26) == 12
+                    && ((w1 >> 21) & 31) == rt
+                    && ((w1 >> 16) & 31) == rt
+                    && is_nz_br(branch_word, rt)
+                {
+                    return 4 | (rt << 4) | (rd << 9);
+                }
+            }
+            0
+        }
+        _ => 0,
+    }
+}
+
+/// True if any block outside `k0..=k1` has a direct static edge into `k0+1..=k1`.
+/// When true, `emit_extracted_loop` enables direct mid-loop entry via `L_BLK` (avoiding
+/// unpinned resume round-trips); when false, `emit_extracted_loop` omits the `L_BLK` branch
+/// inside `loop $mloop` and propagates full cross-block `FlowState` (`vco_zero`/`accl_zero`/`div_dp`).
+fn loop_has_ext_in(blocks: &[Block], lut: &[i16; 1024], k0: usize, k1: usize) -> bool {
+    if k0 >= k1 {
+        return false;
+    }
+    let n = blocks.len();
+    let in_tail = |pc: usize| -> bool {
+        let b = lut[pc & 1023];
+        b > k0 as i16 && (b as usize) <= k1 && (b as usize) < n
+    };
+    for (src, blk) in blocks.iter().enumerate() {
+        if src >= k0 && src <= k1 {
+            continue;
+        }
+        match blk.term {
+            Term::Fallthrough { next_pc } => {
+                if in_tail(next_pc) {
+                    return true;
+                }
+            }
+            Term::Branch {
+                branch_pc,
+                branch_word,
+                ..
+            } => {
+                let bop = branch_word >> 26;
+                let d = (branch_pc + 1) & 1023;
+                let fall_pc = (branch_pc + 2) & 1023;
+                if bop == 2 || bop == 3 {
+                    if in_tail((branch_word as usize) & 1023)
+                        || (bop == 3 && in_tail(fall_pc))
+                    {
+                        return true;
+                    }
+                } else if bop != 0 {
+                    let target_pc =
+                        ((d as i32).wrapping_add(branch_word as i16 as i32) as usize) & 1023;
+                    if in_tail(target_pc) || in_tail(fall_pc) {
+                        return true;
+                    }
+                }
+            }
+            Term::BranchUnsafeDelay { .. } => {}
+        }
+    }
+    false
+}
+
 /// Emit a dedicated internal Wasm function for a hot 1-to-12 block compute loop `k0..=k1`
-/// so V8 TurboFan compiles it independently with full register pinning, zero internal helper
-/// calls on hot paths, and zero interference from surrounding microcode blocks.
+/// so V8 TurboFan compiles it independently with full register pinning and zero internal
+/// helper calls on hot paths. When `direct_mid_entry` is true, `blk` (`0` = header `k0`,
+/// `1..=m` = `k0+blk`) enters mid-loop directly with pinned registers; when false, the loop
+/// body omits the `L_BLK` dispatch check and propagates full cross-block `FlowState`.
 /// Signature (`TY_LOOP`):
-/// `(rsp, dmem, rem, lut, _blk, acc0, acc1, accl) -> (next_blk_or_neg1, rem, acc0, acc1, accl)`
+/// `(rsp, dmem, rem, lut, blk, acc0, acc1, accl) -> (next_blk_or_neg1, rem, acc0, acc1, accl)`
 #[inline(never)]
 fn emit_extracted_loop(
-    pool: &mut HelperPool,
+    pool: &mut LoopPool,
     blocks: &[Block],
     lut: &[i16; 1024],
     k0: usize,
     k1: usize,
+    direct_mid_entry: bool,
     jr_targets: &[[(i32, i32); 2]],
 ) -> u32 {
-    let fn_id = pool.reserve_loop();
-    let mut lw = WasmBuf::new((k1 - k0 + 1) * 256 + 256, Some(pool));
+    let mut lw = WasmBuf::new((k1 - k0 + 1) * 256 + 256);
     // Local declarations: params 0..8 are (5 x i32, 3 x v128), so locals start at 8 (L_PC).
     lw.uleb(2);
     lw.uleb(7 + GC_SLOTS as u32);
@@ -7065,13 +7066,45 @@ fn emit_extracted_loop(
         lw.op(0x02); // inner forward block $mb_j
         lw.op(0x40);
     }
+    if direct_mid_entry && k0 < k1 {
+        // Direct mid-loop entry when `L_BLK != 0` (`1..=k1-k0`): clears `L_BLK = 0` so
+        // back-edges fall directly into `k0`, and enters `$mb_{k0 + L_BLK}` with full
+        // pinned registers intact (eliminating `$cold_resume` entirely).
+        let m = k1 - k0;
+        lw.local_get(L_BLK);
+        lw.op(0x04); // if (L_BLK != 0)
+        lw.op(0x40);
+        lw.local_get(L_BLK);
+        lw.i32_const(1);
+        lw.op(0x6B); // L_BLK - 1
+        lw.local_set(L_T0);
+        lw.i32_const(0);
+        lw.local_set(L_BLK);
+        lw.local_get(L_T0);
+        lw.op(0x0E); // br_table
+        lw.uleb(m as u32);
+        for idx in 0..m {
+            lw.uleb((idx + 1) as u32);
+        }
+        lw.uleb(0);
+        lw.op(0x0B); // end if
+    }
     let mut mloop_flows = [FlowState::default(); MAX_MLOOP_BLOCKS];
     mloop_flows[0] = FlowState::cold();
     for j in k0..=k1 {
         if j > k0 {
             lw.op(0x0B); // end $mb_j -> body of block j
         }
-        let cur_flow = mloop_flows[j - k0];
+        let spin_desc = if k0 == k1 {
+            detect_block_spin(&blocks[j])
+        } else {
+            0
+        };
+        let (cur_flow, flows_opt) = if direct_mid_entry {
+            (FlowState::cold(), None)
+        } else {
+            (mloop_flows[j - k0], Some(&mut mloop_flows))
+        };
         emit_block_body(
             &mut lw,
             blocks,
@@ -7081,8 +7114,9 @@ fn emit_extracted_loop(
             Some((k0, k1)),
             true,
             cur_flow,
-            if k0 < k1 { Some(&mut mloop_flows) } else { None },
+            flows_opt,
             jr_targets,
+            spin_desc,
         );
     }
     lw.op(0x0B); // end loop $mloop
@@ -7116,102 +7150,11 @@ fn emit_extracted_loop(
     lw.local_get(L_ACCL);
     lw.op(0x0B); // end function
 
-    let body = lw.b;
-    pool.finish_loop(fn_id, body);
-    fn_id
-}
-
-/// Emit a single lazy cold-resume function holding fallback blocks `k0+1..=k1` for all
-/// extracted multi-block loops (executed only when a budget exit or external jump enters
-/// mid-loop), eliminating ~12-18 KB of duplicate loop blocks from `run()`.
-#[inline(never)]
-fn emit_cold_resume(
-    pool: &mut HelperPool,
-    fn_id: u32,
-    blocks: &[Block],
-    lut: &[i16; 1024],
-    tail_blks: &[usize],
-    jr_targets: &[[(i32, i32); 2]],
-) {
-    let m = tail_blks.len();
-    let mut cw = WasmBuf::new(m * 160 + 256, Some(pool));
-    cw.uleb(2);
-    cw.uleb(7 + GC_SLOTS as u32);
-    cw.op(0x7F);
-    cw.uleb(10 + VC_SLOTS as u32);
-    cw.op(0x7B);
-
-    // block $exit_delay (rem_tail + 2)
-    cw.op(0x02);
-    cw.op(0x40);
-    // block $exit (rem_tail + 1)
-    cw.op(0x02);
-    cw.op(0x40);
-    // block $dispatch (rem_tail): L_BLK holds global next_blk >= 0
-    cw.op(0x02);
-    cw.op(0x40);
-    for _ in 0..m {
-        cw.op(0x02);
-        cw.op(0x40);
-    }
-    cw.local_get(L_BLK);
-    cw.op(0x0E);
-    cw.uleb(m as u32);
-    for i in 0..m {
-        cw.uleb(i as u32);
-    }
-    cw.uleb((m + 1) as u32); // default -> $exit
-
-    for (i, &k) in tail_blks.iter().enumerate() {
-        cw.op(0x0B); // end case_i
-        cw.vcache_clear();
-        cw.gcache_clear();
-        // Remaining nested cases after this one = (m - 1 - i), plus `$dispatch` is right outside them!
-        let rem_tail = m - 1 - i;
-        emit_block_body(
-            &mut cw,
-            blocks,
-            k,
-            rem_tail,
-            lut,
-            None,
-            true,
-            FlowState::cold(),
-            None,
-            jr_targets,
-        );
-    }
-    cw.op(0x0B); // end block $dispatch -> return global L_BLK to `run()`
-    cw.local_get(L_BLK);
-    cw.local_get(L_REM);
-    cw.local_get(L_ACC0);
-    cw.local_get(L_ACC1);
-    cw.local_get(L_ACCL);
-    cw.op(0x0F);
-
-    cw.op(0x0B); // end block $exit
-    cw.local_get(L_PC);
-    cw.i32_const(1);
-    cw.op(0x6A);
-    cw.i32_const(1023);
-    cw.op(0x71);
-    cw.local_set(L_BR_TMP);
-
-    cw.op(0x0B); // end block $exit_delay
-    emit_exit_stores(&mut cw);
-    cw.i32_const(-1);
-    cw.local_get(L_REM);
-    cw.local_get(L_ACC0);
-    cw.local_get(L_ACC1);
-    cw.local_get(L_ACCL);
-    cw.op(0x0B);
-
-    let body = cw.b;
-    pool.finish_loop(fn_id, body);
+    pool.push_loop(lw.b)
 }
 
 #[inline(never)]
-fn emit_call_ty_loop(w: &mut WasmBuf<'_>, fn_id: u32, blk_arg: i32, dispatch_d: u32) {
+fn emit_call_ty_loop(w: &mut WasmBuf, fn_id: u32, blk_arg: i32, dispatch_d: u32) {
     w.local_get(L_RSP);
     w.local_get(L_DMEM);
     w.local_get(L_REM);
@@ -7261,21 +7204,13 @@ pub(crate) fn emit_wasm(cache: &ImemCache, out: &mut Vec<u8>) {
     // Magic + version 1
     out.extend_from_slice(&[0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00]);
 
-    // Section 1: Type section (11 fixed types: TY_E_H..=TY_VVI_VV)
+    // Section 1: Type section (3 fixed types: TY_E_H, TY_RUN, TY_LOOP)
     #[rustfmt::skip]
     let type_sec: &[u8] = &[
-        11,
+        3,
         0x60, 2, 0x7F, 0x7F, 0,
         0x60, 5, 0x7F, 0x7F, 0x7F, 0x7F, 0x7F, 1, 0x7F,
         0x60, 8, 0x7F, 0x7F, 0x7F, 0x7F, 0x7F, 0x7B, 0x7B, 0x7B, 5, 0x7F, 0x7F, 0x7B, 0x7B, 0x7B,
-        0x60, 3, 0x7F, 0x7F, 0x7B, 1, 0x7B,
-        0x60, 3, 0x7F, 0x7F, 0x7B, 0,
-        0x60, 4, 0x7F, 0x7F, 0x7F, 0x7B, 1, 0x7B,
-        0x60, 2, 0x7F, 0x7F, 1, 0x7F,
-        0x60, 3, 0x7F, 0x7F, 0x7F, 0,
-        0x60, 2, 0x7F, 0x7F, 1, 0x7B,
-        0x60, 1, 0x7F, 1, 0x7F,
-        0x60, 3, 0x7B, 0x7B, 0x7F, 2, 0x7B, 0x7B,
     ];
     push_section(out, 1, type_sec);
 
@@ -7287,9 +7222,9 @@ pub(crate) fn emit_wasm(cache: &ImemCache, out: &mut Vec<u8>) {
     ];
     push_section(out, 2, &import_sec);
 
-    let mut pool = HelperPool::new();
+    let mut pool = LoopPool::new();
     let run_body = if n == 0 {
-        let mut w = WasmBuf::new(32, None);
+        let mut w = WasmBuf::new(32);
         w.uleb(0);
         w.local_get(L_REM);
         w.op(0x0B);
@@ -7306,12 +7241,10 @@ pub(crate) fn emit_wasm(cache: &ImemCache, out: &mut Vec<u8>) {
             }
         };
 
-        // Pre-scan extracted multi-block loops so their rare mid-loop resume tails `k0+1..=k1`
-        // can be outlined into a single lazy `$cold_resume` function instead of bloating `run()`.
-        let mut tail_blks: Vec<usize> = Vec::new();
-        let mut tail_slot = vec![-1i16; n];
         let mut mloop_end_at = vec![0u16; n];
         let mut is_self_loop = vec![false; n];
+        let mut is_extracted = vec![false; n];
+        let mut tail_loop: Vec<(u32, i32)> = vec![(0, 0); n];
         let mut covered_until = 0usize;
         for (k, blk) in blocks.iter().enumerate() {
             let sl = match blk.term {
@@ -7333,21 +7266,28 @@ pub(crate) fn emit_wasm(cache: &ImemCache, out: &mut Vec<u8>) {
                     mloop_end_at[k] = k1 as u16;
                     covered_until = k1 + 1;
                     if extract_loops {
-                        for j in (k + 1)..=k1 {
-                            tail_slot[j] = tail_blks.len() as i16;
-                            tail_blks.push(j);
-                        }
+                        is_extracted[k] = true;
                     }
+                }
+            } else if extract_loops && sl && k >= covered_until && blk.len() > 0 {
+                let mut vec_ops_single = 0usize;
+                for &instr in &blk.body {
+                    if matches!(instr >> 26, 0x12 | 0x32 | 0x3A) {
+                        vec_ops_single += 1;
+                    }
+                }
+                if let Term::Branch { delay_word, .. } = blk.term {
+                    if matches!(delay_word >> 26, 0x12 | 0x32 | 0x3A) {
+                        vec_ops_single += 1;
+                    }
+                }
+                if vec_ops_single >= 12 {
+                    is_extracted[k] = true;
                 }
             }
         }
-        let cold_resume_fn = if !tail_blks.is_empty() {
-            Some(pool.reserve_loop())
-        } else {
-            None
-        };
 
-        let mut w = WasmBuf::new(n * 140 + 512, Some(&mut pool));
+        let mut w = WasmBuf::new(n * 140 + 512);
         w.uleb(3);
         w.uleb(3);
         w.op(0x7B);
@@ -7392,56 +7332,50 @@ pub(crate) fn emit_wasm(cache: &ImemCache, out: &mut Vec<u8>) {
             w.vcache_clear();
             w.gcache_clear();
 
-            if tail_slot[k] >= 0 {
+            if tail_loop[k].0 != 0 {
                 emit_call_ty_loop(
                     &mut w,
-                    cold_resume_fn.unwrap(),
-                    i32::from(tail_slot[k]),
+                    tail_loop[k].0,
+                    tail_loop[k].1,
                     (n - 1 - k) as u32,
                 );
                 continue;
             }
 
             let sl = is_self_loop[k];
-            let mut vec_ops_single = 0usize;
-            if sl && blk.len() > 0 {
-                for &instr in &blk.body {
-                    if matches!(instr >> 26, 0x12 | 0x32 | 0x3A) {
-                        vec_ops_single += 1;
-                    }
-                }
-                if let Term::Branch { delay_word, .. } = blk.term {
-                    if matches!(delay_word >> 26, 0x12 | 0x32 | 0x3A) {
-                        vec_ops_single += 1;
-                    }
-                }
-            }
-
             let mloop_k1 = mloop_end_at[k] as usize;
-            let extract_range = if extract_loops {
-                if sl && blk.len() > 0 && vec_ops_single >= 12 {
-                    Some((k, k))
-                } else if mloop_k1 > k {
+            let extract_range = if extract_loops && is_extracted[k] {
+                if mloop_k1 > k {
                     Some((k, mloop_k1))
                 } else {
-                    None
+                    Some((k, k))
                 }
             } else {
                 None
             };
 
             if let Some((k0, k1)) = extract_range {
+                let direct_mid_entry = loop_has_ext_in(&blocks, lut, k0, k1);
                 let loop_fn = emit_extracted_loop(
-                    w.pool.as_mut().unwrap(),
+                    &mut pool,
                     &blocks,
                     lut,
                     k0,
                     k1,
+                    direct_mid_entry,
                     &jr_targets,
                 );
+                if direct_mid_entry {
+                    for j in (k0 + 1)..=k1 {
+                        tail_loop[j] = (loop_fn, (j - k0) as i32);
+                    }
+                }
                 emit_call_ty_loop(&mut w, loop_fn, 0, (n - 1 - k) as u32);
             } else if sl && blk.len() > 0 {
-                pin_loop_regs(&mut w, &blocks, lut, k, k);
+                let spin_desc = detect_block_spin(blk);
+                if spin_desc == 0 {
+                    pin_loop_regs(&mut w, &blocks, lut, k, k);
+                }
                 w.op(0x03); // loop $self
                 w.op(0x40);
                 emit_block_body(
@@ -7455,6 +7389,7 @@ pub(crate) fn emit_wasm(cache: &ImemCache, out: &mut Vec<u8>) {
                     FlowState::cold(),
                     None,
                     &jr_targets,
+                    spin_desc,
                 );
                 w.op(0x0B); // end loop $self
             } else if mloop_k1 > k {
@@ -7483,6 +7418,7 @@ pub(crate) fn emit_wasm(cache: &ImemCache, out: &mut Vec<u8>) {
                         cur_flow,
                         Some(&mut mloop_flows),
                         &jr_targets,
+                        0,
                     );
                 }
                 w.op(0x0B); // end loop $mloop
@@ -7498,6 +7434,7 @@ pub(crate) fn emit_wasm(cache: &ImemCache, out: &mut Vec<u8>) {
                     FlowState::cold(),
                     None,
                     &jr_targets,
+                    0,
                 );
             }
         }
@@ -7517,20 +7454,16 @@ pub(crate) fn emit_wasm(cache: &ImemCache, out: &mut Vec<u8>) {
 
         w.local_get(L_REM);
         w.op(0x0B);
-        let run_b = w.b;
-        if let Some(cfn) = cold_resume_fn {
-            emit_cold_resume(&mut pool, cfn, &blocks, lut, &tail_blks, &jr_targets);
-        }
-        run_b
+        w.b
     };
 
-    // Section 3: Function section (func 1 = TY_RUN, funcs 2.. = pool.funcs)
+    // Section 3: Function section (func 1 = TY_RUN, funcs 2.. = TY_LOOP)
     let total_funcs = 1 + pool.funcs.len();
     let mut fn_sec = Vec::with_capacity(total_funcs + 4);
     push_uleb_vec(&mut fn_sec, total_funcs as u32);
     push_uleb_vec(&mut fn_sec, TY_RUN);
-    for &(ty, _) in &pool.funcs {
-        push_uleb_vec(&mut fn_sec, ty);
+    for _ in 0..pool.funcs.len() {
+        push_uleb_vec(&mut fn_sec, TY_LOOP);
     }
     push_section(out, 3, &fn_sec);
 
@@ -7538,12 +7471,12 @@ pub(crate) fn emit_wasm(cache: &ImemCache, out: &mut Vec<u8>) {
     push_section(out, 7, &[1, 3, b'r', b'u', b'n', 0x00, 1]);
 
     // Section 10: Code section
-    let total_body_bytes: usize = run_body.len() + pool.funcs.iter().map(|(_, b)| b.len() + 5).sum::<usize>();
+    let total_body_bytes: usize = run_body.len() + pool.funcs.iter().map(|b| b.len() + 5).sum::<usize>();
     let mut code_sec = Vec::with_capacity(total_body_bytes + 16);
     push_uleb_vec(&mut code_sec, total_funcs as u32);
     push_uleb_vec(&mut code_sec, run_body.len() as u32);
     code_sec.extend_from_slice(&run_body);
-    for (_, body) in &pool.funcs {
+    for body in &pool.funcs {
         push_uleb_vec(&mut code_sec, body.len() as u32);
         code_sec.extend_from_slice(body);
     }
@@ -8168,11 +8101,143 @@ mod tests {
         }
         assert_eq!(fn_types.len(), fn_sizes.len());
         assert_eq!(fn_types[0], TY_RUN);
-        // Must contain: run + cold_resume + extracted loop (2+ TY_LOOP) + lazy cold helpers!
+        // Call-free run() + extracted TY_LOOP function(s), zero out-of-line cold helpers or $cold_resume!
         let loop_fns = fn_types.iter().filter(|&&t| t == TY_LOOP).count();
-        assert!(loop_fns >= 2, "expected cold_resume + extracted loop, got {loop_fns}");
-        assert!(fn_types.len() >= 5, "expected lazy helpers + loop + cold_resume, got {}", fn_types.len());
+        assert_eq!(loop_fns, 1, "expected 1 extracted TY_LOOP function, got {loop_fns}");
+        assert_eq!(fn_types.len(), 2, "expected only run + extracted loop (no cold helpers), got {}", fn_types.len());
         let total_code: usize = fn_sizes.iter().sum();
         assert!(fn_sizes[0] < total_code, "run() must be smaller than total multi-function code");
+        assert!(!loop_has_ext_in(&blocks, &cache.jit_lut, loop_blk, k1));
+    }
+
+    #[test]
+    fn detects_polling_spin_patterns_and_direct_mid_entry_loops() {
+        // Pattern 1: MFC0 r11, SP_DMA_BUSY(c6); BNE r11, r0, -2; NOP
+        let p1 = Block {
+            start_pc: 0x10,
+            body: vec![(0x10 << 26) | (11 << 16) | (6 << 11)],
+            term: Term::Branch {
+                branch_pc: 0x11,
+                branch_word: (5 << 26) | (11 << 21) | 0xFFFE,
+                delay_word: 0,
+            },
+        };
+        assert_eq!(detect_block_spin(&p1) & 7, 1);
+
+        // Pattern 2: BNE r1, r0, -1; MFC0 r1, SP_DMA_BUSY(c6)
+        let p2 = Block {
+            start_pc: 0x20,
+            body: vec![],
+            term: Term::Branch {
+                branch_pc: 0x20,
+                branch_word: (5 << 26) | (1 << 21) | 0xFFFF,
+                delay_word: (0x10 << 26) | (1 << 16) | (6 << 11),
+            },
+        };
+        assert_eq!(detect_block_spin(&p2) & 7, 2);
+
+        // Pattern 3: MFC0 r23, DPC_CUR(c10); BEQ r23, r19, -2; NOP
+        let p3 = Block {
+            start_pc: 0x30,
+            body: vec![(0x10 << 26) | (23 << 16) | (10 << 11)],
+            term: Term::Branch {
+                branch_pc: 0x31,
+                branch_word: (4 << 26) | (23 << 21) | (19 << 16) | 0xFFFE,
+                delay_word: 0,
+            },
+        };
+        assert_eq!(detect_block_spin(&p3) & 7, 3);
+
+        // Pattern 4: MFC0 r20, DPC_STATUS(c11); ANDI r20, r20, 0x100; BNE r20, r0, -3; NOP
+        let p4 = Block {
+            start_pc: 0x40,
+            body: vec![
+                (0x10 << 26) | (20 << 16) | (11 << 11),
+                (12 << 26) | (20 << 21) | (20 << 16) | 0x100,
+            ],
+            term: Term::Branch {
+                branch_pc: 0x42,
+                branch_word: (5 << 26) | (20 << 21) | 0xFFFD,
+                delay_word: 0,
+            },
+        };
+        assert_eq!(detect_block_spin(&p4) & 7, 4);
+
+        // Pattern 5: BEQ r0, r0, -1; NOP
+        let p5 = Block {
+            start_pc: 0x50,
+            body: vec![],
+            term: Term::Branch {
+                branch_pc: 0x50,
+                branch_word: (4 << 26) | 0xFFFF,
+                delay_word: 0,
+            },
+        };
+        assert_eq!(detect_block_spin(&p5) & 7, 5);
+
+        // Non-spin loop: ADDIU r1, r1, -1; BNE r1, r0, -2; NOP
+        let non_spin = Block {
+            start_pc: 0x60,
+            body: vec![0x2421_FFFF],
+            term: Term::Branch {
+                branch_pc: 0x61,
+                branch_word: (5 << 26) | (1 << 21) | 0xFFFE,
+                delay_word: 0,
+            },
+        };
+        assert_eq!(detect_block_spin(&non_spin), 0);
+
+        // Multi-entry >32-block module with an external branch directly into the middle of an
+        // extracted 2-block loop + $zero-base constant DMEM ops + tiny leaf JAL in run().
+        let mut rsp = Rsp::new();
+        let vop = |f: u32, vd: u32, vs: u32, vt: u32, e: u32| -> u32 {
+            (0x12 << 26) | (1 << 25) | (e << 21) | (vt << 16) | (vs << 11) | (vd << 6) | f
+        };
+        let mut prog = Vec::new();
+        // Placeholder external jump into loop's second block (patched below)
+        prog.push(0); // 0: J loop_mid (patched)
+        prog.push(0); // 1: delay NOP
+        // Tiny leaf subroutine (3 instrs <= 16 -> inlined in run())
+        let leaf_pc = prog.len();
+        prog.push((0x23 << 26) | (2 << 16) | 0x10); // LW r2, 0x10(r0)
+        prog.push((31 << 21) | 8); // JR $ra
+        prog.push((0x2B << 26) | (2 << 16) | 0x20); // delay SW r2, 0x20(r0)
+        for i in 0..34u32 {
+            if i == 0 {
+                prog.push((3 << 26) | (leaf_pc as u32)); // JAL leaf (inlined in run!)
+                prog.push(0);
+            } else {
+                prog.push((4 << 26) | (4 << 21) | 1);
+                prog.push(0);
+            }
+        }
+        let loop_k0_pc = prog.len();
+        for _ in 0..4 {
+            prog.push(vop(0x10, 5, 5, 6, 0));
+        }
+        prog.push((4 << 26) | (5 << 21) | 1); // BEQ r5, r0, +1 -> loop_mid
+        prog.push(0);
+        let loop_mid_pc = prog.len();
+        for _ in 0..4 {
+            prog.push(vop(0x00, 6, 5, 6, 0));
+        }
+        prog.push((9 << 26) | (3 << 21) | (3 << 16) | 0xFFFF);
+        let bne_pc = prog.len();
+        let rel = (loop_k0_pc as i32) - (bne_pc as i32 + 1);
+        prog.push((5 << 26) | (3 << 21) | ((rel as u16) as u32));
+        prog.push(0);
+        prog.push(0x0000_000D);
+        prog[0] = (2 << 26) | (loop_mid_pc as u32);
+        for (i, w) in prog.iter().enumerate() {
+            rsp.imem[i * 4..i * 4 + 4].copy_from_slice(&w.to_be_bytes());
+        }
+        let cache = rsp.jit_active_cache();
+        let blocks = build_blocks(&cache);
+        let k0 = cache.jit_lut[loop_k0_pc] as usize;
+        let k1 = find_multi_loop_end(&blocks, &cache.jit_lut, k0).expect("2-block loop");
+        assert!(loop_has_ext_in(&blocks, &cache.jit_lut, k0, k1));
+        let mut wasm = Vec::new();
+        emit_wasm(&cache, &mut wasm);
+        assert_eq!(&wasm[0..8], &[0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00]);
     }
 }
