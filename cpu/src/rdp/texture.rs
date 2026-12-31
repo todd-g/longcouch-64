@@ -110,11 +110,11 @@ fn t16(tmem: &[u16; 2048], i: u32) -> u32 {
     u32::from(tmem[i as usize & 0x7ff])
 }
 
-#[inline(never)]
+#[inline]
 fn texel_mask_s(t: &Tile, s: i32) -> i32 {
     (s ^ ((s & t.s_mirror_bit) - 1).max(0)) & t.s_mask_and
 }
-#[inline(never)]
+#[inline]
 fn texel_mask_t(t: &Tile, v: i32) -> i32 {
     (v ^ ((v & t.t_mirror_bit) - 1).max(0)) & t.t_mask_and
 }
@@ -1063,6 +1063,8 @@ fn mask_st_quad_vals(t: &Tile, no_mirror: bool, si: i32, ti: i32) -> (i32, i32, 
 
 /// Compact unified bilinear sampler for non-RGBA16 non-TLUT formats (`kind`: 0=RGBA32,
 /// 1=IA8, 2=IA16, 3=IA4, 4=I4/RGBA4, 5=I8/CI8/RGBA8).
+/// Specializes `RGBA32` (`kind == 0`, hot on 32-bit 2D/HUD sprites) with hoisted `const_t`
+/// while keeping `IA`/`I` formats in a single compact loop.
 #[inline(never)]
 fn sample_quad_other(
     c: &Ctx,
@@ -1070,11 +1072,99 @@ fn sample_quad_other(
     tm: &[u16; 2048],
     kind: u8,
     no_mirror: bool,
+    const_t: bool,
     st_work: &[[i32; 2]],
     out: &mut [[i32; 4]],
 ) {
     let n = st_work.len();
     let mid = c.mid_texel;
+    let s_ma = t.s_mask_and;
+
+    if kind == 0 && const_t {
+        let base_off = t.offset >> 1;
+        let base_str = t.stride >> 1;
+        #[inline(always)]
+        fn store_rgba32(wb: u32, dst: &mut [i32; 4]) {
+            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+            unsafe {
+                std::arch::wasm32::v128_store(dst.as_mut_ptr().cast(), convert_rgba32_v128(wb));
+            }
+            #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+            {
+                *dst = convert_rgba32(wb);
+            }
+        }
+        #[inline(always)]
+        fn store_bilerp_rgba32(wb: u32, w10: u32, w01: u32, f0: i32, f1: i32, dst: &mut [i32; 4]) {
+            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+            unsafe {
+                std::arch::wasm32::v128_store(
+                    dst.as_mut_ptr().cast(),
+                    bilerp3_rgba32_v128(wb, w10, w01, f0, f1),
+                );
+            }
+            #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+            {
+                *dst = bilerp3_rgba32(wb, w10, w01, f0, f1);
+            }
+        }
+        let tc = st_work[0][1];
+        let frac1 = tc & 31;
+        let (_, _, t0, t1) = mask_st_quad_vals(t, no_mirror, 0, tc >> 5);
+        let row0 = base_off.wrapping_add(base_str.wrapping_mul(t0 as u32));
+        let x0 = ((t0 as u32 & 1) << 1) ^ 1;
+        if frac1 == 0 {
+            for k in 0..n {
+                let s = st_work[k][0];
+                let frac0 = s & 31;
+                let si = s >> 5;
+                let s0 = if no_mirror { si & s_ma } else { mask_s_val(t, si) };
+                let wb = rgba32_w(tm, row0, x0, s0);
+                if frac0 == 0 {
+                    store_rgba32(wb, &mut out[k]);
+                } else {
+                    let s1 = if no_mirror { (si + 1) & s_ma } else { mask_s_val(t, si + 1) };
+                    let w10 = rgba32_w(tm, row0, x0, s1);
+                    if w10 == wb {
+                        store_rgba32(wb, &mut out[k]);
+                    } else {
+                        store_bilerp_rgba32(wb, w10, wb, frac0, 0, &mut out[k]);
+                    }
+                }
+            }
+            return;
+        }
+        let row1 = base_off.wrapping_add(base_str.wrapping_mul(t1 as u32));
+        let x1 = ((t1 as u32 & 1) << 1) ^ 1;
+        let mid_row = mid && frac1 == 0x10;
+        for k in 0..n {
+            let s = st_work[k][0];
+            let frac0 = s & 31;
+            if mid_row && frac0 == 0x10 {
+                out[k] = sample_texture_slow(c, t, tm, s, tc, false, true, [0; 4]);
+                continue;
+            }
+            let si = s >> 5;
+            let (s0, s1) = if no_mirror {
+                (si & s_ma, (si + 1) & s_ma)
+            } else {
+                (mask_s_val(t, si), mask_s_val(t, si + 1))
+            };
+            let upper = frac0 + frac1 >= 32;
+            let (f0, f1) = if upper { (32 - frac1, 32 - frac0) } else { (frac0, frac1) };
+            let (sb, rb, xb) = if upper { (s1, row1, x1) } else { (s0, row0, x0) };
+            let wb = rgba32_w(tm, rb, xb, sb);
+            let w10 = if f0 != 0 { rgba32_w(tm, row0, x0, s1) } else { wb };
+            let w01 = if f1 != 0 { rgba32_w(tm, row1, x1, s0) } else { wb };
+            if ((w10 ^ wb) | (w01 ^ wb)) == 0 {
+                store_rgba32(wb, &mut out[k]);
+            } else {
+                store_bilerp_rgba32(wb, w10, w01, f0, f1, &mut out[k]);
+            }
+        }
+        return;
+    }
+
     let is_word = kind == 0 || kind == 2;
     let base_off = if is_word { t.offset >> 1 } else { t.offset };
     let base_str = if is_word { t.stride >> 1 } else { t.stride };
@@ -1086,23 +1176,49 @@ fn sample_quad_other(
             _ => raw8_row(tm, row, xor, s),
         }
     };
-    for k in 0..n {
-        let [s, tc] = st_work[k];
-        let (frac0, frac1) = (s & 31, tc & 31);
-        if mid && frac0 == 0x10 && frac1 == 0x10 {
-            out[k] = sample_texture_slow(c, t, tm, s, tc, false, true, [0; 4]);
-            continue;
-        }
-        let (s0, s1, t0, t1) = mask_st_quad_vals(t, no_mirror, s >> 5, tc >> 5);
-        let upper = frac0 + frac1 >= 32;
-        let (f0, f1) = if upper { (32 - frac1, 32 - frac0) } else { (frac0, frac1) };
-        let row0 = base_off.wrapping_add(base_str.wrapping_mul(t0 as u32));
-        let row1 = base_off.wrapping_add(base_str.wrapping_mul(t1 as u32));
+    let (ct_frac1, ct_row0, ct_row1, ct_x0, ct_x1) = if const_t {
+        let tc = st_work[0][1];
+        let (_, _, t0, t1) = mask_st_quad_vals(t, no_mirror, 0, tc >> 5);
+        let r0 = base_off.wrapping_add(base_str.wrapping_mul(t0 as u32));
+        let r1 = base_off.wrapping_add(base_str.wrapping_mul(t1 as u32));
         let (x0, x1) = if is_word {
             (((t0 as u32 & 1) << 1) ^ 1, ((t1 as u32 & 1) << 1) ^ 1)
         } else {
             (((t0 as u32 & 1) << 2) ^ 3, ((t1 as u32 & 1) << 2) ^ 3)
         };
+        (tc & 31, r0, r1, x0, x1)
+    } else {
+        (0, 0, 0, 0, 0)
+    };
+    for k in 0..n {
+        let [s, tc] = st_work[k];
+        let frac0 = s & 31;
+        let frac1 = if const_t { ct_frac1 } else { tc & 31 };
+        if mid && frac0 == 0x10 && frac1 == 0x10 {
+            out[k] = sample_texture_slow(c, t, tm, s, tc, false, true, [0; 4]);
+            continue;
+        }
+        let (s0, s1, row0, row1, x0, x1) = if const_t {
+            let si = s >> 5;
+            let (s0, s1) = if no_mirror {
+                (si & s_ma, (si + 1) & s_ma)
+            } else {
+                (mask_s_val(t, si), mask_s_val(t, si + 1))
+            };
+            (s0, s1, ct_row0, ct_row1, ct_x0, ct_x1)
+        } else {
+            let (s0, s1, t0, t1) = mask_st_quad_vals(t, no_mirror, s >> 5, tc >> 5);
+            let r0 = base_off.wrapping_add(base_str.wrapping_mul(t0 as u32));
+            let r1 = base_off.wrapping_add(base_str.wrapping_mul(t1 as u32));
+            let (x0, x1) = if is_word {
+                (((t0 as u32 & 1) << 1) ^ 1, ((t1 as u32 & 1) << 1) ^ 1)
+            } else {
+                (((t0 as u32 & 1) << 2) ^ 3, ((t1 as u32 & 1) << 2) ^ 3)
+            };
+            (s0, s1, r0, r1, x0, x1)
+        };
+        let upper = frac0 + frac1 >= 32;
+        let (f0, f1) = if upper { (32 - frac1, 32 - frac0) } else { (frac0, frac1) };
         let (sb, rb, xb) = if upper { (s1, row1, x1) } else { (s0, row0, x0) };
         let wb = fetch_raw(rb, xb, sb);
         let w10 = if f0 != 0 { fetch_raw(row0, x0, s1) } else { wb };
@@ -1111,9 +1227,9 @@ fn sample_quad_other(
         match kind {
             0 => {
                 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-                {
+                unsafe {
                     let v = if same { convert_rgba32_v128(wb) } else { bilerp3_rgba32_v128(wb, w10, w01, f0, f1) };
-                    unsafe { std::arch::wasm32::v128_store(out[k].as_mut_ptr().cast(), v) };
+                    std::arch::wasm32::v128_store(out[k].as_mut_ptr().cast(), v);
                 }
                 #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
                 {
@@ -1168,8 +1284,7 @@ fn sample_quad_other(
                         ((wb << 4) | wb) as i32,
                         ((w10 << 4) | w10) as i32,
                         ((w01 << 4) | w01) as i32,
-                        f0,
-                        f1,
+                        f0, f1,
                     )
                 };
                 out[k] = [v; 4];
@@ -1186,13 +1301,14 @@ fn sample_quad_other(
     }
 }
 
-/// Compact point-sampled (`!c.sample_quad`) span sampler for hot RGBA16 and CI4/CI8 TLUT.
-#[cold]
+/// Point-sampled (`!c.sample_quad`) span sampler for hot RGBA16 and CI4/CI8 TLUT.
 #[inline(never)]
 fn sample_point_span(
     c: &Ctx,
     t: &Tile,
     tm: &[u16; 2048],
+    no_mirror: bool,
+    const_t: bool,
     st_work: &[[i32; 2]],
     out: &mut [[i32; 4]],
 ) -> bool {
@@ -1217,22 +1333,62 @@ fn sample_point_span(
     } else {
         return false;
     };
-    let is_ci4 = t.size == 0;
+    let s_ma = t.s_mask_and;
+    let t_ma = t.t_mask_and;
     let offset = t.offset;
     let stride = t.stride;
-    for k in 0..n {
-        let [s, tc] = st_work[k];
-        let s0 = mask_s_val(t, s >> 5);
-        let t0 = texel_mask_t(t, tc >> 5) & 0xff;
-        if let Some(lut) = tlut_lut {
-            let row0 = offset.wrapping_add(stride.wrapping_mul(t0 as u32));
-            let x0 = ((t0 as u32 & 1) << 2) ^ 3;
+    let mask_t_of = |ti: i32| if no_mirror { ti & t_ma } else { texel_mask_t(t, ti) & 0xff };
+    let mask_s_of = |si: i32| if no_mirror { si & s_ma } else { mask_s_val(t, si) };
+
+    if let Some(lut) = tlut_lut {
+        let is_ci4 = t.size == 0;
+        let ct_t0 = if const_t { mask_t_of(st_work[0][1] >> 5) } else { 0 };
+        let ct_row0 = offset.wrapping_add(stride.wrapping_mul(ct_t0 as u32));
+        let ct_x0 = ((ct_t0 as u32 & 1) << 2) ^ 3;
+        for k in 0..n {
+            let [s, tc] = st_work[k];
+            let s0 = mask_s_of(s >> 5);
+            let (row0, x0) = if const_t {
+                (ct_row0, ct_x0)
+            } else {
+                let t0 = mask_t_of(tc >> 5);
+                (offset.wrapping_add(stride.wrapping_mul(t0 as u32)), ((t0 as u32 & 1) << 2) ^ 3)
+            };
             let idx = if is_ci4 { ci4_idx(tm, row0, x0, s0) } else { ci8_idx(tm, row0, x0, s0) };
-            out[k] = lut[idx];
-        } else {
-            let row0 = (offset >> 1).wrapping_add((stride >> 1).wrapping_mul(t0 as u32));
-            let x0 = ((t0 as u32 & 1) << 1) ^ 1;
-            out[k] = convert_rgba16(raw16_w(tm, row0, x0, s0));
+            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+            unsafe {
+                let v = std::arch::wasm32::v128_load(lut.as_ptr().add(idx).cast());
+                std::arch::wasm32::v128_store(out[k].as_mut_ptr().cast(), v);
+            }
+            #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+            {
+                out[k] = lut[idx];
+            }
+        }
+    } else {
+        let off_w = offset >> 1;
+        let str_w = stride >> 1;
+        let ct_t0 = if const_t { mask_t_of(st_work[0][1] >> 5) } else { 0 };
+        let ct_row0 = off_w.wrapping_add(str_w.wrapping_mul(ct_t0 as u32));
+        let ct_x0 = ((ct_t0 as u32 & 1) << 1) ^ 1;
+        for k in 0..n {
+            let [s, tc] = st_work[k];
+            let s0 = mask_s_of(s >> 5);
+            let (row0, x0) = if const_t {
+                (ct_row0, ct_x0)
+            } else {
+                let t0 = mask_t_of(tc >> 5);
+                (off_w.wrapping_add(str_w.wrapping_mul(t0 as u32)), ((t0 as u32 & 1) << 1) ^ 1)
+            };
+            let w = raw16_w(tm, row0, x0, s0);
+            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+            unsafe {
+                std::arch::wasm32::v128_store(out[k].as_mut_ptr().cast(), convert_rgba16_v128(w));
+            }
+            #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+            {
+                out[k] = convert_rgba16(w);
+            }
         }
     }
     true
@@ -1509,33 +1665,33 @@ pub(super) fn sample_span_rgba(
                     return;
                 }
                 (FMT_RGBA, 3) => {
-                    prep_st_coords(t, sts, st_work);
-                    sample_quad_other(c, t, tm, 0, no_mirror, st_work, out);
+                    let const_t = prep_st_coords(t, sts, st_work);
+                    sample_quad_other(c, t, tm, 0, no_mirror, const_t, st_work, out);
                     return;
                 }
                 (FMT_IA, 1) => {
-                    prep_st_coords(t, sts, st_work);
-                    sample_quad_other(c, t, tm, 1, no_mirror, st_work, out);
+                    let const_t = prep_st_coords(t, sts, st_work);
+                    sample_quad_other(c, t, tm, 1, no_mirror, const_t, st_work, out);
                     return;
                 }
                 (FMT_IA, 2) => {
-                    prep_st_coords(t, sts, st_work);
-                    sample_quad_other(c, t, tm, 2, no_mirror, st_work, out);
+                    let const_t = prep_st_coords(t, sts, st_work);
+                    sample_quad_other(c, t, tm, 2, no_mirror, const_t, st_work, out);
                     return;
                 }
                 (FMT_IA, 0) => {
-                    prep_st_coords(t, sts, st_work);
-                    sample_quad_other(c, t, tm, 3, no_mirror, st_work, out);
+                    let const_t = prep_st_coords(t, sts, st_work);
+                    sample_quad_other(c, t, tm, 3, no_mirror, const_t, st_work, out);
                     return;
                 }
                 (FMT_RGBA, 0) | (FMT_I, 0) => {
-                    prep_st_coords(t, sts, st_work);
-                    sample_quad_other(c, t, tm, 4, no_mirror, st_work, out);
+                    let const_t = prep_st_coords(t, sts, st_work);
+                    sample_quad_other(c, t, tm, 4, no_mirror, const_t, st_work, out);
                     return;
                 }
                 (FMT_RGBA, 1) | (FMT_CI, 1) | (FMT_I, 1) => {
-                    prep_st_coords(t, sts, st_work);
-                    sample_quad_other(c, t, tm, 5, no_mirror, st_work, out);
+                    let const_t = prep_st_coords(t, sts, st_work);
+                    sample_quad_other(c, t, tm, 5, no_mirror, const_t, st_work, out);
                     return;
                 }
                 _ => {}
@@ -1658,8 +1814,8 @@ pub(super) fn sample_span_rgba(
             }
         }
     } else {
-        prep_st_coords(t, sts, st_work);
-        if sample_point_span(c, t, tm, st_work, out) {
+        let const_t = prep_st_coords(t, sts, st_work);
+        if sample_point_span(c, t, tm, no_mirror, const_t, st_work, out) {
             return;
         }
     }

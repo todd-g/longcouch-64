@@ -271,6 +271,9 @@ mod simd_rgb {
         c_buf: &mut [u8],
         off: usize,
     ) {
+        if save_cvg && (alpha as u32) < 8 {
+            return;
+        }
         let (v_out, alpha_bit) = if alpha == 0xff {
             let ab = if save_cvg { u32::from(c_buf[off + 1]) & 1 } else { 1 };
             (v_rgb, ab)
@@ -2193,16 +2196,40 @@ fn compute_flat_interior(
     need_mem_color: bool,
 ) -> FlatInterior {
     let dummy_sp = Span::default();
+    let xlu_1cyc = !ctx.blend_multi
+        && ctx.force_blend
+        && m0 == [0, 0, 1, 0]
+        && !ctx.cvg_times_alpha;
+    let save_cvg = ctx.image_read && matches!(ctx.cvg_mode, 1 | 3);
     if !ctx.need_dither_coeff {
         let Some(sh) = shade_pixel_with(
             ctx, tmem, setup, attr, &dummy_sp, None, 0, 0, prim_index, 0xff, 8, true, 0,
         ) else {
             return FlatInterior::Discard;
         };
-        if !need_mem_color {
+        if !need_mem_color || (xlu_1cyc && sh.combined[3] == 0xff && !save_cvg) {
             match flat_solid_pixel(ctx, &sh) {
                 Some((w, hid)) => FlatInterior::Solid { w, hid },
                 None => FlatInterior::Discard,
+            }
+        } else if xlu_1cyc {
+            let a0 = sh.combined[3] >> 3;
+            if a0 == 0 && save_cvg {
+                return FlatInterior::Discard;
+            }
+            let (p_one, b_one) = if sh.combined[3] == 0xff {
+                ([sh.combined[0] << 5, sh.combined[1] << 5, sh.combined[2] << 5], 0)
+            } else {
+                (
+                    [sh.combined[0] * a0, sh.combined[1] * a0, sh.combined[2] * a0],
+                    ((!sh.combined[3] & 0xff) >> 3) + 1,
+                )
+            };
+            FlatInterior::BlendXlu4x4 {
+                p_term: [[p_one; 4]; 4],
+                b_mul: [[b_one; 4]; 4],
+                dith: [[sh.dith; 4]; 4],
+                save_cvg,
             }
         } else {
             FlatInterior::None
@@ -2233,11 +2260,6 @@ fn compute_flat_interior(
         if !all_some {
             return FlatInterior::None;
         }
-        let xlu_1cyc = !ctx.blend_multi
-            && ctx.force_blend
-            && m0 == [0, 0, 1, 0]
-            && !ctx.cvg_times_alpha;
-        let save_cvg = ctx.image_read && matches!(ctx.cvg_mode, 1 | 3);
         if !need_mem_color || (xlu_1cyc && all_alpha_ff && !save_cvg) {
             let mut w_tab = [[0u16; 4]; 4];
             let mut hid_tab = [[0u8; 4]; 4];
@@ -4536,12 +4558,47 @@ fn draw_fast_1c_tex_xlu(
         #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
         {
             use std::arch::wasm32::*;
-            let v_rgba = simd_rgb::load4(sp.rgba);
-            let v_dr = simd_rgb::load4([dr0, dr1, dr2, dr3]);
             let v_kr = simd_rgb::load4(k_rgb);
             let v_kb = simd_rgb::load4(k_b);
             let v_kdiff = i32x4_sub(v_kr, v_kb);
             let v_dith = simd_rgb::dith_row_v128(rgb_dith);
+            if !has_z && !uses_shade && !alpha_test {
+                if let Some(hc) = hid_c_mut.as_deref_mut() {
+                    hc[cho0 + base..cho0 + end].fill(3);
+                }
+                for j in 0..n {
+                    let i = base + j;
+                    let t0 = scratch.tex0[j];
+                    let col = (r0 + i) & 3;
+                    let alpha = if alpha_cvg {
+                        0xff
+                    } else {
+                        let a_base = match am {
+                            0 => k_a,
+                            1 => (t0[3] * k_a + 0x80) >> 8,
+                            _ => t0[3],
+                        };
+                        (a_base + alpha_dith[col]).min(0xff)
+                    };
+                    if save_cvg && (alpha as u32) < 8 {
+                        continue;
+                    }
+                    let v_t0 = simd_rgb::load4(t0);
+                    let v_rgb = match rm {
+                        0 => simd_rgb::mul_round8(v_t0, v_kr),
+                        1 => v_t0,
+                        2 => v_kr,
+                        _ => simd_rgb::clamp_9bit(i32x4_add(simd_rgb::mul_round8(v_kdiff, v_t0), v_kb)),
+                    };
+                    simd_rgb::blend_store_xlu_5551(v_rgb, alpha, save_cvg, dither_en, v_dith[col], c_buf, i * 2);
+                }
+                first_hit = first_hit.min(base * 2);
+                last_hit = end * 2;
+                base = end;
+                continue;
+            }
+            let v_rgba = simd_rgb::load4(sp.rgba);
+            let v_dr = simd_rgb::load4([dr0, dr1, dr2, dr3]);
             let v_start = i32x4_add(v_rgba, i32x4_mul(v_dr, i32x4_splat(dx0 + base as i32)));
             let fast_shade = uses_shade && simd_rgb::shade_linear_in_range(v_start, v_dr, end - base);
             let mut out_n = 0usize;
@@ -4569,6 +4626,9 @@ fn draw_fast_1c_tex_xlu(
                     (a_base + alpha_dith[col]).min(0xff)
                 };
                 if alpha_test && alpha < alpha_thresh {
+                    continue;
+                }
+                if !z_upd && save_cvg && (alpha as u32) < 8 {
                     continue;
                 }
                 let v_t0 = simd_rgb::load4(t0);
