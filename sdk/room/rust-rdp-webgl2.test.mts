@@ -1908,3 +1908,172 @@ test('WebGL2 renderer clamps wide splitscreen triangle bands to scissor bounds w
   }
   r.close();
 });
+
+test('WebGL2 renderer handles alternating even/odd interlaced hi-res fields, single-field scissor fills, and field-stepped coverage', () => {
+  const mock = makeMockCanvas();
+  const gl = mock.canvas.getContext('webgl2') as unknown as Record<string, unknown>;
+  const uniforms: Record<string, number> = {};
+  const uv: Record<string, number[]> = {};
+  gl.uniform1f = (loc: { name: string }, v: number) => { uniforms[loc.name] = v; };
+  gl.uniform2f = (loc: { name: string }, a: number, b: number) => { uv[loc.name] = [a, b]; };
+
+  const r = createWebGl2RdpRenderer(mock.canvas, { qualityTier: 1 })!;
+  const fb = 0x790000;
+  // SET_SCISSOR with field=1 (bit 25) and odd=0|1 (bit 24)
+  const setInterlacedScissor = (w: number, h: number, odd: 0 | 1): bigint => {
+    const hi = (0x2d << 24);
+    const lo = (1 << 25) | (odd << 24) | (((w * 4) & 0xfff) << 12) | ((h * 4) & 0xfff);
+    return (BigInt(hi >>> 0) << 32n) | BigInt(lo >>> 0);
+  };
+  const drawField = (odd: 0 | 1, rows: number) => {
+    r.executeBatch(
+      makePacket([
+        ...pktInitState({ cycleMode: 3, fill: odd ? 0x07c107c1 : 0xf801f801, scXhi: 512, scYhi: rows }),
+        setInterlacedScissor(512, rows, odd),
+        fillRectWord(0, 0, 511, rows - 1),
+      ]),
+      fb,
+      0,
+      false,
+      512,
+      rows,
+    );
+  };
+
+  // Interlaced 512x447 hi-res target with VI width=1024 (rowStep=2), ctrl=0x3246, alternating
+  // even field at rowOffset=2 (0x790800) and odd field at rowOffset=1 (0x790400), 224 field lines
+  // (lastRow=448 on even field -> 1 row past batchRows=447, covered by interlaced overscanBot!).
+  const viEven = {
+    origin: fb + 2 * 512 * 2,
+    width: 1024,
+    ctrl: 0x3246,
+    hVideo: (108 << 16) | 748,
+    vVideo: (37 << 16) | (37 + 224 * 2),
+    xScale: 0x333,
+    yScale: 0x400,
+  };
+  const viOdd = { ...viEven, origin: fb + 1 * 512 * 2 };
+
+  mock.clearOps();
+  drawField(0, 447);
+  r.flush!();
+  // Single-field interlaced Fill_Rectangle MUST route through quad shader (not gl.clear) so the
+  // opposite field's scanlines are preserved, and prim flags carry interlace bits (bit 3, odd=0).
+  const colorClears = mock.ops.filter((o) => o.op === 'clear' && o.args[0] === 0x4000);
+  assert.equal(colorClears.length, 1, 'only initial FBO allocation clear; interlaced FillRect must not gl.clear');
+  assert.equal(mock.primUploads.length, 1);
+  assert.equal(mock.primUploads[0].data[9] & 0x18, 0x08, 'even field FillRect must set field=1, odd=0 flags');
+
+  assert.equal(r.presentFboIfFresh(viEven), true, 'even interlaced 512x447 field with 1-row bottom overscan must present');
+  assert.equal(uniforms.u_fieldRow, 2, 'even field must sample starting on row 2');
+
+  mock.clearOps();
+  drawField(1, 447);
+  r.flush!();
+  assert.equal(mock.primUploads.length, 1);
+  assert.equal(mock.primUploads[0].data[9] & 0x18, 0x18, 'odd field FillRect must set field=1, odd=1 flags');
+  assert.equal(r.presentFboIfFresh(viOdd), true, 'odd interlaced 512x447 field must present');
+  assert.equal(uniforms.u_fieldRow, 1, 'odd field must sample starting on row 1');
+
+  // After host invalidation, redrawing ONLY the even field must allow presenting the even field
+  // (stepping rowFull by rowStep=2) while STILL rejecting the un-redrawn odd field!
+  const viEvenTight = { ...viEven, vVideo: (37 << 16) | (37 + 221 * 2) }; // lastRow = 442 < 447
+  const viOddTight = { ...viOdd, vVideo: (37 << 16) | (37 + 221 * 2) };   // lastRow = 441 < 447
+  r.invalidateSurface(fb, 0, false);
+  drawField(0, 447);
+  assert.equal(r.presentFboIfFresh(viEvenTight), true, 'redrawn even field must present via r += rowStep');
+  assert.equal(r.presentFboIfFresh(viOddTight), false, 'un-redrawn odd field must stay rejected after host invalidation');
+
+  drawField(1, 447);
+  assert.equal(r.presentFboIfFresh(viOddTight), true, 'redrawn odd field must present once odd rows are covered');
+
+  // Interlaced 2x yScale vertical center alignment (rowStep=1, yStep=2048, yStart=512 on 640x480)
+  const fb640 = 0x6d3a00;
+  r.executeBatch(
+    makePacket([...pktInitState({ cycleMode: 3, fill: 0xf801f801, scXhi: 640, scYhi: 480 }), fillRectWord(0, 0, 639, 479)]),
+    fb640, 0, false, 640, 480,
+  );
+  assert.equal(
+    r.presentFboIfFresh({
+      origin: fb640 + 640 * 2,
+      width: 640,
+      ctrl: 0x13056,
+      hVideo: (108 << 16) | 748,
+      vVideo: (35 << 16) | 509,
+      xScale: 0x400,
+      yScale: 0x0200_0800,
+    }),
+    true,
+    '640x480 interlaced yStep=2048 target must present',
+  );
+  assert.equal(uv.u_uvOffset[1], 1 / 480, 'yStep=2048 center adjustment (-0.5) cancels +0.5*2 shift');
+  r.close();
+});
+
+test('WebGL2 renderer presents blank VI directly on GPU and proves exact hardware opacity on host-invalidated targets', () => {
+  const mock = makeMockCanvas();
+  const r = createWebGl2RdpRenderer(mock.canvas, { qualityTier: 1 })!;
+
+  // 1) Blank VI frames (TYPE_BLANK, empty hVideo, zero xScale) clear canvas on GPU and return true;
+  //    RGBA8888 (kind=3) still falls back to SW scanout (false).
+  mock.clearOps();
+  assert.equal(
+    r.presentFboIfFresh({ origin: 0x100000, width: 320, ctrl: 0, hVideo: (108 << 16) | 748, vVideo: (37 << 16) | 511, xScale: 0x200, yScale: 0x400 }),
+    true,
+    'TYPE_BLANK VI must present black on GPU',
+  );
+  assert.equal(
+    r.presentFboIfFresh({ origin: 0x100000, width: 320, ctrl: 0x13016, hVideo: 0, vVideo: (37 << 16) | 511, xScale: 0x200, yScale: 0x400 }),
+    true,
+    'osViBlack (hVideo=0) must present black on GPU',
+  );
+  assert.equal(
+    r.presentFboIfFresh({ origin: 0x100000, width: 320, ctrl: 3, hVideo: (108 << 16) | 748, vVideo: (37 << 16) | 511, xScale: 0x200, yScale: 0x400 }),
+    false,
+    'RGBA8888 (kind=3) must still fall back to SW scanout',
+  );
+
+  // 2) COPY-mode TexRect with alpha_compare_en=1 recovers host-invalidated target IFF active TMEM alpha bits are all 1.
+  const fb = 0x100000;
+  const vi = { origin: fb + 320 * 2, width: 320, ctrl: 0x13016, hVideo: (108 << 16) | 748, vVideo: (37 << 16) | 511, xScale: 0x200, yScale: 0x400 };
+  const setTileRgba16 = (tile: number, line: number): bigint =>
+    (BigInt(((0x35 << 24) | (2 << 19) | ((line & 0x1ff) << 9)) >>> 0) << 32n) | BigInt(((tile & 7) << 24) >>> 0);
+  const copyTexRect = (y0: number, y1: number): bigint[] => [
+    (BigInt(((0x24 << 24) | ((319 * 4) << 12) | (y1 * 4)) >>> 0) << 32n) | BigInt((y0 * 4) >>> 0),
+    (4n << 26n) | (1n << 10n),
+  ];
+  const makePatchAll = (val: number, count: number): bigint[] => {
+    const dataWords = (count + 3) >>> 2;
+    const w64 = BigInt(val) | (BigInt(val) << 16n) | (BigInt(val) << 32n) | (BigInt(val) << 48n);
+    const out: bigint[] = [(1n << 62n) | BigInt(count), 0n];
+    for (let k = 0; k < dataWords; k++) out.push(w64);
+    return out;
+  };
+  const omCopyAlphaCmp = (BigInt(((0x2f << 24) | (2 << 20)) >>> 0) << 32n) | 0x0f0a_7009n;
+
+  r.executeBatch(makePacket([...pktInitState({ cycleMode: 3, fill: 0xf801f801 }), fillRectWord(0, 0, 319, 239)]), fb, 0, false, 320, 240);
+  r.invalidateSurface(fb, 0, false);
+
+  // Transparent TMEM (bit 0 == 0) MUST stay rejected
+  const wordsTransp: bigint[] = [
+    ...pktInitState({ cycleMode: 2, includeTmem: true }),
+    omCopyAlphaCmp,
+    setTileRgba16(0, 80), // 320 RGBA16 px = 640 bytes = 80 qwords/row
+    ...makePatchAll(0xf800, 1920), // alpha bit = 0!
+  ];
+  for (let y = 0; y < 240; y += 6) wordsTransp.push(...copyTexRect(y, y + 5));
+  r.executeBatch(makePacket(wordsTransp), fb, 0, false, 320, 240);
+  assert.equal(r.presentFboIfFresh(vi), false, 'COPY TexRect with alpha=0 texels must remain rejected');
+
+  // Opaque TMEM (bit 0 == 1) MUST recover and present
+  const wordsOpaque: bigint[] = [
+    ...pktInitState({ cycleMode: 2, includeTmem: true }),
+    omCopyAlphaCmp,
+    setTileRgba16(0, 80),
+    ...makePatchAll(0xf801, 1920), // alpha bit = 1 on all 1920 texels!
+  ];
+  for (let y = 0; y < 240; y += 6) wordsOpaque.push(...copyTexRect(y, y + 5));
+  r.executeBatch(makePacket(wordsOpaque), fb, 0, false, 320, 240);
+  assert.equal(r.presentFboIfFresh(vi), true, 'COPY TexRect with all-1 TMEM alpha must recover host-invalidated target');
+  r.close();
+});
