@@ -4,7 +4,7 @@
 //! byte-for-byte (never trusting hashes). Under heavy full-RAM churn, a single
 //! contiguous `Dense` copy avoids thousands of small per-page allocations.
 use super::{
-    memory_digest::{blank, PAGE},
+    memory_digest::{blank, first_nonzero_chunk64_from, PAGE},
     Machine, RestoreError, Snapshot,
 };
 use std::cell::{Cell, RefCell};
@@ -1252,7 +1252,7 @@ impl Page {
     ///   copies only `src[i..PAGE]` (reading every byte of `src` at most once!).
     #[inline]
     fn copy_if_nonzero(src: &[u8; PAGE], pool: &mut Vec<Rc<[u8; PAGE]>>) -> Option<Self> {
-        let first_nz = first_nonzero_chunk64(src);
+        let first_nz = first_nonzero_chunk64_from(src, 0);
         if first_nz == PAGE {
             return None;
         }
@@ -1271,65 +1271,6 @@ impl Page {
     #[cfg(test)]
     fn ptr_eq(a: &Self, b: &Self) -> bool {
         Rc::ptr_eq(&a.0, &b.0)
-    }
-}
-
-/// Return a 64-byte-aligned byte offset `<=` the first non-zero byte in `page`,
-/// or `PAGE` if the entire 4 KiB page is zero.
-#[inline]
-fn first_nonzero_chunk64(page: &[u8; PAGE]) -> usize {
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    {
-        use core::arch::wasm32::*;
-        let ptr = page.as_ptr();
-        unsafe {
-            let a = v128_load(ptr.cast::<v128>());
-            let b = v128_load(ptr.add(16).cast::<v128>());
-            let c = v128_load(ptr.add(32).cast::<v128>());
-            let d = v128_load(ptr.add(48).cast::<v128>());
-            if v128_any_true(v128_or(v128_or(a, b), v128_or(c, d))) {
-                return 0;
-            }
-            let mut i = 64usize;
-            while i < PAGE - 64 {
-                let v0 = v128_load(ptr.add(i).cast::<v128>());
-                let v1 = v128_load(ptr.add(i + 16).cast::<v128>());
-                let v2 = v128_load(ptr.add(i + 32).cast::<v128>());
-                let v3 = v128_load(ptr.add(i + 48).cast::<v128>());
-                let v4 = v128_load(ptr.add(i + 64).cast::<v128>());
-                let v5 = v128_load(ptr.add(i + 80).cast::<v128>());
-                let v6 = v128_load(ptr.add(i + 96).cast::<v128>());
-                let v7 = v128_load(ptr.add(i + 112).cast::<v128>());
-                let lo = v128_or(v128_or(v0, v1), v128_or(v2, v3));
-                let hi = v128_or(v128_or(v4, v5), v128_or(v6, v7));
-                if v128_any_true(v128_or(lo, hi)) {
-                    return i;
-                }
-                i += 128;
-            }
-            let e0 = v128_load(ptr.add(PAGE - 64).cast::<v128>());
-            let e1 = v128_load(ptr.add(PAGE - 48).cast::<v128>());
-            let e2 = v128_load(ptr.add(PAGE - 32).cast::<v128>());
-            let e3 = v128_load(ptr.add(PAGE - 16).cast::<v128>());
-            if v128_any_true(v128_or(v128_or(e0, e1), v128_or(e2, e3))) {
-                PAGE - 64
-            } else {
-                PAGE
-            }
-        }
-    }
-    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-    {
-        let (blocks, _) = page.as_chunks::<64>();
-        for (bi, block) in blocks.iter().enumerate() {
-            let (words, _) = block.as_chunks::<8>();
-            let read = |i: usize| u64::from_ne_bytes(words[i]);
-            if (read(0) | read(1) | read(2) | read(3) | read(4) | read(5) | read(6) | read(7)) != 0
-            {
-                return bi * 64;
-            }
-        }
-        PAGE
     }
 }
 
@@ -1407,49 +1348,9 @@ enum PageDiff {
 }
 
 /// Check whether `page[start..PAGE]` is all zero (64-byte aligned `start`).
-#[inline]
+#[inline(always)]
 fn blank_from(page: &[u8; PAGE], start: usize) -> bool {
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    {
-        use core::arch::wasm32::*;
-        let ptr = page.as_ptr();
-        let mut i = start;
-        unsafe {
-            while i + 128 <= PAGE {
-                let v0 = v128_load(ptr.add(i).cast::<v128>());
-                let v1 = v128_load(ptr.add(i + 16).cast::<v128>());
-                let v2 = v128_load(ptr.add(i + 32).cast::<v128>());
-                let v3 = v128_load(ptr.add(i + 48).cast::<v128>());
-                let v4 = v128_load(ptr.add(i + 64).cast::<v128>());
-                let v5 = v128_load(ptr.add(i + 80).cast::<v128>());
-                let v6 = v128_load(ptr.add(i + 96).cast::<v128>());
-                let v7 = v128_load(ptr.add(i + 112).cast::<v128>());
-                let lo = v128_or(v128_or(v0, v1), v128_or(v2, v3));
-                let hi = v128_or(v128_or(v4, v5), v128_or(v6, v7));
-                if v128_any_true(v128_or(lo, hi)) {
-                    return false;
-                }
-                i += 128;
-            }
-            if i < PAGE {
-                let e0 = v128_load(ptr.add(PAGE - 64).cast::<v128>());
-                let e1 = v128_load(ptr.add(PAGE - 48).cast::<v128>());
-                let e2 = v128_load(ptr.add(PAGE - 32).cast::<v128>());
-                let e3 = v128_load(ptr.add(PAGE - 16).cast::<v128>());
-                return !v128_any_true(v128_or(v128_or(e0, e1), v128_or(e2, e3)));
-            }
-            true
-        }
-    }
-    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-    {
-        let (blocks, _) = page[start..].as_chunks::<64>();
-        blocks.iter().all(|block| {
-            let (words, _) = block.as_chunks::<8>();
-            let read = |i: usize| u64::from_ne_bytes(words[i]);
-            (read(0) | read(1) | read(2) | read(3) | read(4) | read(5) | read(6) | read(7)) == 0
-        })
-    }
+    first_nonzero_chunk64_from(page, start) == PAGE
 }
 
 // Compare 64B prefix (fast early exit on changed pages) then 128B/iter SIMD blocks.
@@ -1674,45 +1575,88 @@ impl Pages {
                 if let Pages::Sparse(prev_pages) = &prev.state.ram {
                     let prev_slice: &[Option<Page>] = prev_pages;
                     let mut out = SparsePages::alloc_vec(prev_slice.len());
-                    out.extend_from_slice(prev_slice);
                     if dirty_count == 0 {
+                        out.extend_from_slice(prev_slice);
                         return (Pages::Sparse(SparsePages::from_vec(out)), next_epoch);
                     }
+                    // Write directly into pre-reserved `out` spare capacity in a single sequential
+                    // pass: zero `Vec::reserve`/`push` capacity checks, zero wasted `Rc::clone` +
+                    // `Page::drop` refcount round-trips on mutated dirty pages.
+                    debug_assert!(out.capacity() >= page_count);
+                    struct OutGuard<'a> {
+                        vec: &'a mut Vec<Option<Page>>,
+                        written: usize,
+                    }
+                    impl Drop for OutGuard<'_> {
+                        fn drop(&mut self) {
+                            unsafe { self.vec.set_len(self.written) };
+                        }
+                    }
+                    let mut guard = OutGuard {
+                        vec: &mut out,
+                        written: 0,
+                    };
+                    let dst = guard.vec.as_mut_ptr();
                     PAGE_POOL.with(|pool_cell| {
                         let mut pool = pool_cell.borrow_mut();
                         for (w, &raw_bits) in words[..word_count].iter().enumerate() {
+                            let base = w * 64;
+                            if base >= page_count {
+                                break;
+                            }
+                            let end = (base + 64).min(page_count);
+                            if raw_bits == 0 {
+                                for (k, slot) in prev_slice[base..end].iter().enumerate() {
+                                    unsafe { dst.add(base + k).write(slot.clone()) };
+                                }
+                                guard.written = end;
+                                continue;
+                            }
+                            let mut cursor = base;
                             let mut bits = raw_bits;
                             while bits != 0 {
                                 let b = bits.trailing_zeros() as usize;
                                 bits &= bits - 1;
-                                let idx = w * 64 + b;
-                                if idx >= page_count {
+                                let idx = base + b;
+                                if idx >= end {
                                     break;
                                 }
+                                if cursor < idx {
+                                    for (k, slot) in prev_slice[cursor..idx].iter().enumerate() {
+                                        unsafe { dst.add(cursor + k).write(slot.clone()) };
+                                    }
+                                    guard.written = idx;
+                                }
                                 let current = &pages[idx];
-                                match &prev_slice[idx] {
+                                let next_slot = match &prev_slice[idx] {
                                     Some(old) => match compare_page(old, current) {
-                                        PageDiff::Same => {}
+                                        PageDiff::Same => Some(old.clone()),
                                         PageDiff::ChangedNonBlank => {
-                                            out[idx] = Some(Page::copy_from_pool(current, &mut pool));
+                                            Some(Page::copy_from_pool(current, &mut pool))
                                         }
                                         PageDiff::ChangedMaybeBlank(skip_zero) => {
-                                            out[idx] = if blank_from(current, skip_zero) {
+                                            if blank_from(current, skip_zero) {
                                                 None
                                             } else {
                                                 Some(Page::copy_from_pool(current, &mut pool))
-                                            };
+                                            }
                                         }
                                     },
-                                    None => {
-                                        if let Some(p) = Page::copy_if_nonzero(current, &mut pool) {
-                                            out[idx] = Some(p);
-                                        }
-                                    }
+                                    None => Page::copy_if_nonzero(current, &mut pool),
+                                };
+                                unsafe { dst.add(idx).write(next_slot) };
+                                cursor = idx + 1;
+                                guard.written = cursor;
+                            }
+                            if cursor < end {
+                                for (k, slot) in prev_slice[cursor..end].iter().enumerate() {
+                                    unsafe { dst.add(cursor + k).write(slot.clone()) };
                                 }
+                                guard.written = end;
                             }
                         }
                     });
+                    drop(guard);
                     return (Pages::Sparse(SparsePages::from_vec(out)), next_epoch);
                 }
 
@@ -2395,4 +2339,58 @@ fn sparse_dense_cutoff_hysteresis_and_blank_from_are_bit_exact() {
     check_ram.fill(0xBB);
     s4.state.ram.restore_into(&mut check_ram);
     assert_eq!(check_ram, m.ram);
+}
+
+#[test]
+fn sequential_sparse_capture_handles_partial_words_and_all_diff_transitions() {
+    // 70 pages = 1 full 64-page word + 1 partial 6-page tail word (exercises clean words,
+    // mixed words, partial tail word, Same, ChangedNonBlank, ChangedMaybeBlank->None/Some,
+    // and None->Some/None transitions in sequential Pages::capture).
+    let page_count = 70usize;
+    let mut ram = vec![0u8; PAGE * page_count];
+    let dirty = DirtyPages::new(ram.len());
+    for pg in [0usize, 5, 63, 64, 69] {
+        ram[pg * PAGE] = (pg + 1) as u8;
+        ram[pg * PAGE + 200] = 0x5A;
+    }
+    let m = Machine::new(&[], 0);
+    let (p0, ep0) = Pages::capture(&ram, None, &dirty);
+    let s0 = PageSnapshot {
+        state: m.snapshot_with(p0),
+        epoch: ep0,
+    };
+
+    // pg 0: dirty but unchanged (Same -> must share Page Rc)
+    dirty.mark_byte_if_not_code(0);
+    // pg 5: zero prefix [0..64], non-zero byte 200 (ChangedMaybeBlank(64) -> Some)
+    ram[5 * PAGE] = 0;
+    dirty.mark_byte_if_not_code(5 * PAGE);
+    // pg 63: clear entire page (ChangedMaybeBlank(64) -> None)
+    ram[63 * PAGE..64 * PAGE].fill(0);
+    dirty.mark_byte_if_not_code(63 * PAGE);
+    // pg 64: change byte 0 (ChangedNonBlank)
+    ram[64 * PAGE] ^= 0xFF;
+    dirty.mark_byte_if_not_code(64 * PAGE);
+    // pg 66: blank -> non-blank with >64B zero prefix (None -> Some)
+    ram[66 * PAGE + 512] = 0xCC;
+    dirty.mark_byte_if_not_code(66 * PAGE + 512);
+    // pg 67: dirty but still blank (None -> None)
+    dirty.mark_byte_if_not_code(67 * PAGE);
+    // pg 69: dirty in partial tail word (ChangedNonBlank)
+    ram[69 * PAGE + 4095] = 0x77;
+    dirty.mark_byte_if_not_code(69 * PAGE + 4095);
+
+    let (p1, _ep1) = Pages::capture(&ram, Some(&s0), &dirty);
+    let mut restored = vec![0xAAu8; ram.len()];
+    p1.restore_into(&mut restored);
+    assert_eq!(restored, ram);
+    if let (Pages::Sparse(v0), Pages::Sparse(v1)) = (&s0.state.ram, &p1) {
+        assert_eq!(v1.len(), page_count);
+        assert!(Page::ptr_eq(v0[0].as_ref().unwrap(), v1[0].as_ref().unwrap()));
+        assert!(v1[63].is_none());
+        assert!(v1[66].is_some());
+        assert!(v1[67].is_none());
+    } else {
+        panic!("expected sparse snapshots");
+    }
 }

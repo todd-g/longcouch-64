@@ -783,10 +783,74 @@ function buildRspVtxJalJrWords() {
   return r;
 }
 
+// 6. Multi-function >32-block microcode with extracted 7-block lit-vertex loop + DMEM wraparound
+//    (da = 0xFF8..0xFFF) for LDV/SDV/LPV/SPV/LSV/SSV/LLV/SLV/LQV/SQV both inside & outside loops!
+function buildRspWrapMultiFnWords() {
+  const r = [];
+  r.push(mips.ori(R.T0, R.ZERO, 0x0FF8));
+  r.push(mips.ori(R.T1, R.ZERO, 16));
+  r.push(mips.ori(R.T2, R.ZERO, 0));
+  r.push(mips.ori(R.T3, R.ZERO, 0x0040));
+  // 34 outer blocks so `blocks.len() > 32` triggers multi-function extraction + lazy helpers
+  for (let i = 0; i < 34; i++) {
+    const da = (0xFF8 + (i & 7)) & 0xFFF;
+    r.push(mips.ori(R.S0, R.ZERO, da));
+    r.push(mips.lwc2(3, 1, 0, 0, R.S0));  // LDV e=0 (wrap via Helper::LdWrap)
+    r.push(mips.lwc2(3, 2, 3, 0, R.S0));  // LDV odd e=3 (wrap via Helper::LdWrap)
+    r.push(mips.lwc2(6, 3, 0, 0, R.S0));  // LPV e=0 (wrap via Helper::LdWrap)
+    r.push(mips.lwc2(1, 4, 0, 0, R.S0));  // LSV e=0 (wrap via Helper::LhuWrap)
+    r.push(mips.lwc2(2, 5, 0, 0, R.S0));  // LLV e=0 (wrap via Helper::LwWrap)
+    r.push(mips.vop(0x10, 0, 2, 1, 1));   // VADD
+    r.push(mips.swc2(3, 1, 0, 0, R.S0));  // SDV e=0 (wrap via Helper::SdWrap)
+    r.push(mips.swc2(6, 3, 0, 0, R.S0));  // SPV e=0 (wrap via Helper::SdWrap)
+    r.push(mips.swc2(1, 4, 0, 0, R.S0));  // SSV e=0 (wrap via Helper::ShWrap)
+    r.push(mips.swc2(2, 5, 0, 0, R.S0));  // SLV e=0 (wrap via Helper::SwWrap)
+    r.push(mips.beq(R.T2, R.ZERO, 1));
+    r.push(mips.nop());
+  }
+  // 7-block lit vertex loop (>= 40 vec ops) testing inline SIMD wraparound (da = 0xFF8..0xFFF)
+  const loopWord = r.length;
+  // Block 0: wrap loads + vector math
+  r.push(mips.lwc2(3, 8, 0, 0, R.T0));    // LDV e=0 (inline SIMD wrap!)
+  r.push(mips.lwc2(3, 9, 8, 0, R.T0));    // LDV e=8 (inline SIMD wrap!)
+  r.push(mips.lwc2(3, 10, 5, 0, R.T0));   // LDV odd e=5 (inline SIMD wrap!)
+  r.push(mips.lwc2(6, 11, 0, 0, R.T0));   // LPV e=0 (inline SIMD wrap!)
+  r.push(mips.lwc2(1, 12, 0, 0, R.T0));   // LSV e=0 (inline wrap!)
+  r.push(mips.lwc2(2, 13, 0, 0, R.T0));   // LLV e=0 (inline wrap!)
+  r.push(mips.vop(0x10, 0, 9, 8, 8));
+  r.push(mips.beq(R.T2, R.ZERO, 1));
+  r.push(mips.vop(0x00, 0, 10, 8, 14));
+  // Blocks 1..5: 5 stages with vector ops
+  for (let s = 0; s < 5; s++) {
+    for (let k = 0; k < 6; k++) {
+      r.push(mips.vop(0x0D, 8 + (k & 3), 11 + (k & 2), 14, 14));
+    }
+    r.push(mips.beq(R.T2, R.ZERO, 1));
+    r.push(mips.vop(0x10, 0, 12, 14, 14));
+  }
+  // Block 6: wrap stores + advance da across 0xFF8..0xFFF + back-edge
+  r.push(mips.swc2(3, 14, 0, 0, R.T0));   // SDV e=0 (inline SIMD wrap!)
+  r.push(mips.swc2(3, 14, 8, 0, R.T0));   // SDV e=8 (inline SIMD wrap!)
+  r.push(mips.swc2(3, 14, 3, 0, R.T0));   // SDV odd e=3 (inline SIMD wrap!)
+  r.push(mips.swc2(6, 14, 0, 0, R.T0));   // SPV e=0 (inline SIMD wrap!)
+  r.push(mips.swc2(1, 14, 0, 0, R.T0));   // SSV e=0 (inline wrap!)
+  r.push(mips.swc2(2, 14, 0, 0, R.T0));   // SLV e=0 (inline wrap!)
+  r.push(mips.addiu(R.T0, R.T0, 1));
+  r.push(mips.andi(R.T0, R.T0, 0x0007));
+  r.push(mips.ori(R.T0, R.T0, 0x0FF8));
+  r.push(mips.addiu(R.T1, R.T1, -1));
+  r.push(mips.bne(R.T1, R.ZERO, loopWord - r.length - 1));
+  r.push(mips.vop(0x10, 0, 14, 8, 8));
+  r.push(mips.break_());
+  r.push(mips.nop());
+  return r;
+}
+
 const dmemSeed = makeDmemSeed();
 const RSP_DIFF_ROM = buildRspCartRom(buildRspDiffEdgeWords(), dmemSeed);
 const RSP_DELAY_SLOT_ROM = buildRspCartRom(buildRspDelaySlotWords(), dmemSeed);
 const RSP_SDV_PINNED_ROM = buildRspCartRom(buildRspSdvPinnedLoopWords(), dmemSeed);
+const RSP_WRAP_MULTIFN_ROM = buildRspCartRom(buildRspWrapMultiFnWords(), dmemSeed);
 const RSP_ROMS = {
   rsp_clip_select: buildRspCartRom(buildRspClipSelectWords(), dmemSeed),
   rsp_div_light: buildRspCartRom(buildRspDivLightWords(), dmemSeed),
@@ -1236,6 +1300,9 @@ if (shouldRun('rsp')) {
 
   const sdvDigestB = runRspParityRom('B', 'rsp_sdv_pinned', RSP_SDV_PINNED_ROM, 16);
   console.log(`  rsp_sdv_pinned     PARITY OK (mutated pinned VPR + SDV e=0..8 self-loop, digest=${sdvDigestB.toString(16)})`);
+
+  const wrapMfDigestB = runRspParityRom('B', 'rsp_wrap_multifn', RSP_WRAP_MULTIFN_ROM, 16);
+  console.log(`  rsp_wrap_multifn   PARITY OK (>32-blk 7-blk extracted loop + da=0xFF8..0xFFF SIMD wrap, digest=${wrapMfDigestB.toString(16)})`);
 
   for (const name of Object.keys(RSP_ROMS)) {
     const refInterp = benchRsp('B', name, { enableRspJit: false });
