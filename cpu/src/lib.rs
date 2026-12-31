@@ -567,6 +567,7 @@ fn ram_burst_rsp_lead(
     if run.landings == 0 && run.ticks < 32 && run.ticks <= static_avail.saturating_add(12) {
         rsp.note_short_ahead(cache, snap.pc());
     }
+    ctx.rsp_mode = if run.stop == rsp::AheadStop::Barrier { 3 } else { 2 };
     unsafe { (*ctx.profile_ptr).rsp_pace_windows += 1 };
     run.ticks
 }
@@ -600,7 +601,6 @@ fn ram_burst_plan_next(
         let ran = ram_burst_rsp_lead(ctx, cache, rem_b.min(768), safe);
         if ran > 0 {
             ctx.rsp_chunk_end = done + ran;
-            ctx.rsp_mode = 2;
             return ctx.rsp_chunk_end;
         }
     }
@@ -635,7 +635,8 @@ fn ram_burst_rsp_chunk_step(
     let profile = unsafe { &mut *ctx.profile_ptr };
     profile.rsp_chunk_steps += 1;
     profile.rsp_chunk_instrs += u64::from(done - ctx.rsp_chunk_start);
-    if ctx.rsp_mode == 2 {
+    if ctx.rsp_mode == 2 || ctx.rsp_mode == 3 {
+        let was_barrier = ctx.rsp_mode == 3;
         ctx.rsp_mode = 0;
         let chunk_done = done - ctx.rsp_chunk_start;
         if done == ctx.rsp_chunk_end {
@@ -654,6 +655,11 @@ fn ram_burst_rsp_chunk_step(
                 (u32::from(rsp.safe_steps_with(cache)), rsp.dma_remaining())
             };
             return ram_burst_plan_next(ctx, cache, rdp_guard, done, max_steps, safe, dma_rem);
+        } else if ctx.can_enter_jit {
+            // Defer rollback/A4 handoff to the chunked burst wrapper where `self.cpu.pc`
+            // and `self.rsp_pace` are in scope (without touching `ram_burst` body).
+            ctx.rsp_mode = if was_barrier { 5 } else { 4 };
+            return 0;
         } else {
             let replayed_landings = ram_burst_rsp_rollback(ctx, cache, chunk_done);
             ctx.rsp_instrs += chunk_done;
@@ -2281,14 +2287,15 @@ impl Machine {
                 self.safe_burst_steps(budget - self.par_frame.calls)
             };
             if max_burst > 0 {
-                if self.cpu_jit_collecting && self.cartridge.is_some() {
-                    self.sample_cpu_jit_pc();
-                    if self.cpu_jit.is_initial_profile() {
-                        max_burst = max_burst.min(64);
-                    }
+                if self.cpu_jit_collecting && self.cartridge.is_some() && self.cpu_jit.is_initial_profile() {
+                    max_burst = max_burst.min(64);
                 }
                 #[cfg(target_arch = "wasm32")]
-                if self.cpu_jit_active && max_burst >= 2 && self.can_enter_cpu_jit() {
+                if self.cpu_jit_active
+                    && max_burst >= 2
+                    && !(rsp_mode == 2 && self.cpu_jit.active_prefer_idle)
+                    && self.can_enter_cpu_jit()
+                {
                     if let Some(cur_target) = self.cpu_jit.lookup_vpc(self.cpu.pc) {
                         match self.step_cpu_jit_burst(
                             cur_target,
@@ -2304,6 +2311,7 @@ impl Machine {
                         }
                     }
                 }
+                let burst_start_pc = self.cpu.pc;
                 let kuseg = self.cartridge.as_deref().is_some_and(|c| {
                     c.tlb.has_active_mappings()
                         || self.cpu.pc.wrapping_sub(0xFFFF_FFFF_8000_0000) >= 0x4000_0000
@@ -2371,25 +2379,33 @@ impl Machine {
                         };
                         (cache, tlb_regs)
                     };
-                    let (done, prev_pc, rsp_fault) = match (rdp_active, kuseg) {
+                    let saved_jit_active = self.cpu_jit_active;
+                    let allow_handoff = !self.cpu_jit.active_prefer_idle;
+                    if !allow_handoff {
+                        self.cpu_jit_active = false;
+                    }
+                    let (mut done, mut prev_pc, rsp_fault) = match (rdp_active, kuseg) {
                         (true, true) => self.run_ram_burst_rsp_guarded_chunked(
                             max_burst,
                             fold_idle,
                             self.par_frame.skip_idle_pc,
                             &mut tlb_regs,
                             &cache,
+                            allow_handoff,
                         ),
                         (true, false) => self.run_ram_burst_rsp_guarded_kseg0_chunked(
                             max_burst,
                             fold_idle,
                             self.par_frame.skip_idle_pc,
                             &cache,
+                            allow_handoff,
                         ),
                         (false, false) => self.run_ram_burst_rsp_chunked(
                             max_burst,
                             fold_idle,
                             self.par_frame.skip_idle_pc,
                             &cache,
+                            allow_handoff,
                         ),
                         (false, true) => self.run_ram_burst_rsp_tlb_chunked(
                             max_burst,
@@ -2397,22 +2413,52 @@ impl Machine {
                             self.par_frame.skip_idle_pc,
                             &mut tlb_regs,
                             &cache,
+                            allow_handoff,
                         ),
                     };
-                    let cart = self.cartridge.as_deref_mut().unwrap();
-                    cart.rsp.put_imem_cache(cache);
+                    if !allow_handoff {
+                        self.cpu_jit_active = saved_jit_active;
+                    }
                     if use_tlb && done > 0 {
-                        cart.tlb.set_burst_regs(tlb_regs);
+                        self.cartridge.as_deref_mut().unwrap().tlb.set_burst_regs(tlb_regs);
                     }
                     self.sync_rdp_guard_flag();
-                    if rsp_fault.is_some() {
+                    // A4 handoff: if `ram_burst` stopped at a compiled JIT loop header mid-ahead-window,
+                    // adopt the open window directly into `try_run_cpu_jit` with zero rollback/re-snapshot!
+                    let mut handoff_exit7 = false;
+                    if !self.pace_in_step() {
+                        let (jit_done, jit_prev, e7) = self.adopt_rdp_burst_jit_handoff(
+                            &cache,
+                            rdp_active,
+                            rsp_fault.is_none(),
+                            fold_idle,
+                            max_burst.saturating_sub(done),
+                        );
+                        if jit_done > 0 {
+                            done += jit_done;
+                            prev_pc = jit_prev;
+                            handoff_exit7 = e7;
+                        }
+                    }
+                    debug_assert!(self.pace_in_step());
+                    let cart = self.cartridge.as_deref_mut().unwrap();
+                    cart.rsp.put_imem_cache(cache);
+                    if rsp_fault.is_some() || self.fault.is_some() {
                         self.par_frame.in_frame = false;
                         return RDP_CHUNK_FAULT;
+                    }
+                    if handoff_exit7 {
+                        self.par_frame.calls += done;
+                        continue;
                     }
                     (done, prev_pc)
                 };
                 self.par_frame.calls += done;
                 if done > 0 {
+                    if self.cpu_jit_collecting && self.cartridge.is_some() {
+                        let sample_pc = if done == max_burst { self.cpu.pc } else { burst_start_pc };
+                        self.sample_cpu_jit_pc(sample_pc, done.min(256) as u32, rsp_mode <= 1);
+                    }
                     if rsp_mode == 2 {
                         let cart = self.cartridge.as_deref().unwrap();
                         if self.rdp_guard_active != rdp_active
@@ -2716,6 +2762,8 @@ impl Machine {
 
     /// Runtime helper imported by compiled VR4300 JIT modules (`e.f`): execute one COP1 op.
     /// Returns `0` on success, `1` on exception/unimplemented (triggers clean side-exit).
+    #[cold]
+    #[inline(never)]
     pub(crate) fn cpu_jit_fpu(&mut self, word: u32, fr: bool) -> i32 {
         let Some(cart) = self.cartridge.as_deref_mut() else {
             return 1;
@@ -2724,6 +2772,8 @@ impl Machine {
     }
 
     /// Runtime helper imported by compiled VR4300 JIT modules (`e.d`): execute 64-bit `DMULT..DDIVU`.
+    #[cold]
+    #[inline(never)]
     pub(crate) fn cpu_jit_muldiv(&self, funct: u32, rs: usize, rt: usize) -> (u64, u64) {
         muldiv(funct, self.cpu.gpr[rs & 31], self.cpu.gpr[rt & 31])
     }
@@ -2731,6 +2781,8 @@ impl Machine {
     /// Runtime helper imported by compiled VR4300 JIT modules (`e.s`): slow-path RAM store
     /// when `safe_store_map[phys >> SAFE_MAP_SHIFT] == 0`. Returns `0` = committed, `1` = hazard BEFORE store
     /// (side-exit), `2` = committed to a compiled code page (exit cleanly at next PC).
+    #[cold]
+    #[inline(never)]
     pub(crate) fn cpu_jit_store_slow(&mut self, phys: u32, bytes: u32, val: u64) -> i32 {
         let p = phys as usize;
         let pg = p >> 12;
@@ -2857,7 +2909,12 @@ impl Machine {
     }
 
     #[cfg(any(test, target_arch = "wasm32"))]
-    fn cpu_jit_cpu_only(&mut self, steps: u32) -> (u32, u64) {
+    #[inline(never)]
+    fn cpu_jit_cpu_only(&mut self, steps: u32, suppress_traps: bool) -> (u32, u64) {
+        let saved_jit = self.cpu_jit_active;
+        if suppress_traps {
+            self.cpu_jit_active = false;
+        }
         let n = u64::from(steps);
         let (done, prev) = if self.rdp_guard_active {
             self.run_ram_burst_guarded(n, false, u64::MAX)
@@ -2868,53 +2925,103 @@ impl Machine {
         } else {
             self.run_ram_burst(n, false, u64::MAX)
         };
+        if suppress_traps {
+            self.cpu_jit_active = saved_jit;
+        }
         (done as u32, prev)
     }
 
     #[cfg(any(test, target_arch = "wasm32"))]
+    #[cold]
+    #[inline(never)]
     fn cpu_jit_abort(&mut self, cache: &rsp::ImemCache, done: u32) {
         self.cpu_jit.residency.aborts += 1;
         self.pace_abort(cache, done);
     }
 
     #[cfg(any(test, target_arch = "wasm32"))]
+    #[inline(never)]
     fn cpu_jit_drain(&mut self, cache: &rsp::ImemCache, prev: u64) -> (u32, u64) {
-        let lag = self.pace_lag();
-        if lag == 0 {
-            self.pace_commit(cache);
-            return (0, prev);
+        if self.pace_lag() != 0 {
+            let lag = self.pace_lag();
+            let (done, last) = self.cpu_jit_cpu_only(lag, true);
+            if done == lag {
+                self.pace_note(done);
+                self.pace_commit(cache);
+            } else {
+                self.cpu_jit_abort(cache, done);
+            }
+            return (done, if done == 0 { prev } else { last });
         }
-        let (done, last) = self.cpu_jit_cpu_only(lag);
-        if done == lag {
-            self.pace_note(done);
-            self.pace_commit(cache);
-        } else {
-            self.cpu_jit_abort(cache, done);
-        }
-        (done, if done == 0 { prev } else { last })
+        self.pace_commit(cache);
+        (0, prev)
     }
 
+    /// Run `lag` CPU-only steps plus an optional paired barrier tick (saving/restoring
+    /// VI/SI/AI clocks if the barrier RSP tick faults). Returns `(done, last_pc, ok_to_continue)`.
     #[cfg(any(test, target_arch = "wasm32"))]
-    fn cpu_jit_bridge_quiet(&mut self, cache: &rsp::ImemCache, horizon: u32) -> (u32, u64) {
-        let cart = self.cartridge.as_deref().unwrap();
-        let mapped = cart.tlb.has_active_mappings()
-            || self.cpu.pc.wrapping_sub(0xFFFF_FFFF_8000_0000) >= 0x4000_0000;
-        let n = u64::from(horizon);
-        let (done, prev, _) = if mapped {
-            let mut regs = cart.tlb.burst_regs();
-            let result = if self.rdp_guard_active {
-                self.run_ram_burst_rsp_guarded_chunked(n, false, u64::MAX, &mut regs, cache)
-            } else {
-                self.run_ram_burst_rsp_tlb_chunked(n, false, u64::MAX, &mut regs, cache)
-            };
-            self.cartridge.as_deref_mut().unwrap().tlb.set_burst_regs(regs);
-            result
-        } else if self.rdp_guard_active {
-            self.run_ram_burst_rsp_guarded_kseg0_chunked(n, false, u64::MAX, cache)
-        } else {
-            self.run_ram_burst_rsp_chunked(n, false, u64::MAX, cache)
-        };
-        (done as u32, prev)
+    #[cold]
+    #[inline(never)]
+    fn cpu_jit_bridge_barrier_step(
+        &mut self,
+        cache: &rsp::ImemCache,
+        lag: u32,
+        pair: bool,
+        guard: bool,
+    ) -> (u32, u64, bool) {
+        // A faulting tick commits Count, PI and DP but skips AI, SI and VI.
+        // Keep just the latter clocks, never a copy of RAM or PCM.
+        let clocks = pair.then(|| {
+            let vi = &self.video.as_ref().unwrap().state;
+            let si = self.serial.as_ref().filter(|s| s.remaining() > 0).cloned();
+            let ai = &self.cartridge.as_ref().unwrap().audio;
+            (vi.phase, vi.v_current, si, ai.state.clone(), ai.pcm.len(), ai.pcm_rate)
+        });
+        let (done, last) = self.cpu_jit_cpu_only(lag + u32::from(pair), true);
+        if done < lag {
+            if done == 0
+                || !self.can_enter_cpu_jit()
+                || self.cpu_jit.lookup_vpc(self.cpu.pc).is_none()
+            {
+                self.cpu_jit_abort(cache, done);
+                return (done, last, false);
+            }
+            self.pace_note(done);
+            return (done, last, true);
+        }
+        if lag != 0 {
+            self.pace_note(lag);
+            self.pace_commit(cache);
+        }
+        if done > lag {
+            let outcome = self.pace_barrier_tick(cache, last, guard);
+            if matches!(outcome, pace::BarrierOutcome::Fault) {
+                let (phase, line, si, audio, len, rate) = clocks.unwrap();
+                let v = self.video.as_mut().unwrap();
+                v.state.phase = phase;
+                v.state.v_current = line;
+                if lag != 0 {
+                    v.advance_lines(u64::from(lag));
+                }
+                if let Some(mut si) = si {
+                    if lag != 0 {
+                        si.advance_idle(lag);
+                    }
+                    self.serial = Some(si);
+                }
+                let ai = &mut self.cartridge.as_mut().unwrap().audio;
+                ai.state = audio;
+                ai.pcm.truncate(len);
+                ai.pcm_rate = rate;
+                if lag != 0 {
+                    ai.advance(u64::from(lag), &self.ram, &mut 0);
+                }
+            }
+            if !matches!(outcome, pace::BarrierOutcome::Continue) {
+                return (done, last, false);
+            }
+        }
+        (done, last, done != 0)
     }
 
     /// Tier 2 is called only at an atomic block boundary, immediately after a
@@ -2922,6 +3029,7 @@ impl Machine {
     /// legal while the generated function still holds its pointers.
     // @ref LLP 0002#d1
     #[cfg(any(test, target_arch = "wasm32"))]
+    #[cold]
     #[inline(never)]
     pub(crate) fn cpu_jit_bridge(&mut self, cur_rem: u32) -> u32 {
         let jit = &mut self.cpu_jit;
@@ -2960,59 +3068,57 @@ impl Machine {
                 if lag == 0 && !pair {
                     break;
                 }
-                // A faulting tick commits Count, PI and DP but skips AI, SI and VI.
-                // Keep just the latter clocks, never a copy of RAM or PCM. An
-                // in-flight SI transfer is the only serial state that can move.
-                let clocks = pair.then(|| {
-                    let vi = &self.video.as_ref().unwrap().state;
-                    let si = self.serial.as_ref().filter(|s| s.remaining() > 0).cloned();
-                    let ai = &self.cartridge.as_ref().unwrap().audio;
-                    (vi.phase, vi.v_current, si, ai.state.clone(), ai.pcm.len(), ai.pcm_rate)
-                });
-                let (done, last) = self.cpu_jit_cpu_only(lag + u32::from(pair));
-                if done < lag {
-                    if done == 0 || !self.can_enter_cpu_jit()
-                        || self.cpu_jit.lookup_vpc(self.cpu.pc).is_none()
-                    {
-                        self.cpu_jit_abort(cache, done);
+                let (done, last, ok) = self.cpu_jit_bridge_barrier_step(cache, lag, pair, guard);
+                if !ok {
+                    if done != 0 {
+                        prev = last;
+                    }
+                    break;
+                }
+                (done, last)
+            } else {
+                // Fast zero-handoff quiet stretch: plan ONE grant directly in `self.rsp_pace`,
+                // then run plain `cpu_jit_cpu_only(grant, false)` so `ram_burst` stops
+                // immediately at the next compiled loop header with zero extra snapshot copy!
+                let grant = self.pace_refill(cache, 0, 16, horizon);
+                if grant == 0 {
+                    if !self.pace_can_barrier_step(guard) {
+                        break;
+                    }
+                    let (done, last, ok) = self.cpu_jit_bridge_barrier_step(cache, 0, true, guard);
+                    if !ok {
                         if done != 0 {
                             prev = last;
                         }
                         break;
                     }
-                    self.pace_note(done);
+                    (done, last)
                 } else {
-                    self.pace_note(lag);
-                    self.pace_commit(cache);
-                    if done > lag {
-                        let outcome = self.pace_barrier_tick(cache, last, guard);
-                        if matches!(outcome, pace::BarrierOutcome::Fault) {
-                            let (phase, line, si, audio, len, rate) = clocks.unwrap();
-                            let v = self.video.as_mut().unwrap();
-                            v.state.phase = phase;
-                            v.state.v_current = line;
-                            v.advance_lines(u64::from(lag));
-                            if let Some(mut si) = si {
-                                si.advance_idle(lag);
-                                self.serial = Some(si);
-                            }
-                            let ai = &mut self.cartridge.as_mut().unwrap().audio;
-                            ai.state = audio;
-                            ai.pcm.truncate(len);
-                            ai.pcm_rate = rate;
-                            // CPU stores and DMA landings cannot overlap the
-                            // current AI source, so replay of the prefix is exact.
-                            ai.advance(u64::from(lag), &self.ram, &mut 0);
+                    let (done, last) = self.cpu_jit_cpu_only(grant, false);
+                    if done == 0 {
+                        if self.pace_lag() != 0 {
+                            self.cpu_jit_abort(cache, 0);
+                        } else {
+                            self.pace_commit(cache);
                         }
-                        if !matches!(outcome, pace::BarrierOutcome::Continue) {
+                        break;
+                    }
+                    if done < grant {
+                        if self.can_enter_cpu_jit()
+                            && self.cpu_jit.lookup_vpc(self.cpu.pc).is_some()
+                        {
+                            self.pace_note(done);
+                        } else {
+                            self.cpu_jit_abort(cache, done);
                             prev = last;
                             break;
                         }
+                    } else {
+                        self.pace_note(done);
+                        self.pace_commit(cache);
                     }
+                    (done, last)
                 }
-                (done, last)
-            } else {
-                self.cpu_jit_bridge_quiet(cache, horizon)
             };
             if done == 0 {
                 break;
@@ -3021,13 +3127,13 @@ impl Machine {
             horizon -= done;
             let cart = self.cartridge.as_deref().unwrap();
             let q = &cart.rdp_queue;
-            if horizon < 48 || self.frame_done || self.fault.is_some()
-                || q.active != guard || q.need_sync || q.want_push
+            if q.active != guard || q.need_sync || q.want_push || horizon < 24 || cart.tlb.cache_gen() != generation {
+                break;
+            }
+            if self.frame_done || self.fault.is_some()
                 || !cart.rsp.is_active() || cart.rsp.halted() || cart.rsp.single_step()
-                || cart.rsp.dma_remaining() == 1
                 || self.system.as_ref().unwrap().interrupt_pending()
                 || self.dirty.jit_epoch() != self.cpu_jit.jit_check_epoch
-                || cart.tlb.cache_gen() != generation
                 || (guard && (q.guard_c_lo as u32 != ctx.rdp_c_lo
                     || q.guard_c_len as u32 != ctx.rdp_c_len
                     || q.guard_z_lo as u32 != ctx.rdp_z_lo
@@ -3049,7 +3155,7 @@ impl Machine {
                 }
                 let need = ((target >> 16) & 255).max(2);
                 let grant = self.pace_refill(cache, 0, need, horizon);
-                if grant >= need.max(48) {
+                if grant >= need.max(24) {
                     resume = grant;
                     self.cpu_jit.record_resume(ctx.pc, target);
                     break;
@@ -3058,8 +3164,30 @@ impl Machine {
         }
         if resume == 0 {
             self.sync_rdp_guard_flag();
-            if self.pace_lag() != 0 {
-                self.cpu_jit_abort(cache, 0);
+            let lag = self.pace_lag();
+            if lag != 0 {
+                let can_drain = lag <= horizon
+                    && !self.frame_done
+                    && self.fault.is_none()
+                    && !self.system.as_ref().unwrap().interrupt_pending()
+                    && {
+                        let cart = self.cartridge.as_deref().unwrap();
+                        let q = &cart.rdp_queue;
+                        q.active == guard
+                            && !q.need_sync
+                            && !q.want_push
+                            && cart.rsp.is_active()
+                            && !cart.rsp.halted()
+                            && !cart.rsp.single_step()
+                    };
+                if can_drain {
+                    let (drained, last) = self.cpu_jit_drain(cache, prev);
+                    if drained != 0 {
+                        prev = last;
+                    }
+                } else {
+                    self.cpu_jit_abort(cache, 0);
+                }
             } else {
                 self.pace_commit(cache);
             }
@@ -3087,6 +3215,8 @@ impl Machine {
     /// Runtime helper imported by compiled VR4300 JIT modules (`e.x`): execute rare burst-safe ops
     /// (`CFC1`/`CTC1`, `MFC0`/`MTC0 STATUS`, `LWL`/`LWR`/`SWL`/`SWR`).
     /// Returns `0` = ok, `1` = bailout BEFORE side-effects, `2` = self-mod code store committed.
+    #[cold]
+    #[inline(never)]
     pub(crate) fn cpu_jit_misc(&mut self, raw_lo: u32, raw_hi: u32, cur_done: u32) -> i32 {
         let tag = raw_lo & 0xFF;
         let a = ((raw_lo >> 8) & 31) as usize;
@@ -3207,11 +3337,11 @@ impl Machine {
     }
 
     #[inline(never)]
-    fn sample_cpu_jit_pc(&mut self) {
-        if let Some(p) = self.translate_readonly(self.cpu.pc, 4) {
+    fn sample_cpu_jit_pc(&mut self, pc: u64, weight: u32, rsp_idle: bool) {
+        if let Some(p) = self.translate_readonly(pc, 4) {
             let pp = (p as usize) & !0xFFF;
             if pp + 4096 <= self.ram.len() {
-                self.cpu_jit.sample_pc(self.cpu.pc, pp);
+                self.cpu_jit.sample_pc(pc, pp, weight, rsp_idle);
             }
         }
     }
@@ -3372,8 +3502,12 @@ impl Machine {
             return (0, self.cpu.pc);
         }
         let pc = self.cpu.pc;
-        let tlb_opt = self.cartridge.as_deref().map(|c| &*c.tlb);
-        let mut tlb_mask = self.cpu_jit.refresh_tlb_mask(tlb_opt);
+        let mut tlb_mask = if !self.cpu_jit.active_has_tlb {
+            u64::MAX
+        } else {
+            let tlb_opt = self.cartridge.as_deref().map(|c| &*c.tlb);
+            self.cpu_jit.refresh_tlb_mask(tlb_opt)
+        };
 
         let (rdp_c_lo, rdp_c_len, rdp_z_lo, rdp_z_len) = if rdp_guard {
             let (c_lo, c_len, z_lo, z_len) = {
@@ -3418,8 +3552,14 @@ impl Machine {
         let (init_rem, has_rsp) = if let Some(cache) = rsp_cache {
             let chunk = self.pace_refill(cache, 0, min_steps, rem_cap);
             if chunk < min_steps {
+                let lag = self.pace_lag();
+                if lag != 0 {
+                    let (drained, prev) = self.cpu_jit_drain(cache, pc);
+                    self.cpu_jit.ctx.exit_reason = 0;
+                    return (u64::from(drained), prev);
+                }
                 if !self.pace_in_step() {
-                    self.cpu_jit_abort(cache, 0);
+                    self.pace_commit(cache);
                 }
                 return (0, pc);
             }
@@ -3788,11 +3928,8 @@ impl Machine {
                 self.safe_burst_steps(budget - calls)
             };
             if max_burst > 0 {
-                if self.cpu_jit_collecting && self.cartridge.is_some() {
-                    self.sample_cpu_jit_pc();
-                    if self.cpu_jit.is_initial_profile() {
-                        max_burst = max_burst.min(64);
-                    }
+                if self.cpu_jit_collecting && self.cartridge.is_some() && self.cpu_jit.is_initial_profile() {
+                    max_burst = max_burst.min(64);
                 }
                 #[cfg(target_arch = "wasm32")]
                 if self.cpu_jit_active && max_burst >= 2 && self.can_enter_cpu_jit() {
@@ -3808,6 +3945,7 @@ impl Machine {
                             }
                             _ => (0u8, 0u32),
                         };
+                        if !(rsp_mode == 2 && self.cpu_jit.active_prefer_idle) {
                         let jit_cap = if rsp_mode == 1 && rsp_dma_rem > 1 {
                             max_burst.min(u64::from(rsp_dma_rem - 1))
                         } else {
@@ -3876,21 +4014,35 @@ impl Machine {
                             }
                             continue;
                         }
+                        }
                     }
                 }
                 let rsp_active = self.cartridge.as_ref().is_some_and(|c| c.rsp.is_active());
+                let rsp_running = self.cartridge.as_ref().is_some_and(|c| c.rsp.is_active() && !c.rsp.halted());
+                let burst_start_pc = self.cpu.pc;
                 let kuseg = self.cartridge.as_deref().is_some_and(|c| {
                     c.tlb.has_active_mappings()
                         || self.cpu.pc.wrapping_sub(0xFFFF_FFFF_8000_0000) >= 0x4000_0000
                 });
+                let saved_jit_active = self.cpu_jit_active;
+                if rsp_running && self.cpu_jit.active_prefer_idle {
+                    self.cpu_jit_active = false;
+                }
                 let (done, prev_pc) = match (rsp_active, kuseg) {
                     (false, false) => self.run_ram_burst(max_burst, fold_idle, skip_idle_pc),
                     (true, false) => self.run_ram_burst_rsp(max_burst, fold_idle, skip_idle_pc)?,
                     (false, true) => self.run_ram_burst_tlb(max_burst, fold_idle, skip_idle_pc),
                     (true, true) => self.run_ram_burst_rsp_tlb(max_burst, fold_idle, skip_idle_pc)?,
                 };
+                if rsp_running && self.cpu_jit.active_prefer_idle {
+                    self.cpu_jit_active = saved_jit_active;
+                }
                 calls += done;
                 if done > 0 {
+                    if self.cpu_jit_collecting && self.cartridge.is_some() {
+                        let sample_pc = if done == max_burst { self.cpu.pc } else { burst_start_pc };
+                        self.sample_cpu_jit_pc(sample_pc, done.min(256) as u32, !rsp_running);
+                    }
                     if fold_idle {
                         let pc = self.cpu.pc;
                         let back = prev_pc.wrapping_sub(pc);
@@ -4030,6 +4182,117 @@ impl Machine {
         (done, prev_pc)
     }
 
+    #[cfg(target_arch = "wasm32")]
+    #[cold]
+    #[inline(never)]
+    fn adopt_rdp_burst_jit_handoff(
+        &mut self,
+        cache: &rsp::ImemCache,
+        rdp_active: bool,
+        rsp_fault_none: bool,
+        fold_idle: bool,
+        rem_burst: u64,
+    ) -> (u64, u64, bool) {
+        let can_adopt = rsp_fault_none
+            && self.rdp_guard_active == rdp_active
+            && {
+                let c = self.cartridge.as_deref().unwrap();
+                !c.rdp_queue.need_sync
+                    && !c.rdp_queue.want_push
+                    && c.rsp.is_active()
+                    && c.rsp.dma_remaining() != 1
+            }
+            && !self.system.as_ref().is_some_and(|s| s.interrupt_pending());
+        let mut res = (0u64, self.cpu.pc, false);
+        if can_adopt && rem_burst >= 2 && self.can_enter_cpu_jit() {
+            if let Some(cur_target) = self.cpu_jit.lookup_vpc(self.cpu.pc) {
+                let (jit_done, jit_prev) = self.try_run_cpu_jit(
+                    cur_target,
+                    rem_burst,
+                    fold_idle,
+                    self.par_frame.skip_idle_pc,
+                    self.rdp_guard_active,
+                    Some(cache),
+                );
+                if jit_done > 0 {
+                    res = (jit_done, jit_prev, self.cpu_jit.ctx.exit_reason == 7);
+                }
+            }
+        }
+        if !self.pace_in_step() {
+            self.pace_abort(cache, 0);
+        }
+        res
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[cold]
+    #[inline(never)]
+    fn adopt_rdp_burst_jit_handoff(
+        &mut self,
+        cache: &rsp::ImemCache,
+        _rdp_active: bool,
+        _rsp_fault_none: bool,
+        _fold_idle: bool,
+        _rem_burst: u64,
+    ) -> (u64, u64, bool) {
+        if !self.pace_in_step() {
+            self.pace_abort(cache, 0);
+        }
+        (0, self.cpu.pc, false)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn finish_burst_ahead_handoff(
+        &mut self,
+        cache: &rsp::ImemCache,
+        done: u64,
+        handoff: bool,
+    ) {
+        let mode = self.burst_slow.rsp_mode;
+        if mode < 4 {
+            return;
+        }
+        self.burst_slow.rsp_mode = 0;
+        let was_barrier = mode == 5;
+        let chunk_done = (done as u32) - self.burst_slow.rsp_chunk_start;
+        let win_total = self.burst_slow.rsp_chunk_end - self.burst_slow.rsp_chunk_start;
+        #[cfg(any(test, target_arch = "wasm32"))]
+        if handoff
+            && self.fault.is_none()
+            && self.can_enter_cpu_jit()
+            && self.cpu_jit.lookup_vpc(self.cpu.pc).is_some()
+        {
+            let cart = self.cartridge.as_deref_mut().unwrap();
+            let meta = &mut cart.rsp.burst_ahead;
+            let landings = meta.landings;
+            meta.landings = 0;
+            let pace = &mut *self.rsp_pace;
+            unsafe {
+                core::ptr::copy_nonoverlapping(&*self.rsp_snap, &mut pace.snap.quiet, 1);
+            }
+            pace.snap.mem_addr = meta.mem_addr;
+            pace.snap.dram_addr = meta.dram_addr;
+            pace.snap.dma_len = meta.dma_len;
+            pace.snap.dma_dir = meta.dma_dir;
+            pace.snap.dma_remaining = meta.dma_remaining;
+            pace.mode = pace::PaceMode::Ahead;
+            pace.debt = 0;
+            pace.win_total = win_total;
+            pace.win_consumed = chunk_done;
+            pace.win_landings = landings;
+            pace.win_at_barrier = was_barrier;
+            return;
+        }
+        let _ = (handoff, was_barrier, win_total);
+        let replayed_landings = ram_burst_rsp_rollback(&mut self.burst_slow, cache, chunk_done);
+        self.profile.rsp_steps += u64::from(chunk_done);
+        self.profile.sp_dmas += u64::from(replayed_landings);
+        self.profile.rsp_pace_aborts += 1;
+        self.profile.rsp_pace_replayed += u64::from(chunk_done);
+    }
+
     #[inline(never)]
     fn run_ram_burst_rsp_chunked(
         &mut self,
@@ -4037,9 +4300,14 @@ impl Machine {
         stop_on_back_branch: bool,
         skip_idle_pc: u64,
         cache: &rsp::ImemCache,
+        handoff: bool,
     ) -> (u64, u64, Option<Fault>) {
         let mut tlb_regs = tlb::BurstTlbRegs::empty();
-        self.ram_burst::<false, true, false>(max_steps, stop_on_back_branch, skip_idle_pc, &mut tlb_regs, Some(cache), false)
+        let res = self.ram_burst::<false, true, false>(max_steps, stop_on_back_branch, skip_idle_pc, &mut tlb_regs, Some(cache), false);
+        if self.burst_slow.rsp_mode >= 4 {
+            self.finish_burst_ahead_handoff(cache, res.0, handoff);
+        }
+        res
     }
 
     #[inline(never)]
@@ -4050,8 +4318,13 @@ impl Machine {
         skip_idle_pc: u64,
         tlb_regs: &mut tlb::BurstTlbRegs,
         cache: &rsp::ImemCache,
+        handoff: bool,
     ) -> (u64, u64, Option<Fault>) {
-        self.ram_burst::<true, true, false>(max_steps, stop_on_back_branch, skip_idle_pc, tlb_regs, Some(cache), false)
+        let res = self.ram_burst::<true, true, false>(max_steps, stop_on_back_branch, skip_idle_pc, tlb_regs, Some(cache), false);
+        if self.burst_slow.rsp_mode >= 4 {
+            self.finish_burst_ahead_handoff(cache, res.0, handoff);
+        }
+        res
     }
 
     #[inline(never)]
@@ -4062,8 +4335,13 @@ impl Machine {
         skip_idle_pc: u64,
         tlb_regs: &mut tlb::BurstTlbRegs,
         cache: &rsp::ImemCache,
+        handoff: bool,
     ) -> (u64, u64, Option<Fault>) {
-        self.ram_burst::<true, true, true>(max_steps, stop_on_back_branch, skip_idle_pc, tlb_regs, Some(cache), true)
+        let res = self.ram_burst::<true, true, true>(max_steps, stop_on_back_branch, skip_idle_pc, tlb_regs, Some(cache), true);
+        if self.burst_slow.rsp_mode >= 4 {
+            self.finish_burst_ahead_handoff(cache, res.0, handoff);
+        }
+        res
     }
 
     #[inline(never)]
@@ -4073,9 +4351,14 @@ impl Machine {
         stop_on_back_branch: bool,
         skip_idle_pc: u64,
         cache: &rsp::ImemCache,
+        handoff: bool,
     ) -> (u64, u64, Option<Fault>) {
         let mut tlb_regs = tlb::BurstTlbRegs::empty();
-        self.ram_burst::<false, true, true>(max_steps, stop_on_back_branch, skip_idle_pc, &mut tlb_regs, Some(cache), true)
+        let res = self.ram_burst::<false, true, true>(max_steps, stop_on_back_branch, skip_idle_pc, &mut tlb_regs, Some(cache), true);
+        if self.burst_slow.rsp_mode >= 4 {
+            self.finish_burst_ahead_handoff(cache, res.0, handoff);
+        }
+        res
     }
 
     #[inline(never)]
@@ -4162,7 +4445,7 @@ impl Machine {
             cart.sync_rsp_dpc_regs();
             let cache = cart.rsp.take_imem_cache();
             let (total_done, last_prev_pc, fault) =
-                self.run_ram_burst_rsp_chunked(dma_cap, stop_on_back_branch, skip_idle_pc, &cache);
+                self.run_ram_burst_rsp_chunked(dma_cap, stop_on_back_branch, skip_idle_pc, &cache, false);
             self.cartridge.as_deref_mut().unwrap().rsp.put_imem_cache(cache);
             self.sync_rdp_guard_flag();
             if let Some(f) = fault {
@@ -4216,6 +4499,7 @@ impl Machine {
                 skip_idle_pc,
                 &mut tlb_regs,
                 &cache,
+                false,
             );
             let cart = self.cartridge.as_deref_mut().unwrap();
             cart.rsp.put_imem_cache(cache);
