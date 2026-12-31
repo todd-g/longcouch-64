@@ -83,7 +83,7 @@ async function load(file) {
     wasm ??= await WebAssembly.compile(bytes(CORE_BYTES));
     const next = await openRustN64Machine({
       wasm, rom: image.data, format: 'cartridge', ramMiB: 8,
-      activeSlots: [0], delay: 0, rdpWorkers: 0, stepBudget: 32000000, hashInterval: 60,
+      activeSlots: [0], delay: 0, rdpWorkers: 0, stepBudget: 48000000, hashInterval: 60,
       gameId: 'local', contentId: image.name, canvas,
     });
     machine?.close();

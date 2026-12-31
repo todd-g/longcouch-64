@@ -378,7 +378,10 @@ async function checkController(page, engine) {
 const file = new URL('../site/index.html', import.meta.url).href;
 const cartridge = cartridgeImage(readFileSync('sunset/out/four.elf'));
 for (const engine of [chromium, webkit]) {
-  const browser = await engine.launch(engine === chromium && process.env.CHROME_CHANNEL ? { channel: process.env.CHROME_CHANNEL } : {});
+  const launchOpts = engine === chromium
+    ? { args: ['--mute-audio'], ...(process.env.CHROME_CHANNEL ? { channel: process.env.CHROME_CHANNEL } : {}) }
+    : {};
+  const browser = await engine.launch(launchOpts);
   try {
     const page = await browser.newPage({ viewport: { width: 390, height: 844 }, hasTouch: true });
     page.setDefaultTimeout(10000);

@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { ZERO_INPUT, type PadInput, type Slot } from '../pad.ts';
 import { cartridgeImage } from '../../sunset/cartridge.mjs';
 import { createWebGl2RdpRenderer, openRustN64Machine } from '../../dist/n64.mjs';
+import { openRustRdpPool } from './rust-rdp-pool.mts';
 
 const ROOT = join(import.meta.dirname, '../..');
 const wasmBytes = readFileSync(join(ROOT, 'dist/longcouch_64.wasm'));
@@ -765,4 +767,184 @@ test('WebGL2 renderer invalidateAll mid-batch, host-invalidation non-fallthrough
   } finally {
     r.close();
   }
+});
+
+// ============================================================================
+// 3. Adversarial importCheckpointBytes(bytes, targetFrame) confirmation floor
+//    & RDP worker pool error/shutdown resilience
+// ============================================================================
+
+test('importCheckpointBytes at f=30 with delay=2 stays confirmed on-time, allows immediate captureCheckpoint, and rolls back missing f=32', async () => {
+  const wasmMod = await WebAssembly.compile(wasmBytes);
+  const cfg = {
+    wasm: wasmMod,
+    rom: fourCart,
+    format: 'cartridge' as const,
+    ramMiB: 4 as const,
+    gameId: 'import-confirm-four',
+    contentId: 'four-cart-v1',
+    activeSlots: [0, 1] as readonly Slot[],
+    localSlot: 0 as Slot,
+    delay: 2,
+    rollbackMax: 12,
+    rdpWorkers: 0,
+    fast: true,
+    paged: true,
+    hashInterval: 1,
+  };
+
+  const host = await openRustN64Machine(cfg);
+  const ctrl = await openRustN64Machine(cfg);
+  const peer = await openRustN64Machine(cfg);
+  try {
+    for (let f = 0; f < 30; f++) {
+      host.step({
+        pads: { 0: f === 1 ? pad(1 << 0) : pad(1 << 0, 25) },
+        arrivals: [{ slot: 1, frame: f, pad: f === 1 ? pad(1 << 0) : pad(0, -20) }],
+      });
+    }
+    const rawCp = host.exportCheckpointBytes();
+
+    ctrl.importCheckpointBytes(rawCp, 30);
+    peer.importCheckpointBytes(rawCp, 30);
+    assert.equal(peer.frame, 30);
+    assert.equal(peer.diagnostics().confirmed, true);
+    const immediateCp = peer.captureCheckpoint();
+    assert.equal(immediateCp.frame, 30);
+
+    // On-time f=30..31 stay confirmed; withhold f=32 (applyFrame=34); deliver f=32 late at f=35;
+    // continue on-time f=36..45 -> must stay confirmed and match ctrl 4 MiB RDRAM SHA-256!
+    let held32: PadInput | null = null;
+    let sawUnconfirmedAt34 = false;
+    for (let f = 30; f <= 45; f++) {
+      const p0 = pad(1 << 0, f % 2 ? 40 : -35);
+      const p1 = f === 32 ? pad(1 << 0, -70, 30) : pad(1 << 0, 20, -10);
+      const cRes = ctrl.step({ pads: { 0: p0 }, arrivals: [{ slot: 1, frame: f, pad: p1 }] });
+      assert.equal(cRes.confirmed, true, `ctrl must stay confirmed at f=${f}`);
+
+      if (f === 32) {
+        held32 = p1;
+        const pRes = peer.step({ pads: { 0: p0 }, arrivals: [] });
+        assert.equal(pRes.confirmed, true, 'delay=2: applyFrame=32 was already delivered at f=30');
+      } else if (f === 34) {
+        const pRes = peer.step({ pads: { 0: p0 }, arrivals: [{ slot: 1, frame: f, pad: p1 }] });
+        assert.equal(pRes.confirmed, false, 'missing arrival from f=32 (applyFrame=34) must mark unconfirmed');
+        assert.throws(() => peer.captureCheckpoint(), /unconfirmed/i);
+        sawUnconfirmedAt34 = true;
+      } else if (f === 35) {
+        const pRes = peer.step({
+          pads: { 0: p0 },
+          arrivals: [
+            { slot: 1, frame: 32, pad: held32! },
+            { slot: 1, frame: f, pad: p1 },
+          ],
+        });
+        assert.equal(pRes.confirmed, true, 'late f=32 arrival must restore confirmed=true');
+        assert.equal(pRes.checkpointHash, cRes.checkpointHash);
+        assert.equal(peer.captureCheckpoint().frame, 36);
+      } else {
+        const pRes = peer.step({ pads: { 0: p0 }, arrivals: [{ slot: 1, frame: f, pad: p1 }] });
+        assert.equal(pRes.confirmed, true, `on-time f=${f} must be confirmed`);
+        if (f >= 35) assert.equal(pRes.checkpointHash, cRes.checkpointHash);
+      }
+    }
+
+    assert.equal(sawUnconfirmedAt34, true);
+    assert.equal(peer.diagnostics().rollbacks, 1);
+    assert.equal(peer.diagnostics().failedRollbacks, 0);
+    assert.equal(
+      toHex(await peer.memory('rdram')!.sha256!()),
+      toHex(await ctrl.memory('rdram')!.sha256!()),
+    );
+  } finally {
+    host.close();
+    ctrl.close();
+    peer.close();
+  }
+});
+
+test('openRustRdpPool handles init failures, worker crashes, error propagation, and double close cleanly', async () => {
+  // 1. Missing / invalid worker script must fail init cleanly and return null instead of hanging.
+  const badPool = await openRustRdpPool({
+    wasmBytes,
+    workerUrl: join(ROOT, 'sdk/play/does-not-exist-worker.js'),
+    ramBytes: 4 * 1024 * 1024,
+    workers: 2,
+  });
+  assert.equal(badPool, null);
+
+  // 2. Unexpected worker exit during init & post-init crash / error message propagation.
+  const tmpDir = mkdtempSync(join(tmpdir(), 'lc64-rdp-pool-'));
+  try {
+    const exitInitPath = join(tmpDir, 'exit-init.mjs');
+    writeFileSync(exitInitPath, 'process.exit(2);\n');
+    const initCrashPool = await openRustRdpPool({
+      wasmBytes,
+      workerUrl: exitInitPath,
+      ramBytes: 4 * 1024 * 1024,
+      workers: 2,
+    });
+    assert.equal(initCrashPool, null, 'worker exiting during init must return null without hanging');
+
+    const crashAfterReadyPath = join(tmpDir, 'crash-after-ready.mjs');
+    writeFileSync(
+      crashAfterReadyPath,
+      "import { parentPort } from 'node:worker_threads';\nparentPort.postMessage({ type: 'ready' });\nsetTimeout(() => process.exit(3), 15);\n",
+    );
+    const crashPool = await openRustRdpPool({
+      wasmBytes,
+      workerUrl: crashAfterReadyPath,
+      ramBytes: 4 * 1024 * 1024,
+      workers: 2,
+    });
+    assert.ok(crashPool);
+    try {
+      await new Promise((r) => setTimeout(r, 80));
+      assert.throws(
+        () => crashPool.stepFrame({} as never, 0, 0, 1000, true),
+        /exited unexpectedly/i,
+      );
+    } finally {
+      crashPool.close();
+    }
+
+    const postErrorPath = join(tmpDir, 'post-error.mjs');
+    writeFileSync(
+      postErrorPath,
+      "import { parentPort } from 'node:worker_threads';\nparentPort.postMessage({ type: 'ready' });\nsetTimeout(() => parentPort.postMessage({ type: 'error', error: 'simulated worker boom' }), 15);\n",
+    );
+    const errPool = await openRustRdpPool({
+      wasmBytes,
+      workerUrl: postErrorPath,
+      ramBytes: 4 * 1024 * 1024,
+      workers: 2,
+    });
+    assert.ok(errPool);
+    try {
+      await new Promise((r) => setTimeout(r, 80));
+      assert.throws(
+        () => errPool.stepFrame({} as never, 0, 0, 1000, true),
+        /simulated worker boom/,
+      );
+    } finally {
+      errPool.close();
+    }
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+
+  // 3. Healthy pool: double close is idempotent and post-close stepFrame throws cleanly.
+  const pool = await openRustRdpPool({
+    wasmBytes,
+    ramBytes: 4 * 1024 * 1024,
+    workers: 2,
+  });
+  assert.ok(pool);
+  assert.equal(pool.workers, 2);
+  pool.close();
+  assert.doesNotThrow(() => pool.close());
+  assert.throws(
+    () => pool.stepFrame({} as never, 0, 0, 1000, true),
+    /closed/i,
+  );
 });

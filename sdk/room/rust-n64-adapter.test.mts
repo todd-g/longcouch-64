@@ -1432,3 +1432,325 @@ test('openRustN64Machine exposes deterministic Rumble Pak state across checkpoin
   ref.setRumblePakMask(0b1111);
   assert.equal(ref.rumbleState(), 0);
 });
+
+test('importCheckpointBytes establishes a confirmation floor without weakening missing-input detection', async () => {
+  const host = await openRustN64Machine({
+    wasm: wasmBytes,
+    rom: fourCart,
+    format: 'cartridge',
+    ramMiB: 4,
+    gameId: 'three-frames-late',
+    contentId: 'sunset-four-cart',
+    activeSlots: [0, 1],
+    localSlot: 0,
+    delay: 0,
+    rollbackMax: 12,
+    rdpWorkers: 0,
+  });
+  let cp30Bytes: Uint8Array;
+  try {
+    for (let f = 0; f < 30; f++) {
+      host.step({ pads: { 0: f === 1 ? pad(1 << 0) : pad(0, 20), 1: pad(0, -15) } });
+    }
+    assert.equal(host.frame, 30);
+    cp30Bytes = host.exportCheckpointBytes();
+  } finally {
+    host.close();
+  }
+
+  for (const delay of [0, 2] as const) {
+    const ctrl = await openRustN64Machine({
+      wasm: wasmBytes,
+      rom: fourCart,
+      format: 'cartridge',
+      ramMiB: 4,
+      gameId: 'three-frames-late',
+      contentId: 'sunset-four-cart',
+      activeSlots: [0, 1],
+      localSlot: 0,
+      delay,
+      rollbackMax: 12,
+      rdpWorkers: 0,
+    });
+    const guest = await openRustN64Machine({
+      wasm: wasmBytes,
+      rom: fourCart,
+      format: 'cartridge',
+      ramMiB: 4,
+      gameId: 'three-frames-late',
+      contentId: 'sunset-four-cart',
+      activeSlots: [0, 1],
+      localSlot: 0,
+      delay,
+      rollbackMax: 12,
+      rdpWorkers: 0,
+    });
+    try {
+      // Capture an earlier checkpoint at f=10 so we can verify restoreCheckpoint restores the earlier floor.
+      for (let f = 0; f < 10; f++) {
+        guest.step({ pads: { 0: ZERO_INPUT }, arrivals: [{ slot: 1, frame: f, pad: ZERO_INPUT }] });
+      }
+      const cp10 = guest.captureCheckpoint();
+
+      // Import confirmed checkpoint at f=30 -> immediate confirmed=true and captureCheckpoint() succeeds.
+      ctrl.importCheckpointBytes(cp30Bytes, 30);
+      guest.importCheckpointBytes(cp30Bytes, 30);
+      assert.equal(guest.frame, 30);
+      assert.equal(guest.diagnostics().confirmed, true, `delay=${delay}: expected confirmed immediately after import`);
+      const cp30 = guest.captureCheckpoint();
+      assert.equal(cp30.frame, 30);
+
+      // 1. On-time steps f=30..45 stay confirmed on every single tick.
+      for (let f = 30; f <= 45; f++) {
+        const p0 = pad(1 << 0, f % 2 ? 35 : -25);
+        const p1 = pad(1 << 0, f % 2 ? -40 : 30);
+        const r = guest.step({ pads: { 0: p0 }, arrivals: [{ slot: 1, frame: f, pad: p1 }] });
+        assert.equal(r.confirmed, true, `delay=${delay}: on-time step f=${f} must remain confirmed`);
+        if (f === 31 || f === 35) {
+          assert.equal(guest.captureCheckpoint().frame, f + 1);
+        }
+      }
+
+      // 2. Re-import at f=30, withhold arrival at f=32 -> MUST still detect unconfirmed and roll back cleanly!
+      ctrl.importCheckpointBytes(cp30Bytes, 30);
+      guest.importCheckpointBytes(cp30Bytes, 30);
+      let withheldPad: PadInput | null = null;
+      let sawUnconfirmed = false;
+      for (let f = 30; f <= 38; f++) {
+        const p0 = pad(1 << 0, 20);
+        const p1 = f === 32 ? pad(1 << 0, -65, 25) : pad(0, 10);
+        const cRes = ctrl.step({ pads: { 0: p0 }, arrivals: [{ slot: 1, frame: f, pad: p1 }] });
+        assert.equal(cRes.confirmed, true);
+
+        if (f === 32) {
+          withheldPad = p1;
+          const gRes = guest.step({ pads: { 0: p0 }, arrivals: [] });
+          if (delay === 0) {
+            assert.equal(gRes.confirmed, false, 'delay=0: missing f=32 must mark unconfirmed immediately');
+            assert.throws(() => guest.captureCheckpoint(), /unconfirmed/i);
+            sawUnconfirmed = true;
+          }
+        } else if (f === 32 + delay) {
+          // For delay=2, applyFrame=34 executes on f=34 while still missing -> unconfirmed!
+          const gRes = guest.step({ pads: { 0: p0 }, arrivals: [{ slot: 1, frame: f, pad: p1 }] });
+          assert.equal(gRes.confirmed, false, `delay=${delay}: missing applyFrame=${32 + delay} must mark unconfirmed`);
+          assert.throws(() => guest.captureCheckpoint(), /unconfirmed/i);
+          sawUnconfirmed = true;
+        } else if (f === 33 + delay) {
+          // Deliver late f=32 alongside on-time f -> rollback and restore confirmed=true + parity!
+          const gRes = guest.step({
+            pads: { 0: p0 },
+            arrivals: [
+              { slot: 1, frame: 32, pad: withheldPad! },
+              { slot: 1, frame: f, pad: p1 },
+            ],
+          });
+          assert.equal(gRes.confirmed, true, `delay=${delay}: late arrival must restore confirmed=true`);
+          assert.equal(gRes.checkpointHash, cRes.checkpointHash);
+        } else {
+          const gRes = guest.step({ pads: { 0: p0 }, arrivals: [{ slot: 1, frame: f, pad: p1 }] });
+          if (f > 33 + delay) {
+            assert.equal(gRes.confirmed, true);
+            assert.equal(gRes.checkpointHash, cRes.checkpointHash);
+          }
+        }
+      }
+      assert.equal(sawUnconfirmed, true);
+      assert.equal(guest.diagnostics().rollbacks, 1);
+      assert.equal(guest.diagnostics().failedRollbacks, 0);
+      assert.deepEqual(guest.memory('rdram')!.readBytes(), ctrl.memory('rdram')!.readBytes());
+
+      // 3. Restoring cp30 preserves the f=30 floor; restoring cp10 restores the earlier floor (does NOT leak 30!).
+      guest.restoreCheckpoint(cp30);
+      assert.equal(guest.frame, 30);
+      assert.equal(guest.diagnostics().confirmed, true);
+
+      guest.restoreCheckpoint(cp10);
+      assert.equal(guest.frame, 10);
+      assert.equal(guest.diagnostics().confirmed, true);
+      // Withhold f=10 (applyFrame = 10 + delay) and advance past applyFrame -> MUST report unconfirmed!
+      for (let f = 10; f <= 10 + delay; f++) {
+        const res = guest.step({
+          pads: { 0: ZERO_INPUT },
+          arrivals: f === 10 ? [] : [{ slot: 1, frame: f, pad: ZERO_INPUT }],
+        });
+        if (f === 10 + delay) {
+          assert.equal(res.confirmed, false, `delay=${delay}: restored cp10 must not inherit imported floor 30`);
+        }
+      }
+    } finally {
+      ctrl.close();
+      guest.close();
+    }
+  }
+});
+
+test('cartridge default stepBudget clears >2M-step frame-0 boot while explicit small stepBudget still faults', async () => {
+  // Build a synthetic big-endian N64 cartridge that spins ~2.6M steps on frame 0 before
+  // configuring a minimal 16x16 VI scanout, then idles cleanly on subsequent frames.
+  const rom = new Uint8Array(0x1000 + (1 << 20));
+  const dv = new DataView(rom.buffer);
+  dv.setUint32(0, 0x80371240, false);
+  dv.setUint32(8, 0x80001000, false);
+
+  const code: number[] = [];
+  const lui = (rt: number, imm: number) => code.push(((15 << 26) | (rt << 16) | (imm & 0xffff)) >>> 0);
+  const ori = (rt: number, rs: number, imm: number) =>
+    code.push(((13 << 26) | (rs << 21) | (rt << 16) | (imm & 0xffff)) >>> 0);
+  const addiu = (rt: number, rs: number, imm: number) =>
+    code.push(((9 << 26) | (rs << 21) | (rt << 16) | (imm & 0xffff)) >>> 0);
+  const bne = (rs: number, rt: number, off: number) =>
+    code.push(((5 << 26) | (rs << 21) | (rt << 16) | (off & 0xffff)) >>> 0);
+  const sw = (rt: number, off: number, base: number) =>
+    code.push(((43 << 26) | (base << 21) | (rt << 16) | (off & 0xffff)) >>> 0);
+  const j = (addr: number) => code.push(((2 << 26) | ((addr >>> 2) & 0x03ffffff)) >>> 0);
+
+  const [cnt, vi, tmp] = [8, 9, 10];
+  // Burn 900,000 iterations * 3 instructions (~2.7M steps) before touching VI_CONTROL.
+  const iters = 900_000;
+  lui(cnt, iters >>> 16);
+  ori(cnt, cnt, iters & 0xffff);
+  const spinIdx = code.length;
+  addiu(cnt, cnt, -1);
+  bne(cnt, 0, spinIdx - (code.length + 1));
+  code.push(0); // nop delay slot
+
+  // Configure minimal progressive VI (16x16 RGBA32, 32 steps/line, V_SYNC=35).
+  lui(vi, 0xa440);
+  for (const [off, val] of [
+    [0x00, 0x303],
+    [0x04, 0x00004000],
+    [0x08, 16],
+    [0x0c, 0x3ff],
+    [0x1c, 31],
+    [0x24, 16],
+    [0x28, 32],
+    [0x30, 0x400],
+    [0x34, 0x400],
+    [0x18, 35],
+  ]) {
+    lui(tmp, val >>> 16);
+    ori(tmp, tmp, val & 0xffff);
+    sw(tmp, off, vi);
+  }
+  const idleAddr = 0x80001000 + code.length * 4;
+  j(idleAddr);
+  code.push(0);
+  for (let i = 0; i < code.length; i++) dv.setUint32(0x1000 + i * 4, code[i]!, false);
+
+  // 1. Default cartridge options (no stepBudget) must boot cleanly past 2.7M steps!
+  const defaultCart = await openRustN64Machine({
+    wasm: wasmBytes,
+    rom,
+    format: 'cartridge',
+    ramMiB: 4,
+    gameId: 'slow-boot-cart',
+    contentId: 'slow-boot-v1',
+    activeSlots: [0],
+    localSlot: 0,
+    delay: 0,
+    rdpWorkers: 0,
+  });
+  try {
+    const f0 = defaultCart.step({ pads: { 0: ZERO_INPUT } });
+    assert.equal(f0.frame, 1);
+    assert.ok(f0.picture);
+    const f1 = defaultCart.step({ pads: { 0: ZERO_INPUT } });
+    assert.equal(f1.frame, 2);
+  } finally {
+    defaultCart.close();
+  }
+
+  // 2. Explicit 2_000_000 budget must still fault with fault=budget on frame 0!
+  const capped = await openRustN64Machine({
+    wasm: wasmBytes,
+    rom,
+    format: 'cartridge',
+    ramMiB: 4,
+    gameId: 'slow-boot-cart',
+    contentId: 'slow-boot-v1',
+    activeSlots: [0],
+    localSlot: 0,
+    delay: 0,
+    stepBudget: 2_000_000,
+    rdpWorkers: 0,
+  });
+  try {
+    assert.throws(() => capped.step({ pads: { 0: ZERO_INPUT } }), /fault=budget/);
+  } finally {
+    capped.close();
+  }
+
+  // 3. Invalid stepBudget rejects with RangeError.
+  await assert.rejects(
+    openRustN64Machine({
+      wasm: wasmBytes,
+      rom,
+      format: 'cartridge',
+      gameId: 'slow-boot-cart',
+      contentId: 'slow-boot-v1',
+      stepBudget: 0,
+      rdpWorkers: 0,
+    }),
+    RangeError,
+  );
+});
+
+test('double close is idempotent, post-close APIs reject cleanly, and importCheckpointBytes clears halt state', async () => {
+  const healthy = await openRustN64Machine({
+    wasm: wasmBytes,
+    rom: fourCart,
+    format: 'cartridge',
+    ramMiB: 4,
+    gameId: 'three-frames-late',
+    contentId: 'sunset-four-cart',
+    activeSlots: [0],
+    localSlot: 0,
+    delay: 0,
+    rdpWorkers: 0,
+  });
+  let cpBytes: Uint8Array;
+  let cp: MachineCheckpoint;
+  try {
+    healthy.step({ pads: { 0: ZERO_INPUT } });
+    cpBytes = healthy.exportCheckpointBytes();
+    cp = healthy.captureCheckpoint();
+  } finally {
+    healthy.close();
+  }
+
+  // Double close must be a safe no-op, and all post-close mutators/readers must reject cleanly.
+  assert.doesNotThrow(() => healthy.close());
+  assert.throws(() => healthy.step({ pads: { 0: ZERO_INPUT } }), /closed/i);
+  assert.throws(() => healthy.captureCheckpoint(), /closed/i);
+  assert.throws(() => healthy.restoreCheckpoint(cp), /closed/i);
+  assert.throws(() => healthy.exportCheckpointBytes(), /closed/i);
+  assert.throws(() => healthy.importCheckpointBytes(cpBytes, 1), /closed/i);
+  await assert.rejects(() => healthy.checkpointDigest(), /closed/i);
+  assert.equal(healthy.memory('rdram')?.read32(0x80000000), null);
+  assert.equal(healthy.memory('rdram')?.readBytes(), null);
+
+  // Halted machine recovers cleanly via importCheckpointBytes (clears cached haltMessage).
+  const halted = await openRustN64Machine({
+    wasm: wasmBytes,
+    rom: fourCart,
+    format: 'cartridge',
+    ramMiB: 4,
+    gameId: 'three-frames-late',
+    contentId: 'sunset-four-cart',
+    activeSlots: [0],
+    localSlot: 0,
+    delay: 0,
+    stepBudget: 16,
+    rdpWorkers: 0,
+  });
+  try {
+    assert.throws(() => halted.step({ pads: { 0: ZERO_INPUT } }), /fault=budget/);
+    halted.importCheckpointBytes(cpBytes, 5);
+    assert.equal(halted.frame, 5);
+    assert.doesNotThrow(() => halted.close());
+    assert.doesNotThrow(() => halted.close());
+  } finally {
+    halted.close();
+  }
+});

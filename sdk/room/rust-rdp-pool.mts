@@ -169,6 +169,15 @@ export async function openRustRdpPool(options: OpenRustRdpPoolOptions): Promise<
 
   const handles: WorkerHandle[] = [];
   const readyPromises: Promise<void>[] = [];
+  let closed = false;
+  let workerError: string | null = null;
+
+  const failPool = (reason: string): void => {
+    if (workerError === null) workerError = reason;
+    Atomics.store(ctrl, CTRL_ERR_FLAG, 1);
+    Atomics.notify(ctrl, CTRL_DONE_COUNT);
+    Atomics.notify(ctrl, CTRL_READY_COUNT);
+  };
 
   const wasmCopy =
     options.wasmBytes instanceof Uint8Array
@@ -185,22 +194,40 @@ export async function openRustRdpPool(options: OpenRustRdpPoolOptions): Promise<
         handles.push(w);
         readyPromises.push(
           new Promise<void>((resolve, reject) => {
+            let settled = false;
             const onMsg = (ev: MessageEvent) => {
               const d = ev.data;
               if (!d) return;
               if (d.type === 'ready') {
-                w.removeEventListener('message', onMsg);
-                resolve();
+                if (!settled) {
+                  settled = true;
+                  resolve();
+                }
               } else if (d.type === 'error') {
-                w.removeEventListener('message', onMsg);
-                reject(new Error(String(d.error || 'RDP worker init error')));
+                const msg = String(d.error || 'RDP worker error');
+                failPool(msg);
+                if (!settled) {
+                  settled = true;
+                  reject(new Error(msg));
+                }
               }
             };
             w.addEventListener('message', onMsg);
             w.addEventListener('error', (err) => {
-              Atomics.store(ctrl, CTRL_ERR_FLAG, 1);
-              Atomics.notify(ctrl, CTRL_DONE_COUNT);
-              reject(err.error ?? new Error(err.message || 'RDP worker error'));
+              const msg = err.message || String(err.error ?? 'RDP worker error');
+              failPool(msg);
+              if (!settled) {
+                settled = true;
+                reject(err.error ?? new Error(msg));
+              }
+            });
+            w.addEventListener('messageerror', () => {
+              const msg = `RDP worker ${i} message deserialization error`;
+              failPool(msg);
+              if (!settled) {
+                settled = true;
+                reject(new Error(msg));
+              }
             });
             w.postMessage({
               type: 'init',
@@ -253,15 +280,47 @@ export async function openRustRdpPool(options: OpenRustRdpPoolOptions): Promise<
         });
         readyPromises.push(
           new Promise<void>((resolve, reject) => {
-            w.once('message', (d: unknown) => {
+            let settled = false;
+            w.on('message', (d: unknown) => {
               const m = d as { type?: string; error?: string } | null;
-              if (m?.type === 'ready') resolve();
-              else reject(new Error(String(m?.error || 'Node RDP worker init failed')));
+              if (m?.type === 'ready') {
+                if (!settled) {
+                  settled = true;
+                  resolve();
+                }
+              } else if (m?.type === 'error' || !settled) {
+                const msg = String(m?.error || 'Node RDP worker error');
+                failPool(msg);
+                if (!settled) {
+                  settled = true;
+                  reject(new Error(msg));
+                }
+              }
             });
             w.on('error', (err: unknown) => {
-              Atomics.store(ctrl, CTRL_ERR_FLAG, 1);
-              Atomics.notify(ctrl, CTRL_DONE_COUNT);
-              reject(err instanceof Error ? err : new Error(String(err)));
+              const e = err instanceof Error ? err : new Error(String(err));
+              failPool(e.message);
+              if (!settled) {
+                settled = true;
+                reject(e);
+              }
+            });
+            w.on('messageerror', (err: unknown) => {
+              const msg = `Node RDP worker ${i} message error: ${String(err)}`;
+              failPool(msg);
+              if (!settled) {
+                settled = true;
+                reject(new Error(msg));
+              }
+            });
+            w.on('exit', (code: unknown) => {
+              if (closed) return;
+              const msg = `Node RDP worker ${i} exited unexpectedly (code ${String(code)})`;
+              failPool(msg);
+              if (!settled) {
+                settled = true;
+                reject(new Error(msg));
+              }
             });
           }),
         );
@@ -270,9 +329,11 @@ export async function openRustRdpPool(options: OpenRustRdpPoolOptions): Promise<
 
     await Promise.all(readyPromises);
   } catch {
+    closed = true;
     Atomics.store(ctrl, CTRL_SHUTDOWN, 1);
     Atomics.add(ctrl, CTRL_WAKE_SEQ, 1);
     Atomics.notify(ctrl, CTRL_WAKE_SEQ);
+    Atomics.notify(ctrl, CTRL_DONE_COUNT);
     for (const h of handles) {
       try {
         h.terminate();
@@ -284,7 +345,6 @@ export async function openRustRdpPool(options: OpenRustRdpPoolOptions): Promise<
   let batchId = 0;
   let syncGen = 0;
   let cmdWrite = 0;
-  let closed = false;
   let totalBatches = 0;
   let totalPushes = 0;
   let totalSyncs = 0;
@@ -301,6 +361,14 @@ export async function openRustRdpPool(options: OpenRustRdpPoolOptions): Promise<
       const batchRows = ex.oc_rdp_batch_meta(handle, 4) >>> 0;
       const fbPixels = fbW * batchRows;
       const fbBytes = fbPixels * 2;
+      if (fbBytes > FB_BYTES || fbPixels > HFB_BYTES) {
+        ex.oc_rdp_queue_clear(handle);
+        throw new RangeError(`Parallel RDP batch framebuffer (${fbW}x${batchRows}) exceeds SAB capacity`);
+      }
+      if (len > CMD_BYTES) {
+        ex.oc_rdp_queue_clear(handle);
+        throw new RangeError(`Parallel RDP command batch (${len} bytes) exceeds SAB capacity (${CMD_BYTES})`);
+      }
 
       // Copy Host hidden bits into SAB only when non-default (allocates hidden_tmp BEFORE reading hRam view).
       const checkDef = ex.oc_rdp_hidden_is_default;
@@ -371,6 +439,12 @@ export async function openRustRdpPool(options: OpenRustRdpPoolOptions): Promise<
       totalBatches++;
     } else {
       if (len > 0) {
+        if (cmdWrite + len > CMD_BYTES) {
+          ex.oc_rdp_queue_clear(handle);
+          throw new RangeError(
+            `Parallel RDP command stream (${cmdWrite + len} bytes) exceeds SAB capacity (${CMD_BYTES})`,
+          );
+        }
         const qPtr = ex.oc_rdp_queue_ptr(handle);
         sabCmds.set(new Uint8Array(ex.memory.buffer, qPtr, len), cmdWrite);
         cmdWrite += len;
@@ -385,13 +459,22 @@ export async function openRustRdpPool(options: OpenRustRdpPoolOptions): Promise<
     }
   }
 
+  function workerFailureError(): Error {
+    return new Error(
+      workerError
+        ? `Parallel RDP worker failed: ${workerError}`
+        : 'Parallel RDP worker reported an execution error',
+    );
+  }
+
   function waitForAllWorkers(): void {
     const deadline = Date.now() + 10_000;
     while (true) {
+      if (closed) throw new Error('Parallel RDP pool is closed');
       const done = Atomics.load(ctrl, CTRL_DONE_COUNT);
       if (done >= workers) return;
       if (Atomics.load(ctrl, CTRL_ERR_FLAG) !== 0) {
-        throw new Error('Parallel RDP worker reported an execution error');
+        throw workerFailureError();
       }
       if (canAtomicsWait) {
         const res = Atomics.wait(ctrl, CTRL_DONE_COUNT, done, 5000);
@@ -426,7 +509,7 @@ export async function openRustRdpPool(options: OpenRustRdpPoolOptions): Promise<
     waitForAllWorkers();
 
     if (Atomics.load(ctrl, CTRL_ERR_FLAG) !== 0) {
-      throw new Error('Parallel RDP worker reported an execution error');
+      throw workerFailureError();
     }
 
     // Collect combined dirty strip masks across all workers.
@@ -528,6 +611,9 @@ export async function openRustRdpPool(options: OpenRustRdpPoolOptions): Promise<
     workers,
     stepFrame(ex, handle, pad0, budget, foldIdle): bigint {
       if (closed) throw new Error('Parallel RDP pool is closed');
+      if (Atomics.load(ctrl, CTRL_ERR_FLAG) !== 0) {
+        throw workerFailureError();
+      }
       if (ex.oc_rdp_begin_frame(handle, pad0, budget, foldIdle ? 1 : 0) !== 0) {
         return -1n;
       }
@@ -560,6 +646,7 @@ export async function openRustRdpPool(options: OpenRustRdpPoolOptions): Promise<
       Atomics.store(ctrl, CTRL_SHUTDOWN, 1);
       Atomics.add(ctrl, CTRL_WAKE_SEQ, 1);
       Atomics.notify(ctrl, CTRL_WAKE_SEQ);
+      Atomics.notify(ctrl, CTRL_DONE_COUNT);
       for (const h of handles) {
         try {
           h.terminate();
