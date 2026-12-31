@@ -175,9 +175,15 @@ impl DirtyPages {
         let mut code_invalidated = false;
         let mut jit_invalidated = false;
         for i in 0..self.word_count {
-            self.words[i].set(0);
-            self.snap_dirty[i].set(0);
-            self.gpu_written[i].set(0);
+            if self.words[i].get() != 0 {
+                self.words[i].set(0);
+            }
+            if self.snap_dirty[i].get() != 0 {
+                self.snap_dirty[i].set(0);
+            }
+            if self.gpu_written[i].get() != 0 {
+                self.gpu_written[i].set(0);
+            }
             let m = changed_mask[i];
             if m != 0 {
                 self.digest_dirty[i].set(self.digest_dirty[i].get() | m);
@@ -214,13 +220,21 @@ impl DirtyPages {
         let mut batch = [0usize; 4];
         let mut batch_len = 0usize;
         for wi in 0..self.word_count {
-            let w = self.words[wi].replace(0);
+            let w = self.words[wi].get();
+            let d = self.digest_dirty[wi].get();
+            if (w | d) == 0 {
+                continue;
+            }
             if w != 0 {
+                self.words[wi].set(0);
                 any_words_cleared = true;
                 self.snap_dirty[wi].set(self.snap_dirty[wi].get() | w);
                 self.gpu_written[wi].set(self.gpu_written[wi].get() | w);
             }
-            let mut mask = self.digest_dirty[wi].replace(0) | w;
+            if d != 0 {
+                self.digest_dirty[wi].set(0);
+            }
+            let mut mask = d | w;
             while mask != 0 {
                 let bit = mask.trailing_zeros() as usize;
                 mask &= mask - 1;
@@ -236,10 +250,10 @@ impl DirtyPages {
                             &pages[p2],
                             &pages[p3],
                         );
-                        self.digest_hashes[p0].set(h0);
-                        self.digest_hashes[p1].set(h1);
-                        self.digest_hashes[p2].set(h2);
-                        self.digest_hashes[p3].set(h3);
+                        self.digest_hashes[p0].set(crate::memory_digest::premix64(h0));
+                        self.digest_hashes[p1].set(crate::memory_digest::premix64(h1));
+                        self.digest_hashes[p2].set(crate::memory_digest::premix64(h2));
+                        self.digest_hashes[p3].set(crate::memory_digest::premix64(h3));
                         batch_len = 0;
                     }
                 }
@@ -248,28 +262,30 @@ impl DirtyPages {
         if batch_len >= 2 {
             let (ha, hb) =
                 crate::memory_digest::hash_2pages_fast(&pages[batch[0]], &pages[batch[1]]);
-            self.digest_hashes[batch[0]].set(ha);
-            self.digest_hashes[batch[1]].set(hb);
+            self.digest_hashes[batch[0]].set(crate::memory_digest::premix64(ha));
+            self.digest_hashes[batch[1]].set(crate::memory_digest::premix64(hb));
             if batch_len == 3 {
-                self.digest_hashes[batch[2]]
-                    .set(crate::memory_digest::hash_page_fast(&pages[batch[2]]));
+                self.digest_hashes[batch[2]].set(crate::memory_digest::premix64(
+                    crate::memory_digest::hash_page_fast(&pages[batch[2]]),
+                ));
             }
         } else if batch_len == 1 {
-            self.digest_hashes[batch[0]]
-                .set(crate::memory_digest::hash_page_fast(&pages[batch[0]]));
+            self.digest_hashes[batch[0]].set(crate::memory_digest::premix64(
+                crate::memory_digest::hash_page_fast(&pages[batch[0]]),
+            ));
         }
         if any_words_cleared {
             self.bump_safe_store_gen();
         }
         let (chunks, rem) = self.digest_hashes[..n].as_chunks::<4>();
         for c in chunks {
-            h = crate::memory_digest::mix64(h, c[0].get());
-            h = crate::memory_digest::mix64(h, c[1].get());
-            h = crate::memory_digest::mix64(h, c[2].get());
-            h = crate::memory_digest::mix64(h, c[3].get());
+            h = crate::memory_digest::mix64_premixed(h, c[0].get());
+            h = crate::memory_digest::mix64_premixed(h, c[1].get());
+            h = crate::memory_digest::mix64_premixed(h, c[2].get());
+            h = crate::memory_digest::mix64_premixed(h, c[3].get());
         }
         for cell in rem {
-            h = crate::memory_digest::mix64(h, cell.get());
+            h = crate::memory_digest::mix64_premixed(h, cell.get());
         }
         if !tail.is_empty() {
             h = crate::fnv(h, tail);
@@ -1086,10 +1102,90 @@ impl<T: AsRef<[u8]>> RamImage for T {
 
 const MAX_POOL_PAGES: usize = 768; // Up to 3 MiB of warm recycled 4 KiB page buffers.
 const MAX_DENSE_POOL: usize = 2;   // Up to 2 warm recycled contiguous RAM snapshot buffers.
+const MAX_SPARSE_VEC_POOL: usize = 16; // Warm recycled flat `Vec<Option<Page>>` tables.
 
 thread_local! {
     static PAGE_POOL: RefCell<Vec<Rc<[u8; PAGE]>>> = const { RefCell::new(Vec::new()) };
     static DENSE_POOL: RefCell<Vec<Rc<[u8]>>> = const { RefCell::new(Vec::new()) };
+    static SPARSE_VEC_POOL: RefCell<Vec<Vec<Option<Page>>>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Pooled flat `Vec<Option<Page>>` snapshot table: eliminates per-snapshot heap allocation
+/// of the 4/8 KiB page-pointer array and recycles uniquely-owned `Page` buffers into
+/// `PAGE_POOL` in a single thread-local borrow on drop.
+pub struct SparsePages(core::mem::ManuallyDrop<Vec<Option<Page>>>);
+
+impl SparsePages {
+    #[inline(never)]
+    fn alloc_vec(cap: usize) -> Vec<Option<Page>> {
+        SPARSE_VEC_POOL
+            .try_with(|pool| {
+                let mut p = pool.borrow_mut();
+                if let Some(pos) = p.iter().position(|v| v.capacity() >= cap) {
+                    Some(p.swap_remove(pos))
+                } else {
+                    p.pop()
+                }
+            })
+            .ok()
+            .flatten()
+            .map(|mut v| {
+                v.clear();
+                if v.capacity() < cap {
+                    v.reserve(cap - v.len());
+                }
+                v
+            })
+            .unwrap_or_else(|| Vec::with_capacity(cap))
+    }
+
+    #[inline(always)]
+    fn from_vec(v: Vec<Option<Page>>) -> Self {
+        Self(core::mem::ManuallyDrop::new(v))
+    }
+}
+
+impl Drop for SparsePages {
+    #[inline(never)]
+    fn drop(&mut self) {
+        // SAFETY: `drop` runs exactly once and `self.0` is never read again.
+        let mut vec = unsafe { core::mem::ManuallyDrop::take(&mut self.0) };
+        let _ = PAGE_POOL.try_with(|pool| {
+            if let Ok(mut p) = pool.try_borrow_mut() {
+                for slot in vec.drain(..) {
+                    if let Some(mut page) = slot {
+                        // SAFETY: we prevent `Page::drop` via `forget` and recycle its inner `Rc`.
+                        let prc = unsafe { core::mem::ManuallyDrop::take(&mut page.0) };
+                        core::mem::forget(page);
+                        if Rc::strong_count(&prc) == 1
+                            && Rc::weak_count(&prc) == 0
+                            && p.len() < MAX_POOL_PAGES
+                        {
+                            p.push(prc);
+                        }
+                    }
+                }
+            } else {
+                vec.clear();
+            }
+        });
+        vec.clear();
+        let _ = SPARSE_VEC_POOL.try_with(|pool| {
+            if let Ok(mut p) = pool.try_borrow_mut() {
+                if p.len() < MAX_SPARSE_VEC_POOL {
+                    p.push(vec);
+                }
+            }
+        });
+    }
+}
+
+impl core::ops::Deref for SparsePages {
+    type Target = [Option<Page>];
+    #[inline(always)]
+    fn deref(&self) -> &[Option<Page>] {
+        &self.0
+    }
 }
 
 /// Reference-counted 4 KiB snapshot page that recycles its buffer into a bounded
@@ -1297,7 +1393,7 @@ impl DenseRam {
 }
 
 pub enum Pages {
-    Sparse(Vec<Option<Page>>),
+    Sparse(SparsePages),
     Dense(DenseRam),
 }
 
@@ -1308,8 +1404,9 @@ enum PageDiff {
     ChangedMaybeBlank,
 }
 
-// Compare full 64/128-byte cache lines with an early exit per line. A single different bit
-// prevents sharing. Also classifies non-blank diffs on the exit path to avoid re-scanning `blank()`.
+// Compare 64B prefix (fast early exit on changed pages) then 128B/iter SIMD blocks.
+// A single different bit prevents sharing. Also classifies non-blank diffs on the exit path
+// to avoid re-scanning `blank()`.
 #[inline]
 fn compare_page(old: &[u8; PAGE], current: &[u8; PAGE]) -> PageDiff {
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
@@ -1317,26 +1414,86 @@ fn compare_page(old: &[u8; PAGE], current: &[u8; PAGE]) -> PageDiff {
         use core::arch::wasm32::*;
         let lp = old.as_ptr();
         let rp = current.as_ptr();
-        let mut i = 0usize;
-        while i < PAGE {
-            unsafe {
+        unsafe {
+            // Fast 64-byte early exit (most dirty pages differ in first cache line).
+            let r0 = v128_load(rp.cast::<v128>());
+            let r1 = v128_load(rp.add(16).cast::<v128>());
+            let r2 = v128_load(rp.add(32).cast::<v128>());
+            let r3 = v128_load(rp.add(48).cast::<v128>());
+            let d0 = v128_xor(v128_load(lp.cast::<v128>()), r0);
+            let d1 = v128_xor(v128_load(lp.add(16).cast::<v128>()), r1);
+            let d2 = v128_xor(v128_load(lp.add(32).cast::<v128>()), r2);
+            let d3 = v128_xor(v128_load(lp.add(48).cast::<v128>()), r3);
+            if v128_any_true(v128_or(v128_or(d0, d1), v128_or(d2, d3))) {
+                return if v128_any_true(v128_or(v128_or(r0, r1), v128_or(r2, r3))) {
+                    PageDiff::ChangedNonBlank
+                } else {
+                    PageDiff::ChangedMaybeBlank
+                };
+            }
+            // Scan remaining 3968 bytes (64..4096 = 31 * 128 + 64) at 128 bytes/iter.
+            let mut i = 64usize;
+            while i < PAGE - 64 {
                 let r0 = v128_load(rp.add(i).cast::<v128>());
                 let r1 = v128_load(rp.add(i + 16).cast::<v128>());
                 let r2 = v128_load(rp.add(i + 32).cast::<v128>());
                 let r3 = v128_load(rp.add(i + 48).cast::<v128>());
-                let d0 = v128_xor(v128_load(lp.add(i).cast::<v128>()), r0);
-                let d1 = v128_xor(v128_load(lp.add(i + 16).cast::<v128>()), r1);
-                let d2 = v128_xor(v128_load(lp.add(i + 32).cast::<v128>()), r2);
-                let d3 = v128_xor(v128_load(lp.add(i + 48).cast::<v128>()), r3);
-                if v128_any_true(v128_or(v128_or(d0, d1), v128_or(d2, d3))) {
-                    return if v128_any_true(v128_or(v128_or(r0, r1), v128_or(r2, r3))) {
+                let r4 = v128_load(rp.add(i + 64).cast::<v128>());
+                let r5 = v128_load(rp.add(i + 80).cast::<v128>());
+                let r6 = v128_load(rp.add(i + 96).cast::<v128>());
+                let r7 = v128_load(rp.add(i + 112).cast::<v128>());
+                let d_lo = v128_or(
+                    v128_or(
+                        v128_xor(v128_load(lp.add(i).cast::<v128>()), r0),
+                        v128_xor(v128_load(lp.add(i + 16).cast::<v128>()), r1),
+                    ),
+                    v128_or(
+                        v128_xor(v128_load(lp.add(i + 32).cast::<v128>()), r2),
+                        v128_xor(v128_load(lp.add(i + 48).cast::<v128>()), r3),
+                    ),
+                );
+                let d_hi = v128_or(
+                    v128_or(
+                        v128_xor(v128_load(lp.add(i + 64).cast::<v128>()), r4),
+                        v128_xor(v128_load(lp.add(i + 80).cast::<v128>()), r5),
+                    ),
+                    v128_or(
+                        v128_xor(v128_load(lp.add(i + 96).cast::<v128>()), r6),
+                        v128_xor(v128_load(lp.add(i + 112).cast::<v128>()), r7),
+                    ),
+                );
+                if v128_any_true(v128_or(d_lo, d_hi)) {
+                    let r_lo = v128_or(v128_or(r0, r1), v128_or(r2, r3));
+                    let r_hi = v128_or(v128_or(r4, r5), v128_or(r6, r7));
+                    return if v128_any_true(v128_or(r_lo, r_hi)) {
                         PageDiff::ChangedNonBlank
                     } else {
                         PageDiff::ChangedMaybeBlank
                     };
                 }
+                i += 128;
             }
-            i += 64;
+            let e0 = v128_load(rp.add(PAGE - 64).cast::<v128>());
+            let e1 = v128_load(rp.add(PAGE - 48).cast::<v128>());
+            let e2 = v128_load(rp.add(PAGE - 32).cast::<v128>());
+            let e3 = v128_load(rp.add(PAGE - 16).cast::<v128>());
+            let ed = v128_or(
+                v128_or(
+                    v128_xor(v128_load(lp.add(PAGE - 64).cast::<v128>()), e0),
+                    v128_xor(v128_load(lp.add(PAGE - 48).cast::<v128>()), e1),
+                ),
+                v128_or(
+                    v128_xor(v128_load(lp.add(PAGE - 32).cast::<v128>()), e2),
+                    v128_xor(v128_load(lp.add(PAGE - 16).cast::<v128>()), e3),
+                ),
+            );
+            if v128_any_true(ed) {
+                return if v128_any_true(v128_or(v128_or(e0, e1), v128_or(e2, e3))) {
+                    PageDiff::ChangedNonBlank
+                } else {
+                    PageDiff::ChangedMaybeBlank
+                };
+            }
         }
         PageDiff::Same
     }
@@ -1385,30 +1542,30 @@ impl Pages {
         let (pages, tail) = ram.as_chunks::<PAGE>();
         assert!(tail.is_empty());
         let prev_sparse = match previous {
-            Some(Pages::Sparse(v)) => Some(v),
+            Some(Pages::Sparse(v)) => Some(&**v),
             _ => None,
         };
+        let mut out = SparsePages::alloc_vec(pages.len());
         PAGE_POOL.with(|pool_cell| {
             let mut pool = pool_cell.borrow_mut();
-            Pages::Sparse(
-                pages
-                    .iter()
-                    .enumerate()
-                    .map(|(i, current)| {
-                        if let Some(Some(old)) = prev_sparse.and_then(|p| p.get(i)) {
-                            match compare_page(old, current) {
-                                PageDiff::Same => return Some(old.clone()),
-                                PageDiff::ChangedNonBlank => {
-                                    return Some(Page::copy_from_pool(current, &mut pool));
-                                }
-                                PageDiff::ChangedMaybeBlank => {}
-                            }
+            for (i, current) in pages.iter().enumerate() {
+                if let Some(Some(old)) = prev_sparse.and_then(|p| p.get(i)) {
+                    match compare_page(old, current) {
+                        PageDiff::Same => {
+                            out.push(Some(old.clone()));
+                            continue;
                         }
-                        Page::copy_if_nonzero(current, &mut pool)
-                    })
-                    .collect(),
-            )
-        })
+                        PageDiff::ChangedNonBlank => {
+                            out.push(Some(Page::copy_from_pool(current, &mut pool)));
+                            continue;
+                        }
+                        PageDiff::ChangedMaybeBlank => {}
+                    }
+                }
+                out.push(Page::copy_if_nonzero(current, &mut pool));
+            }
+        });
+        Pages::Sparse(SparsePages::from_vec(out))
     }
 
     // @ref LLP 0006#d2 [implements] — compare bytes, never checksums
@@ -1428,12 +1585,17 @@ impl Pages {
                 let word_count = dirty.word_count;
                 let mut dirty_count = 0usize;
                 for i in 0..word_count {
-                    let w = dirty.words[i].replace(0);
+                    let w = dirty.words[i].get();
                     if w != 0 {
+                        dirty.words[i].set(0);
                         dirty.digest_dirty[i].set(dirty.digest_dirty[i].get() | w);
                         dirty.gpu_written[i].set(dirty.gpu_written[i].get() | w);
                     }
-                    let bits = w | dirty.snap_dirty[i].replace(0);
+                    let sd = dirty.snap_dirty[i].get();
+                    if sd != 0 {
+                        dirty.snap_dirty[i].set(0);
+                    }
+                    let bits = w | sd;
                     words[i] = bits;
                     dirty_count += bits.count_ones() as usize;
                 }
@@ -1449,9 +1611,11 @@ impl Pages {
                 }
 
                 if let Pages::Sparse(prev_pages) = &prev.state.ram {
-                    let mut out = prev_pages.clone();
+                    let prev_slice: &[Option<Page>] = prev_pages;
+                    let mut out = SparsePages::alloc_vec(prev_slice.len());
+                    out.extend_from_slice(prev_slice);
                     if dirty_count == 0 {
-                        return (Pages::Sparse(out), next_epoch);
+                        return (Pages::Sparse(SparsePages::from_vec(out)), next_epoch);
                     }
                     PAGE_POOL.with(|pool_cell| {
                         let mut pool = pool_cell.borrow_mut();
@@ -1465,7 +1629,7 @@ impl Pages {
                                     break;
                                 }
                                 let current = &pages[idx];
-                                match &prev_pages[idx] {
+                                match &prev_slice[idx] {
                                     Some(old) => match compare_page(old, current) {
                                         PageDiff::Same => {}
                                         PageDiff::ChangedNonBlank => {
@@ -1488,7 +1652,7 @@ impl Pages {
                             }
                         }
                     });
-                    return (Pages::Sparse(out), next_epoch);
+                    return (Pages::Sparse(SparsePages::from_vec(out)), next_epoch);
                 }
 
                 // Transitioning back from Dense to low-churn Sparse.
@@ -1665,7 +1829,7 @@ pub struct PageDigest {
 impl PageSnapshot {
     pub fn begin_digest(&self) -> PageDigest {
         let source = match &self.state.ram {
-            Pages::Sparse(v) => DigestSource::Sparse(v.clone().into_iter()),
+            Pages::Sparse(v) => DigestSource::Sparse(v.to_vec().into_iter()),
             Pages::Dense(raw) => DigestSource::Dense {
                 raw: raw.clone(),
                 offset: 0,
@@ -1828,7 +1992,7 @@ fn shared_pages_outlive_the_parent_and_recover_writes_and_clears() {
         let prev = copies.last().map(|(p, _)| p).unwrap_or(&first);
         let next = Pages::capture_scan(&ram, Some(prev));
         if let (Pages::Sparse(next_v), Pages::Sparse(prev_v)) = (&next, prev) {
-            for (i, (a, b)) in next_v.iter().zip(prev_v).enumerate() {
+            for (i, (a, b)) in next_v.iter().zip(prev_v.iter()).enumerate() {
                 if let (Some(a), Some(b)) = (a, b) {
                     assert_eq!(Page::ptr_eq(a, b), i != page);
                 }
@@ -2038,4 +2202,76 @@ fn pooled_pages_and_coalesced_restore_masked_are_bit_exact() {
     }
     assert_eq!(dst_sparse, dst_ref);
     assert_eq!(dst_dense, dst_ref);
+}
+
+#[test]
+fn pooled_sparse_pages_masked_cow_and_sliced_digest_are_bit_exact() {
+    // Verify pooled flat `SparsePages` masked cloning (skipping dirty slots before compare),
+    // zeroed-page clearing to `None`, batched drop pool recycling, and sliced PageDigest.
+    let mut m = Machine::new(&[0u32], 0);
+    m.ram.resize(PAGE * 67, 0);
+    m.dirty = DirtyPages::new(m.ram.len());
+    let ram_len = m.ram.len();
+
+    for pg in 0..16 {
+        assert!(m.patch_ram((16 + pg) * PAGE + 17, 1, (pg as u16) + 1));
+    }
+    assert!(m.patch_ram(50 * PAGE + 4095, 1, 0x77));
+
+    let snap0 = m.save_pages(None);
+    if let Pages::Sparse(v) = &snap0.state.ram {
+        assert!(v[16].is_some());
+        assert!(v[32].is_none());
+        assert!(v[50].is_some());
+    } else {
+        panic!("expected Sparse");
+    }
+
+    // Dirty pages 16..32: half changed, half rewritten identically (`Same`),
+    // plus zero out page 50 back to `None`.
+    for pg in 0..16 {
+        let addr = (16 + pg) * PAGE + 17;
+        let orig = (pg as u16) + 1;
+        if pg % 2 == 0 {
+            assert!(m.patch_ram(addr, 1, orig ^ 0x80));
+        } else {
+            assert!(m.patch_ram(addr, 1, orig ^ 0x01));
+            assert!(m.patch_ram(addr, 1, orig));
+        }
+    }
+    assert!(m.patch_ram(50 * PAGE + 4095, 1, 0));
+
+    let snap1 = m.save_pages(Some(&snap0));
+    let expected_ram = m.ram.to_vec();
+    if let (Pages::Sparse(v0), Pages::Sparse(v1)) = (&snap0.state.ram, &snap1.state.ram) {
+        for pg in 0..16 {
+            let a = v0[16 + pg].as_ref().unwrap();
+            let b = v1[16 + pg].as_ref().unwrap();
+            assert_eq!(Page::ptr_eq(a, b), pg % 2 == 1, "unchanged dirty page must share Rc");
+        }
+        assert!(v1[50].is_none(), "zeroed page must clear to None");
+    } else {
+        panic!("expected Sparse");
+    }
+
+    let mut out_full = vec![0xEEu8; ram_len];
+    snap1.state.ram.restore_into(&mut out_full);
+    assert_eq!(out_full, expected_ram);
+
+    let mut out_masked = vec![0xEEu8; ram_len];
+    let mut mask = [0u64; MAX_DIRTY_WORDS];
+    mask[0] = (0xFFFFu64 << 16) | (1u64 << 50);
+    snap1.state.ram.restore_masked(&mut out_masked, &mask, 2);
+    assert_eq!(&out_masked[16 * PAGE..32 * PAGE], &expected_ram[16 * PAGE..32 * PAGE]);
+    assert_eq!(&out_masked[50 * PAGE..51 * PAGE], &expected_ram[50 * PAGE..51 * PAGE]);
+
+    let mut dig = snap1.begin_digest();
+    let final_h = loop {
+        if let Some(h) = dig.advance(7) {
+            break h;
+        }
+    };
+    assert_eq!(final_h, m.digest());
+    drop(snap0);
+    drop(snap1);
 }

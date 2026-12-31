@@ -72,9 +72,21 @@ const MIX_P1: u64 = 0x9E37_79B1_85EB_CA87;
 const MIX_P2: u64 = 0xC2B2_AE3D_27D4_EB4F;
 
 #[inline(always)]
-pub(super) fn mix64(mut h: u64, v: u64) -> u64 {
-    h ^= v.wrapping_mul(MIX_P2).rotate_left(31).wrapping_mul(MIX_P1);
-    h.rotate_left(27).wrapping_mul(MIX_P1).wrapping_add(0x85EB_CA77_C2B2_AE63)
+pub(super) const fn premix64(v: u64) -> u64 {
+    v.wrapping_mul(MIX_P2).rotate_left(31).wrapping_mul(MIX_P1)
+}
+
+#[inline(always)]
+pub(super) fn mix64_premixed(h: u64, premixed: u64) -> u64 {
+    (h ^ premixed)
+        .rotate_left(27)
+        .wrapping_mul(MIX_P1)
+        .wrapping_add(0x85EB_CA77_C2B2_AE63)
+}
+
+#[inline(always)]
+pub(super) fn mix64(h: u64, v: u64) -> u64 {
+    mix64_premixed(h, premix64(v))
 }
 
 #[inline(always)]
@@ -406,6 +418,9 @@ fn multi_page_hash_and_zero_fast_path_match_hash_slice_fast() {
     let zero = [0u8; PAGE];
     assert_eq!(hash_page_fast(&zero), hash_slice_fast(&zero));
     assert_eq!(ZERO_PAGE_HASH, hash_slice_fast(&zero));
+    for v in [0u64, 1, u64::MAX, 0x0123_4567_89AB_CDEF, ZERO_PAGE_HASH] {
+        assert_eq!(mix64_premixed(0x9E37_79B1, premix64(v)), mix64(0x9E37_79B1, v));
+    }
 
     let mut pages = vec![[0u8; PAGE]; 7];
     let mut seed = 0xDEAD_BEEF_CAFE_BABEu64;

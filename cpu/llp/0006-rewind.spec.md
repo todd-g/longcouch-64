@@ -2,7 +2,7 @@
 
 ### D1
 
-[Page snapshots](../src/pages.rs) reuse unchanged pages and may recycle uniquely-owned `Page`/`DenseRam` buffers through bounded thread-local pools while coalescing contiguous zero or dirty runs on restore. Every writer, including DMA and generated code, must report dirty pages. Incremental `sync_hash` updates (including batched multi-page scalar+SIMD128 hashing and all-zero page fast paths in [memory_digest](../src/memory_digest.rs)) must remain 100% bit-exact with `sync_hash_scratch`. Compare a restore with a full copy across a page boundary.
+[Page snapshots](../src/pages.rs) reuse unchanged pages via pooled flat `SparsePages` tables (recycled `Vec<Option<Page>>` with batched single-borrow `PAGE_POOL` recycling on drop) and recycle uniquely-owned `Page`/`DenseRam` buffers through bounded thread-local pools while coalescing contiguous zero or dirty runs on restore. Every writer, including DMA and generated code, must report dirty pages. Incremental `sync_hash` updates (including pre-mixed cached page hashes `premix64`/`mix64_premixed`, batched multi-page scalar+SIMD128 hashing, and all-zero page fast paths in [memory_digest](../src/memory_digest.rs)) must remain 100% bit-exact with `sync_hash_scratch`. Compare a restore with a full copy across a page boundary.
 
 ### D2
 

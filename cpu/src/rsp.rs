@@ -315,12 +315,14 @@ mod simd {
             0 | 1 => {
                 let p_lo4 = i32x4_extmul_low_i16x8(vs, vt);
                 let p_hi4 = i32x4_extmul_high_i16x8(vs, vt);
+                let a_hi = u16x8_shr(alo, 1);
+                let t_lo4 = i32x4_add(p_lo4, u32x4_extend_low_u16x8(a_hi));
+                let t_hi4 = i32x4_add(p_hi4, u32x4_extend_high_u16x8(a_hi));
                 let p_lo = i16x8_shl(pack_lo16(p_lo4, p_hi4), 1);
                 let lo = i16x8_add(alo, p_lo);
-                let c1 = u16x8_lt(lo, alo);
                 (
-                    i32x4_sub(i32x4_add(a_lo4, i32x4_shr(p_lo4, 15)), i32x4_extend_low_i16x8(c1)),
-                    i32x4_sub(i32x4_add(a_hi4, i32x4_shr(p_hi4, 15)), i32x4_extend_high_i16x8(c1)),
+                    i32x4_add(a_lo4, i32x4_shr(t_lo4, 15)),
+                    i32x4_add(a_hi4, i32x4_shr(t_hi4, 15)),
                     lo,
                 )
             }
@@ -338,23 +340,23 @@ mod simd {
             5 => {
                 let p_lo4 = i32x4_mul(i32x4_extend_low_i16x8(vs), u32x4_extend_low_u16x8(vt));
                 let p_hi4 = i32x4_mul(i32x4_extend_high_i16x8(vs), u32x4_extend_high_u16x8(vt));
-                let lo = i16x8_add(alo, pack_lo16(p_lo4, p_hi4));
-                let c1 = u16x8_lt(lo, alo);
+                let t_lo4 = i32x4_add(p_lo4, u32x4_extend_low_u16x8(alo));
+                let t_hi4 = i32x4_add(p_hi4, u32x4_extend_high_u16x8(alo));
                 (
-                    i32x4_sub(i32x4_add(a_lo4, i32x4_shr(p_lo4, 16)), i32x4_extend_low_i16x8(c1)),
-                    i32x4_sub(i32x4_add(a_hi4, i32x4_shr(p_hi4, 16)), i32x4_extend_high_i16x8(c1)),
-                    lo,
+                    i32x4_add(a_lo4, i32x4_shr(t_lo4, 16)),
+                    i32x4_add(a_hi4, i32x4_shr(t_hi4, 16)),
+                    pack_lo16(t_lo4, t_hi4),
                 )
             }
             _ => {
                 let p_lo4 = i32x4_mul(u32x4_extend_low_u16x8(vs), i32x4_extend_low_i16x8(vt));
                 let p_hi4 = i32x4_mul(u32x4_extend_high_u16x8(vs), i32x4_extend_high_i16x8(vt));
-                let lo = i16x8_add(alo, pack_lo16(p_lo4, p_hi4));
-                let c1 = u16x8_lt(lo, alo);
+                let t_lo4 = i32x4_add(p_lo4, u32x4_extend_low_u16x8(alo));
+                let t_hi4 = i32x4_add(p_hi4, u32x4_extend_high_u16x8(alo));
                 (
-                    i32x4_sub(i32x4_add(a_lo4, i32x4_shr(p_lo4, 16)), i32x4_extend_low_i16x8(c1)),
-                    i32x4_sub(i32x4_add(a_hi4, i32x4_shr(p_hi4, 16)), i32x4_extend_high_i16x8(c1)),
-                    lo,
+                    i32x4_add(a_lo4, i32x4_shr(t_lo4, 16)),
+                    i32x4_add(a_hi4, i32x4_shr(t_hi4, 16)),
+                    pack_lo16(t_lo4, t_hi4),
                 )
             }
         };
@@ -397,19 +399,18 @@ mod simd {
             }
         }
         let carry_mask = mask_from_u8(vco as u8);
-        let c_lo = i32x4_extend_low_i16x8(carry_mask);
-        let c_hi = i32x4_extend_high_i16x8(carry_mask);
-        let s_lo = i32x4_extend_low_i16x8(vs);
-        let s_hi = i32x4_extend_high_i16x8(vs);
-        let t_lo = i32x4_extend_low_i16x8(vt);
-        let t_hi = i32x4_extend_high_i16x8(vt);
-        let (r_lo, r_hi) = if is_add {
-            (i32x4_sub(i32x4_add(s_lo, t_lo), c_lo), i32x4_sub(i32x4_add(s_hi, t_hi), c_hi))
+        if is_add {
+            store_to(acc_lo, i16x8_sub(i16x8_add(vs, vt), carry_mask));
+            let lo = i16x8_min(vs, vt);
+            let hi = i16x8_max(vs, vt);
+            i16x8_add_sat(i16x8_sub_sat(lo, carry_mask), hi)
         } else {
-            (i32x4_add(i32x4_sub(s_lo, t_lo), c_lo), i32x4_add(i32x4_sub(s_hi, t_hi), c_hi))
-        };
-        store_to(acc_lo, pack_lo16(r_lo, r_hi));
-        i16x8_narrow_i32x4(r_lo, r_hi)
+            store_to(acc_lo, i16x8_add(i16x8_sub(vs, vt), carry_mask));
+            let is_min = i16x8_eq(vs, i16x8_splat(i16::MIN));
+            let vs1 = i16x8_add(vs, v128_andnot(carry_mask, is_min));
+            let vt1 = i16x8_sub_sat(vt, v128_and(carry_mask, is_min));
+            i16x8_sub_sat(vs1, vt1)
+        }
     }
 
     #[inline(always)]
@@ -1960,7 +1961,7 @@ impl ImemCache {
 
 pub(crate) struct ImemCacheSlot {
     active: Option<std::sync::Arc<ImemCache>>,
-    lru: [Option<(u64, std::sync::Arc<ImemCache>)>; 64],
+    lru: Option<Box<[Option<(u64, std::sync::Arc<ImemCache>)>; 64]>>,
     staged_jit: Option<std::sync::Arc<ImemCache>>,
 }
 
@@ -1972,10 +1973,11 @@ impl Clone for ImemCacheSlot {
 }
 
 impl Default for ImemCacheSlot {
+    #[inline]
     fn default() -> Self {
         Self {
             active: None,
-            lru: std::array::from_fn(|_| None),
+            lru: None,
             staged_jit: None,
         }
     }
@@ -1989,45 +1991,48 @@ impl ImemCacheSlot {
 
     #[inline(never)]
     fn populate(&mut self, imem: &[u8; 4096]) -> &std::sync::Arc<ImemCache> {
+        let lru = self
+            .lru
+            .get_or_insert_with(|| Box::new(std::array::from_fn(|_| None)));
         let h = ImemCache::hash_imem(imem);
-        if let Some((eh, ref c)) = self.lru[0] {
+        if let Some((eh, ref c)) = lru[0] {
             if eh == h && ImemCache::eq_imem(&c.raw, imem) {
                 self.active = Some(c.clone());
                 return self.active.as_ref().unwrap();
             }
         }
-        for i in 1..self.lru.len() {
-            let Some((eh, ref c)) = self.lru[i] else {
+        for i in 1..lru.len() {
+            let Some((eh, ref c)) = lru[i] else {
                 break;
             };
             if eh == h && ImemCache::eq_imem(&c.raw, imem) {
-                let hit = self.lru[i].take().unwrap();
+                let hit = lru[i].take().unwrap();
                 for j in (1..=i).rev() {
-                    self.lru[j] = self.lru[j - 1].take();
+                    lru[j] = lru[j - 1].take();
                 }
                 self.active = Some(hit.1.clone());
-                self.lru[0] = Some(hit);
+                lru[0] = Some(hit);
                 return self.active.as_ref().unwrap();
             }
         }
         // Fast prefix match for `<4 KiB` microcodes whose trailing non-code bytes changed in RDRAM.
-        for i in 0..self.lru.len() {
-            let Some((_, ref c)) = self.lru[i] else {
+        for i in 0..lru.len() {
+            let Some((_, ref c)) = lru[i] else {
                 break;
             };
             if c.jit_end < 1024 && ImemCache::eq_imem_prefix(&c.raw, imem, c.jit_end * 4) {
-                let hit = self.lru[i].take().unwrap();
+                let hit = lru[i].take().unwrap();
                 for j in (1..=i).rev() {
-                    self.lru[j] = self.lru[j - 1].take();
+                    lru[j] = lru[j - 1].take();
                 }
                 self.active = Some(hit.1.clone());
-                self.lru[0] = Some(hit);
+                lru[0] = Some(hit);
                 return self.active.as_ref().unwrap();
             }
         }
         let mut built_raw = ImemCache::build(imem);
         let mut replace_slot = None;
-        for (i, slot) in self.lru.iter().enumerate() {
+        for (i, slot) in lru.iter().enumerate() {
             if let Some((_, ref existing)) = slot {
                 if built_raw.base_code_eq(existing) {
                     if existing.baked_leaders != [0u64; 16] {
@@ -2061,11 +2066,11 @@ impl ImemCacheSlot {
             }
         }
         let built = std::sync::Arc::new(built_raw);
-        let shift_end = replace_slot.unwrap_or(self.lru.len() - 1);
+        let shift_end = replace_slot.unwrap_or(lru.len() - 1);
         for j in (1..=shift_end).rev() {
-            self.lru[j] = self.lru[j - 1].take();
+            lru[j] = lru[j - 1].take();
         }
-        self.lru[0] = Some((h, built.clone()));
+        lru[0] = Some((h, built.clone()));
         self.active = Some(built);
         self.active.as_ref().unwrap()
     }
@@ -2152,10 +2157,276 @@ impl Default for RspQuietSnap {
     }
 }
 
+const MAX_RSP_MEM_POOL: usize = 32;
+
+struct ImemBuf {
+    bytes: [u8; 4096],
+    sync_hash: std::cell::Cell<Option<u64>>,
+}
+
+thread_local! {
+    static DMEM_POOL: std::cell::RefCell<Vec<Box<[u8; 4096]>>> = const { std::cell::RefCell::new(Vec::new()) };
+    static IMEM_POOL: std::cell::RefCell<Vec<std::rc::Rc<ImemBuf>>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Uniquely-owned 4 KiB RSP DMEM buffer recycled through a bounded thread-local pool
+/// to eliminate per-snapshot heap malloc/free churn during rollback ring saves.
+pub struct RspDmem(core::mem::ManuallyDrop<Box<[u8; 4096]>>);
+
+impl RspDmem {
+    #[inline(never)]
+    fn new_zeroed() -> Self {
+        let mut buf = DMEM_POOL
+            .try_with(|p| p.borrow_mut().pop())
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| vec![0u8; 4096].into_boxed_slice().try_into().unwrap());
+        buf.fill(0);
+        Self(core::mem::ManuallyDrop::new(buf))
+    }
+
+    #[inline(never)]
+    fn from_slice(src: &[u8]) -> Self {
+        let mut buf = DMEM_POOL
+            .try_with(|p| p.borrow_mut().pop())
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| vec![0u8; 4096].into_boxed_slice().try_into().unwrap());
+        buf.copy_from_slice(src);
+        Self(core::mem::ManuallyDrop::new(buf))
+    }
+}
+
+impl Clone for RspDmem {
+    #[inline(never)]
+    fn clone(&self) -> Self {
+        let recycled = DMEM_POOL
+            .try_with(|p| p.borrow_mut().pop())
+            .ok()
+            .flatten();
+        let buf = if let Some(mut b) = recycled {
+            b.copy_from_slice(&self.0[..]);
+            b
+        } else {
+            (*self.0).clone()
+        };
+        Self(core::mem::ManuallyDrop::new(buf))
+    }
+}
+
+impl Drop for RspDmem {
+    #[inline(never)]
+    fn drop(&mut self) {
+        // SAFETY: `drop` runs exactly once and `self.0` is never read again.
+        let b = unsafe { core::mem::ManuallyDrop::take(&mut self.0) };
+        let _ = DMEM_POOL.try_with(|pool| {
+            if let Ok(mut p) = pool.try_borrow_mut() {
+                if p.len() < MAX_RSP_MEM_POOL {
+                    p.push(b);
+                }
+            }
+        });
+    }
+}
+
+impl core::ops::Deref for RspDmem {
+    type Target = [u8; 4096];
+    #[inline(always)]
+    fn deref(&self) -> &[u8; 4096] {
+        &self.0
+    }
+}
+
+impl core::ops::DerefMut for RspDmem {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut [u8; 4096] {
+        &mut self.0
+    }
+}
+
+impl PartialEq for RspDmem {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        ImemCache::eq_imem(&self.0, &other.0)
+    }
+}
+impl Eq for RspDmem {}
+impl std::fmt::Debug for RspDmem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+/// Copy-on-write, pooled 4 KiB RSP IMEM buffer with a lazily cached 4 KiB sync digest.
+/// Clones in O(1) across rollback snapshots and restores in O(1) via pointer equality
+/// whenever IMEM has not changed since the target snapshot.
+pub struct RspImem(core::mem::ManuallyDrop<std::rc::Rc<ImemBuf>>);
+
+impl RspImem {
+    #[inline(never)]
+    fn new_zeroed() -> Self {
+        let recycled = IMEM_POOL
+            .try_with(|p| p.borrow_mut().pop())
+            .ok()
+            .flatten();
+        let rc = if let Some(mut r) = recycled {
+            if let Some(inner) = std::rc::Rc::get_mut(&mut r) {
+                inner.bytes.fill(0);
+                inner.sync_hash.set(None);
+                r
+            } else {
+                std::rc::Rc::new(ImemBuf {
+                    bytes: [0u8; 4096],
+                    sync_hash: std::cell::Cell::new(None),
+                })
+            }
+        } else {
+            std::rc::Rc::new(ImemBuf {
+                bytes: [0u8; 4096],
+                sync_hash: std::cell::Cell::new(None),
+            })
+        };
+        Self(core::mem::ManuallyDrop::new(rc))
+    }
+
+    #[inline(never)]
+    fn from_slice(src: &[u8]) -> Self {
+        let recycled = IMEM_POOL
+            .try_with(|p| p.borrow_mut().pop())
+            .ok()
+            .flatten();
+        let rc = if let Some(mut r) = recycled {
+            if let Some(inner) = std::rc::Rc::get_mut(&mut r) {
+                inner.bytes.copy_from_slice(src);
+                inner.sync_hash.set(None);
+                r
+            } else {
+                let mut bytes = [0u8; 4096];
+                bytes.copy_from_slice(src);
+                std::rc::Rc::new(ImemBuf {
+                    bytes,
+                    sync_hash: std::cell::Cell::new(None),
+                })
+            }
+        } else {
+            let mut bytes = [0u8; 4096];
+            bytes.copy_from_slice(src);
+            std::rc::Rc::new(ImemBuf {
+                bytes,
+                sync_hash: std::cell::Cell::new(None),
+            })
+        };
+        Self(core::mem::ManuallyDrop::new(rc))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn detach_mut(&mut self) -> &mut [u8; 4096] {
+        let recycled = IMEM_POOL
+            .try_with(|p| p.borrow_mut().pop())
+            .ok()
+            .flatten();
+        let mut next = if let Some(mut r) = recycled {
+            if let Some(inner) = std::rc::Rc::get_mut(&mut r) {
+                inner.bytes.copy_from_slice(&self.0.bytes);
+                inner.sync_hash.set(None);
+                r
+            } else {
+                std::rc::Rc::new(ImemBuf {
+                    bytes: self.0.bytes,
+                    sync_hash: std::cell::Cell::new(None),
+                })
+            }
+        } else {
+            std::rc::Rc::new(ImemBuf {
+                bytes: self.0.bytes,
+                sync_hash: std::cell::Cell::new(None),
+            })
+        };
+        core::mem::swap(&mut *self.0, &mut next);
+        drop(next);
+        let inner = std::rc::Rc::get_mut(&mut self.0).expect("unique imem");
+        inner.sync_hash.set(None);
+        &mut inner.bytes
+    }
+
+    #[inline(always)]
+    fn ptr_eq(&self, other: &Self) -> bool {
+        std::rc::Rc::ptr_eq(&self.0, &other.0)
+    }
+
+    #[inline(always)]
+    fn cached_sync_hash(&self) -> Option<u64> {
+        self.0.sync_hash.get()
+    }
+
+    #[inline(always)]
+    fn set_cached_sync_hash(&self, h: u64) {
+        self.0.sync_hash.set(Some(h));
+    }
+}
+
+impl Clone for RspImem {
+    #[inline(always)]
+    fn clone(&self) -> Self {
+        Self(core::mem::ManuallyDrop::new(std::rc::Rc::clone(&self.0)))
+    }
+}
+
+impl Drop for RspImem {
+    #[inline(never)]
+    fn drop(&mut self) {
+        // SAFETY: `drop` runs exactly once and `self.0` is never read again.
+        let rc = unsafe { core::mem::ManuallyDrop::take(&mut self.0) };
+        if std::rc::Rc::strong_count(&rc) == 1 && std::rc::Rc::weak_count(&rc) == 0 {
+            let _ = IMEM_POOL.try_with(|pool| {
+                if let Ok(mut p) = pool.try_borrow_mut() {
+                    if p.len() < MAX_RSP_MEM_POOL {
+                        p.push(rc);
+                    }
+                }
+            });
+        }
+    }
+}
+
+impl core::ops::Deref for RspImem {
+    type Target = [u8; 4096];
+    #[inline(always)]
+    fn deref(&self) -> &[u8; 4096] {
+        &self.0.bytes
+    }
+}
+
+impl core::ops::DerefMut for RspImem {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut [u8; 4096] {
+        if std::rc::Rc::strong_count(&self.0) > 1 || std::rc::Rc::weak_count(&self.0) > 0 {
+            return self.detach_mut();
+        }
+        let inner = std::rc::Rc::get_mut(&mut self.0).expect("unique imem");
+        inner.sync_hash.set(None);
+        &mut inner.bytes
+    }
+}
+
+impl PartialEq for RspImem {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.ptr_eq(other) || ImemCache::eq_imem(&self.0.bytes, &other.0.bytes)
+    }
+}
+impl Eq for RspImem {}
+impl std::fmt::Debug for RspImem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.bytes.fmt(f)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Rsp {
-    pub dmem: Box<[u8; 4096]>,
-    pub imem: Box<[u8; 4096]>,
+    pub dmem: RspDmem,
+    pub imem: RspImem,
     imem_cache: ImemCacheSlot,
     dpc_regs: DpcRegsCache,
     pub gpr: [u32; 32],
@@ -2682,10 +2953,12 @@ impl Rsp {
                 return Some(c);
             }
         }
-        for slot in &self.imem_cache.lru {
-            if let Some((_, ref c)) = slot {
-                if c.needs_jit_compile() {
-                    return Some(c);
+        if let Some(ref lru) = self.imem_cache.lru {
+            for slot in lru.iter() {
+                if let Some((_, ref c)) = slot {
+                    if c.needs_jit_compile() {
+                        return Some(c);
+                    }
                 }
             }
         }
@@ -2741,10 +3014,12 @@ impl Rsp {
                     *a = rebuilt.clone();
                 }
             }
-            for slot in &mut self.imem_cache.lru {
-                if let Some((_, ref mut c)) = slot {
-                    if std::sync::Arc::ptr_eq(c, &target) || c.jit_code_eq(&target) {
-                        *c = rebuilt.clone();
+            if let Some(ref mut lru) = self.imem_cache.lru {
+                for slot in lru.iter_mut() {
+                    if let Some((_, ref mut c)) = slot {
+                        if std::sync::Arc::ptr_eq(c, &target) || c.jit_code_eq(&target) {
+                            *c = rebuilt.clone();
+                        }
                     }
                 }
             }
@@ -2757,10 +3032,12 @@ impl Rsp {
                 c.jit_fn.store(table_idx, Relaxed);
             }
         }
-        for slot in &self.imem_cache.lru {
-            if let Some((_, ref c)) = slot {
-                if c.jit_fn.load(Relaxed) == 0 && c.jit_code_eq(&target) {
-                    c.jit_fn.store(table_idx, Relaxed);
+        if let Some(ref lru) = self.imem_cache.lru {
+            for slot in lru.iter() {
+                if let Some((_, ref c)) = slot {
+                    if c.jit_fn.load(Relaxed) == 0 && c.jit_code_eq(&target) {
+                        c.jit_fn.store(table_idx, Relaxed);
+                    }
                 }
             }
         }
@@ -2768,8 +3045,8 @@ impl Rsp {
 
     pub fn new() -> Self {
         Self {
-            dmem: Box::new([0; 4096]),
-            imem: Box::new([0; 4096]),
+            dmem: RspDmem::new_zeroed(),
+            imem: RspImem::new_zeroed(),
             imem_cache: ImemCacheSlot::default(),
             dpc_regs: DpcRegsCache::default(),
             gpr: [0; 32],
@@ -2854,7 +3131,7 @@ impl Rsp {
         if !matches!(size, 4 | 8) || phys % size != 0 {
             return Err(());
         }
-        let (mem, at, is_imem) = match phys {
+        let (mem, at, is_imem): (&mut [u8; 4096], usize, bool) = match phys {
             DMEM_BASE..IMEM_BASE => (&mut self.dmem, (phys - DMEM_BASE) as usize, false),
             IMEM_BASE..MEM_END => (&mut self.imem, (phys - IMEM_BASE) as usize, true),
             _ => return Err(()),
@@ -3045,11 +3322,6 @@ impl Rsp {
                 self.pending_len,
             )),
         };
-        let mem = if plan.bank != 0 {
-            &mut self.imem
-        } else {
-            &mut self.dmem
-        };
         let mut off = plan.off;
         let mut imem_changed = false;
         let ram_len = ram.len();
@@ -3059,7 +3331,6 @@ impl Rsp {
         match dir {
             DmaDir::ToRsp => {
                 if plan.count == 1 && off + plan.len <= 4096 && in_bounds {
-                    let dst_slice = &mut mem[off..off + plan.len];
                     let src_slice = &ram[plan.dram..plan.dram + plan.len];
                     if plan.bank != 0 {
                         let code_bytes = self
@@ -3069,20 +3340,27 @@ impl Rsp {
                             .map_or(4096, |c| c.jit_end * 4);
                         let check_end = (off + plan.len).min(code_bytes);
                         let prefix_n = check_end.saturating_sub(off);
-                        if prefix_n > 0 && dst_slice[..prefix_n] != src_slice[..prefix_n] {
+                        let cur_slice = &self.imem[off..off + plan.len];
+                        if prefix_n > 0 && cur_slice[..prefix_n] != src_slice[..prefix_n] {
                             imem_changed = true;
-                            dst_slice.copy_from_slice(src_slice);
+                            self.imem[off..off + plan.len].copy_from_slice(src_slice);
                         } else if prefix_n < plan.len
-                            && dst_slice[prefix_n..] != src_slice[prefix_n..]
+                            && cur_slice[prefix_n..] != src_slice[prefix_n..]
                         {
-                            dst_slice[prefix_n..].copy_from_slice(&src_slice[prefix_n..]);
+                            self.imem[off + prefix_n..off + plan.len]
+                                .copy_from_slice(&src_slice[prefix_n..]);
                         }
                     } else {
-                        dst_slice.copy_from_slice(src_slice);
+                        self.dmem[off..off + plan.len].copy_from_slice(src_slice);
                     }
                     off = (off + plan.len) & 0xFFF;
                 } else {
                     imem_changed = plan.bank != 0;
+                    let mem: &mut [u8; 4096] = if plan.bank != 0 {
+                        &mut self.imem
+                    } else {
+                        &mut self.dmem
+                    };
                     for row in 0..plan.count {
                         let mut src = (plan.dram + row * (plan.len + plan.skip)) & (DRAM_SPACE - 1);
                         let mut rem = plan.len;
@@ -3107,6 +3385,11 @@ impl Rsp {
                 }
             }
             DmaDir::ToDram => {
+                let mem: &[u8; 4096] = if plan.bank != 0 {
+                    &self.imem
+                } else {
+                    &self.dmem
+                };
                 if plan.count == 1 && off + plan.len <= 4096 && in_bounds {
                     ram[plan.dram..plan.dram + plan.len].copy_from_slice(&mem[off..off + plan.len]);
                     write_lo = plan.dram;
@@ -5729,9 +6012,11 @@ impl Rsp {
     /// heap buffers and preserving `self.imem_cache` across rollback restores.
     pub(crate) fn restore_from(&mut self, src: &Rsp) {
         self.dmem.copy_from_slice(&src.dmem[..]);
-        if !ImemCache::eq_imem(&self.imem, &src.imem) {
-            self.imem.copy_from_slice(&src.imem[..]);
-            self.imem_cache.invalidate();
+        if !self.imem.ptr_eq(&src.imem) {
+            if !ImemCache::eq_imem(&self.imem, &src.imem) {
+                self.imem_cache.invalidate();
+            }
+            self.imem = src.imem.clone();
         }
         self.dpc_regs = src.dpc_regs.clone();
         self.gpr = src.gpr;
@@ -5903,8 +6188,8 @@ impl Rsp {
             _ => return None,
         };
         Some(Self {
-            dmem: Box::new(bytes[mem_at..mem_at + 4096].try_into().unwrap()),
-            imem: Box::new(bytes[mem_at + 4096..div_at].try_into().unwrap()),
+            dmem: RspDmem::from_slice(&bytes[mem_at..mem_at + 4096]),
+            imem: RspImem::from_slice(&bytes[mem_at + 4096..div_at]),
             imem_cache: ImemCacheSlot::default(),
             dpc_regs: DpcRegsCache::default(),
             gpr,
@@ -6087,7 +6372,15 @@ impl Rsp {
         h = mix(h, al);
         h = mix(h, ah);
         h = mix(h, hash4k(&self.dmem));
-        mix(h, hash4k(&self.imem))
+        let imem_h = match self.imem.cached_sync_hash() {
+            Some(v) => v,
+            None => {
+                let v = hash4k(&self.imem);
+                self.imem.set_cached_sync_hash(v);
+                v
+            }
+        };
+        mix(h, imem_h)
     }
 }
 
@@ -8711,5 +9004,163 @@ mod tests {
         let cb = slot.get_or_build(&imem_b).clone();
         assert_eq!(cb.jit_end, 82);
         assert!(std::sync::Arc::ptr_eq(&ca, &cb));
+    }
+
+    #[test]
+    fn rsp_dmem_imem_cow_and_sync_hash_cache_invalidation() {
+        let mut a = Rsp::new();
+        for idx in 0..4096 {
+            a.dmem[idx] = (idx.wrapping_mul(37) ^ 0xA5) as u8;
+            a.imem[idx] = (idx.wrapping_mul(53) ^ 0x5A) as u8;
+        }
+        let h_a1 = a.sync_hash_into(0x1234_5678);
+        assert!(a.imem.cached_sync_hash().is_some(), "sync_hash_into must cache IMEM hash");
+        assert_eq!(a.sync_hash_into(0x1234_5678), h_a1);
+
+        // Clone shares IMEM (O(1) CoW) and keeps DMEM independent.
+        let snap = a.clone();
+        assert!(a.imem.ptr_eq(&snap.imem));
+        assert_eq!(snap.sync_hash_into(0x1234_5678), h_a1);
+
+        // Mutating live IMEM detaches CoW and invalidates cached IMEM sync hash.
+        a.imem[128] ^= 0xFF;
+        assert!(!a.imem.ptr_eq(&snap.imem));
+        assert!(a.imem.cached_sync_hash().is_none());
+        let h_a2 = a.sync_hash_into(0x1234_5678);
+        assert_ne!(h_a2, h_a1);
+        assert_eq!(snap.sync_hash_into(0x1234_5678), h_a1);
+
+        // restore_from restores DMEM/IMEM and re-shares snapshot IMEM via ptr_eq.
+        a.dmem[0] ^= 0xFF;
+        a.restore_from(&snap);
+        assert!(a.imem.ptr_eq(&snap.imem));
+        assert_eq!(a.sync_hash_into(0x1234_5678), h_a1);
+        assert_eq!(a, snap);
+    }
+
+    #[test]
+    fn carry_free_mac_and_16bit_vadd_vsub_match_reference_extremes() {
+        // Exhaustively verify extreme lane combinations for VMADM/VMADN/VMACF/VMACU and
+        // VADD/VSUB (with carry/borrow in {0, 1}) across all 8 lanes against exact 48-bit arithmetic.
+        let vals: [i16; 8] = [-32768, 32767, -1, 0, 1, -32767, 32766, 16384];
+        let acc_lo_seeds: [u16; 6] = [0x0000, 0x0001, 0x7FFF, 0x8000, 0xFFFE, 0xFFFF];
+        let mut ram = [0u8; 64];
+        let mut mi = 0u32;
+
+        // Reference 48-bit multiply-accumulate oracle.
+        let ref_mac = |funct: u32, vs: i16, vt: i16, hi: u16, md: u16, lo: u16| -> (u16, u16, u16, u16) {
+            let acc: i64 = ((hi as i16 as i64) << 32) | ((md as i64) << 16) | (lo as i64);
+            let res: i64 = match funct {
+                0x08 | 0x09 => acc + (i64::from(vs) * i64::from(vt) * 2),
+                0x0D => acc + (i64::from(vs) * i64::from(vt as u16)),
+                0x0E => acc + (i64::from(vs as u16) * i64::from(vt)),
+                _ => unreachable!(),
+            };
+            let n_hi = ((res >> 32) & 0xFFFF) as u16;
+            let n_md = ((res >> 16) & 0xFFFF) as u16;
+            let n_lo = (res & 0xFFFF) as u16;
+            let acc_s32 = ((n_hi as i16 as i32) << 16) | (n_md as i32);
+            let vd: u16 = match funct {
+                0x08 | 0x0D => acc_s32.clamp(-32768, 32767) as i16 as u16,
+                0x09 => {
+                    if acc_s32 < 0 {
+                        0
+                    } else if acc_s32 >= 0x8000 {
+                        0xFFFF
+                    } else {
+                        acc_s32 as u16
+                    }
+                }
+                0x0E => {
+                    if acc_s32 > 32767 {
+                        0xFFFF
+                    } else if acc_s32 < -32768 {
+                        0x0000
+                    } else {
+                        n_lo
+                    }
+                }
+                _ => unreachable!(),
+            };
+            (vd, n_hi, n_md, n_lo)
+        };
+
+        for funct in [0x08u32, 0x09, 0x0D, 0x0E] {
+            for &alo in &acc_lo_seeds {
+                for &amd in &[0x0000u16, 0x7FFF, 0x8000, 0xFFFF] {
+                    for &ahi in &[0x0000u16, 0x7FFF, 0x8000, 0xFFFF] {
+                        for rot in 0..8 {
+                            let mut rsp = Rsp::new();
+                            let vop = (0x12 << 26) | (1 << 25) | (2 << 16) | (1 << 11) | (3 << 6) | funct;
+                            rsp.imem[0..4].copy_from_slice(&vop.to_be_bytes());
+                            rsp.imem[4..8].copy_from_slice(&BREAK.to_be_bytes());
+                            rsp.status &= !HALT;
+                            rsp.pc = 0;
+                            rsp.next_pc = 4;
+                            for lane in 0..8 {
+                                rsp.vpr[1][lane] = vals[lane] as u16;
+                                rsp.vpr[2][lane] = vals[(lane + rot) & 7] as u16;
+                                rsp.acc_lo[lane] = alo;
+                                let hm = ((ahi as i16 as i32) << 16) | (amd as i32);
+                                rsp.acc_hi_md[lane >> 2][lane & 3] = hm;
+                            }
+                            rsp.tick(&mut ram, &mut mi).unwrap();
+                            let got_hi = rsp.acc_hi();
+                            let got_md = rsp.acc_md();
+                            for lane in 0..8 {
+                                let (evd, ehi, emd, elo) = ref_mac(
+                                    funct,
+                                    vals[lane],
+                                    vals[(lane + rot) & 7],
+                                    ahi,
+                                    amd,
+                                    alo,
+                                );
+                                assert_eq!(
+                                    (rsp.vpr[3][lane], got_hi[lane], got_md[lane], rsp.acc_lo[lane]),
+                                    (evd, ehi, emd, elo),
+                                    "funct={funct:#x} lane={lane} rot={rot}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // VADD / VSUB with carry/borrow in {0, 1} across all extreme pairs.
+        for funct in [0x10u32, 0x11] {
+            for carry_mask in [0x00u16, 0x55, 0xAA, 0xFF] {
+                for rot in 0..8 {
+                    let mut rsp = Rsp::new();
+                    let vop = (0x12 << 26) | (1 << 25) | (2 << 16) | (1 << 11) | (3 << 6) | funct;
+                    rsp.imem[0..4].copy_from_slice(&vop.to_be_bytes());
+                    rsp.imem[4..8].copy_from_slice(&BREAK.to_be_bytes());
+                    rsp.status &= !HALT;
+                    rsp.pc = 0;
+                    rsp.next_pc = 4;
+                    rsp.vco = carry_mask | 0xA500;
+                    for lane in 0..8 {
+                        rsp.vpr[1][lane] = vals[lane] as u16;
+                        rsp.vpr[2][lane] = vals[(lane + rot) & 7] as u16;
+                    }
+                    rsp.tick(&mut ram, &mut mi).unwrap();
+                    assert_eq!(rsp.vco, 0);
+                    for lane in 0..8 {
+                        let s = i32::from(vals[lane]);
+                        let t = i32::from(vals[(lane + rot) & 7]);
+                        let c = i32::from((carry_mask >> lane) & 1);
+                        let sum = if funct == 0x10 { s + t + c } else { s - t - c };
+                        let exp_vd = sum.clamp(-32768, 32767) as i16 as u16;
+                        let exp_lo = sum as u16;
+                        assert_eq!(
+                            (rsp.vpr[3][lane], rsp.acc_lo[lane]),
+                            (exp_vd, exp_lo),
+                            "funct={funct:#x} carry={carry_mask:#x} lane={lane} rot={rot}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }
