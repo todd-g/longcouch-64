@@ -24,7 +24,6 @@ use crate::fpu::{Fpu, FCSR_C, FCSR_WRITABLE};
 use crate::idle;
 use crate::pages::decode_vr4300;
 use core::cell::Cell;
-use std::collections::{HashMap, HashSet};
 
 /// Maximum distinct 4 KiB virtual pages referenced by one compiled module (`<= 64` so
 /// KUSEG TLB validity fits in a single `u64` `tlb_mask`).
@@ -232,6 +231,7 @@ struct ProfPcSlot {
     vpc: u64,
     ppage: usize,
     hits: u32,
+    idle_hits: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -239,6 +239,7 @@ struct PendingPlan {
     fpu_fr: bool,
     has_rdp_guard: bool,
     has_tlb: bool,
+    prefer_idle: bool,
     oob_mask: u64,
     pages: Vec<JitPageMeta>,
     /// Exact 1024-bit compiled-instruction word bitmap per page in `pages`.
@@ -330,6 +331,8 @@ pub struct Vr4300Jit {
     pub collecting: bool,
     prof_frames_left: u32,
     prof_total: u32,
+    prof_weight: u64,
+    prof_idle_weight: u64,
     prof_tick: u32,
     prof_slots: Box<[ProfPcSlot; PROF_PC_TABLE_SIZE]>,
     pub pending_hash: u64,
@@ -356,6 +359,7 @@ pub struct Vr4300Jit {
     pub active_fpu_fr: bool,
     pub active_has_rdp_guard: bool,
     pub active_has_tlb: bool,
+    pub active_prefer_idle: bool,
     pub rdp_guard_seen: bool,
     pub tlb_seen: bool,
     pub active_pages: Vec<JitPageMeta>,
@@ -437,6 +441,8 @@ impl Vr4300Jit {
             collecting: true,
             prof_frames_left: PROFILE_FRAMES,
             prof_total: 0,
+            prof_weight: 0,
+            prof_idle_weight: 0,
             prof_tick: 0,
             prof_slots: Box::new([ProfPcSlot::default(); PROF_PC_TABLE_SIZE]),
             pending_hash: 0,
@@ -451,6 +457,7 @@ impl Vr4300Jit {
             active_fpu_fr: true,
             active_has_rdp_guard: false,
             active_has_tlb: false,
+            active_prefer_idle: false,
             rdp_guard_seen: false,
             tlb_seen: false,
             active_pages: Vec::new(),
@@ -540,6 +547,7 @@ impl Vr4300Jit {
         self.attach_steps_base = self.jit_steps;
         self.frames_since_reprofile = 0;
         self.active_blocks = 0;
+        self.active_prefer_idle = false;
         dirty.clear_jit_watched();
     }
 
@@ -685,11 +693,19 @@ impl Vr4300Jit {
         }
         let old = self.cost_base;
         let now = self.residency;
-        let cost = 150 * 512
-            + 30 * (now.refills - old.refills)
-            + 100 * (now.bridges - old.bridges)
+        let d_refills = now.refills - old.refills;
+        let d_bridges = now.bridges - old.bridges;
+        let d_aborts = now.aborts - old.aborts;
+        let entry_cost = if self.active_prefer_idle && (d_refills | d_bridges | d_aborts) == 0 {
+            64
+        } else {
+            150
+        };
+        let cost = entry_cost * 512
+            + 30 * d_refills
+            + 100 * d_bridges
             + (now.bridge_steps - old.bridge_steps)
-            + 100 * (now.aborts - old.aborts);
+            + 100 * d_aborts;
         let steps = self.jit_steps - self.steps_base;
         self.steps_base = self.jit_steps;
         self.cost_base = now;
@@ -875,11 +891,14 @@ impl Vr4300Jit {
         self.collecting = true;
         self.prof_frames_left = frames;
         self.prof_total = 0;
+        self.prof_weight = 0;
+        self.prof_idle_weight = 0;
         self.prof_tick = 0;
         for s in self.prof_slots.iter_mut() {
             s.vpc = 0;
             s.ppage = 0;
             s.hits = 0;
+            s.idle_hits = 0;
         }
     }
 
@@ -987,12 +1006,14 @@ impl Vr4300Jit {
         }
     }
 
-    /// Uniformly sample PC `(vpc, ppage)` across all `PROFILE_FRAMES`.
+    /// Sample PC `(vpc, ppage)` weighted by retired burst instructions `weight`.
     #[inline]
-    pub fn sample_pc(&mut self, vpc: u64, ppage: usize) {
+    pub fn sample_pc(&mut self, vpc: u64, ppage: usize, weight: u32, rsp_idle: bool) {
         if !self.collecting {
             return;
         }
+        let w = weight.max(1);
+        let iw = if rsp_idle { w } else { 0 };
         self.prof_tick = self.prof_tick.wrapping_add(1);
         let h = (((vpc >> 2) ^ (vpc >> 13)) as usize) & (PROF_PC_TABLE_SIZE - 1);
         for probe in 0..8 {
@@ -1000,14 +1021,18 @@ impl Vr4300Jit {
             if slot.hits == 0 {
                 slot.vpc = vpc;
                 slot.ppage = ppage;
-                slot.hits = 1;
+                slot.hits = w;
+                slot.idle_hits = iw;
                 break;
             } else if slot.vpc == vpc && slot.ppage == ppage {
-                slot.hits = slot.hits.saturating_add(1);
+                slot.hits = slot.hits.saturating_add(w);
+                slot.idle_hits = slot.idle_hits.saturating_add(iw);
                 break;
             }
         }
         self.prof_total = self.prof_total.saturating_add(1);
+        self.prof_weight = self.prof_weight.saturating_add(u64::from(w));
+        self.prof_idle_weight = self.prof_idle_weight.saturating_add(u64::from(iw));
     }
 
     /// Fast O(1) LUT probe for a canonical, 4-byte-aligned 32-bit virtual PC.
@@ -1220,12 +1245,17 @@ impl Vr4300Jit {
             self.no_plan_wait = next;
             return false;
         }
+        // Prefer RSP-idle execution when a substantial share (>= 20%) of active CPU runs
+        // with RSP idle/halted, avoiding RSP handoff/bridge/drain overhead on mixed workloads.
+        let prefer_idle = self.prof_idle_weight.saturating_mul(5) >= self.prof_weight
+            && self.prof_idle_weight > 0;
         let Some(mut plan) = select_hot_blocks(
             ram,
             &self.prof_slots[..],
             fpu_fr,
             self.rdp_guard_seen,
             self.tlb_seen,
+            prefer_idle,
         ) else {
             if self.fn_idx != 0 {
                 self.reprofile_cooldown =
@@ -1249,7 +1279,8 @@ impl Vr4300Jit {
         let covered_hits = {
             let mut covered = 0u64;
             for slot in self.prof_slots.iter() {
-                if slot.hits == 0 {
+                let w = if prefer_idle { slot.idle_hits } else { slot.hits };
+                if w == 0 {
                     continue;
                 }
                 let vpage = slot.vpc & !0xFFF;
@@ -1260,14 +1291,19 @@ impl Vr4300Jit {
                 {
                     let wi = ((slot.vpc as usize) >> 2) & 1023;
                     if (plan.page_word_masks[pi][wi >> 6] & (1u64 << (wi & 63))) != 0 {
-                        covered += u64::from(slot.hits);
+                        covered += u64::from(w);
                     }
                 }
             }
             covered
         };
         let pre_hash = hash_plan(ram, &plan);
-        let low_base_coverage = covered_hits * 4 < u64::from(self.prof_total);
+        let total_w = if prefer_idle {
+            self.prof_idle_weight.max(1)
+        } else {
+            self.prof_weight.max(1)
+        };
+        let low_base_coverage = covered_hits.saturating_mul(4) < total_w;
         let already_rejected = self.matches_rejected_plan(pre_hash, &plan.pages);
         if low_base_coverage || already_rejected {
             if low_base_coverage {
@@ -1329,8 +1365,9 @@ impl Vr4300Jit {
                 let denom = b.len().max(1);
                 shared * 10 >= denom * 7
             });
-            let low_phase_coverage =
-                !already_covered && self.jit_steps >= 50_000 && covered_hits * 2 < u64::from(self.prof_total);
+            let low_phase_coverage = !already_covered
+                && self.jit_steps >= 50_000
+                && covered_hits * 2 < total_w;
             if already_covered || low_phase_coverage {
                 let base_cd = if self.jit_steps >= 50_000 {
                     self.reprofile_cooldown.max(120)
@@ -1382,7 +1419,9 @@ impl Vr4300Jit {
         false
     }
 
-    pub fn emit_pending(&mut self, ram: &[u8]) -> usize {
+#[cold]
+#[inline(never)]
+pub fn emit_pending(&mut self, ram: &[u8]) -> usize {
         let Some(plan) = &self.pending_plan else {
             self.buf.clear();
             return 0;
@@ -1407,7 +1446,9 @@ impl Vr4300Jit {
         self.buf.len()
     }
 
-    pub(crate) fn attach(
+#[cold]
+#[inline(never)]
+pub(crate) fn attach(
         &mut self,
         table_idx: u32,
         ram: &[u8],
@@ -1443,7 +1484,7 @@ impl Vr4300Jit {
             }
         }
         let mut traps: Vec<(usize, usize)> = Vec::new();
-        for (&vpc, &target) in &vpc_to_target {
+        for &(vpc, target) in &vpc_to_target {
             if (target & 0x8000_0000) != 0 {
                 let pi = ((target >> 10) & 63) as usize;
                 let pg = plan.pages[pi].ppage >> 12;
@@ -1468,6 +1509,7 @@ impl Vr4300Jit {
         self.active_fpu_fr = plan.fpu_fr;
         self.active_has_rdp_guard = plan.has_rdp_guard;
         self.active_has_tlb = plan.has_tlb;
+        self.active_prefer_idle = plan.prefer_idle;
         self.active_hash = saved_hash;
         self.pending_hash = 0;
         self.collecting = false;
@@ -1760,6 +1802,9 @@ struct HotBlock {
     /// True for blocks belonging to hot loops (eligible for direct Rust->Wasm `lookup_vpc`
     /// entry); false for indirect-only `hot_extra` callees (reachable via in-Wasm `JALR`/`JR`).
     direct_entry: bool,
+    /// True when this block is a direct function-entry trap target (`tag = 82` in `ICache`)
+    /// in addition to loop headers discovered by backward branches.
+    trap_entry: bool,
 }
 
 impl HotBlock {
@@ -1781,12 +1826,11 @@ fn static_branch_target(br_vpc: u64, br: DecodedInsn) -> Option<u64> {
     }
 }
 
+#[cold]
 #[inline(never)]
 fn discover_all_blocks(ram: &[u8], pages: &[JitPageMeta]) -> Vec<HotBlock> {
     let mut page_words: Vec<Vec<DecodedInsn>> = Vec::with_capacity(pages.len());
-    let mut page_by_vpage: HashMap<u64, usize> = HashMap::with_capacity(pages.len() * 2);
-    for (pi, p) in pages.iter().enumerate() {
-        page_by_vpage.insert(p.vpage, pi);
+    for p in pages {
         let mut insns = Vec::with_capacity(1024);
         let slice = &ram[p.ppage..p.ppage + 4096];
         for i in 0..1024 {
@@ -1805,7 +1849,8 @@ fn discover_all_blocks(ram: &[u8], pages: &[JitPageMeta]) -> Vec<HotBlock> {
             if is_branch_tag(ins.tag) {
                 let br_vpc = p.vpage.wrapping_add((i as u64) * 4);
                 if let Some(tgt) = static_branch_target(br_vpc, ins) {
-                    if let Some(&dst_pi) = page_by_vpage.get(&(tgt & !0xFFF)) {
+                    let vp = tgt & !0xFFF;
+                    if let Some(dst_pi) = pages.iter().position(|q| q.vpage == vp) {
                         leaders[dst_pi][((tgt as usize) >> 2) & 1023] = true;
                     }
                 }
@@ -1918,6 +1963,7 @@ fn discover_all_blocks(ram: &[u8], pages: &[JitPageMeta]) -> Vec<HotBlock> {
                 body,
                 term,
                 direct_entry: true,
+                trap_entry: false,
             });
         }
     }
@@ -1944,6 +1990,7 @@ fn shell_sort_by<T, F: FnMut(&T, &T) -> bool>(s: &mut [T], mut lt: F) {
     }
 }
 
+#[cold]
 #[inline(never)]
 fn select_hot_blocks(
     ram: &[u8],
@@ -1951,18 +1998,21 @@ fn select_hot_blocks(
     fpu_fr: bool,
     has_rdp_guard: bool,
     has_tlb: bool,
+    prefer_idle: bool,
 ) -> Option<PendingPlan> {
-    let mut page_hits: HashMap<(u64, usize), u32> = HashMap::new();
+    let slot_w = |s: &ProfPcSlot| -> u32 { if prefer_idle { s.idle_hits } else { s.hits } };
+    let mut ranked_pages: Vec<(u32, u64, usize)> = Vec::new();
     for s in samples {
-        if s.hits > 0 && s.ppage + 4096 <= ram.len() {
+        let w = slot_w(s);
+        if w > 0 && s.ppage + 4096 <= ram.len() {
             let vp = s.vpc & !0xFFF;
-            *page_hits.entry((vp, s.ppage)).or_insert(0) += s.hits;
+            if let Some(e) = ranked_pages.iter_mut().find(|e| e.1 == vp && e.2 == s.ppage) {
+                e.0 = e.0.saturating_add(w);
+            } else {
+                ranked_pages.push((w, vp, s.ppage));
+            }
         }
     }
-    let mut ranked_pages: Vec<(u32, u64, usize)> = page_hits
-        .into_iter()
-        .map(|((vp, pp), h)| (h, vp, pp))
-        .collect();
     if ranked_pages.is_empty() {
         return None;
     }
@@ -1985,209 +2035,200 @@ fn select_hot_blocks(
         return None;
     }
 
-    let mut blk_weights = vec![0u64; all_blocks.len()];
-    let mut page_blks: HashMap<u64, Vec<usize>> = HashMap::new();
-    for (i, b) in all_blocks.iter().enumerate() {
-        page_blks.entry(b.start_vpc & !0xFFF).or_default().push(i);
+    let n_blks = all_blocks.len();
+    let mut blk_weights = vec![0u64; n_blks];
+    let mut page_ranges = vec![(0usize, 0usize); cand_pages.len()];
+    {
+        let mut bi = 0usize;
+        for pi in 0..cand_pages.len() {
+            let start = bi;
+            while bi < n_blks && all_blocks[bi].page_idx == pi {
+                bi += 1;
+            }
+            page_ranges[pi] = (start, bi);
+        }
     }
+    let find_page = |vp: u64| -> Option<usize> {
+        cand_pages.binary_search_by_key(&vp, |p| p.vpage).ok()
+    };
+    let find_blk = |vpc: u64| -> Option<usize> {
+        all_blocks.binary_search_by_key(&vpc, |b| b.start_vpc).ok()
+    };
     for s in samples {
-        if s.hits == 0 {
+        let w = slot_w(s);
+        if w == 0 {
             continue;
         }
-        let vp = s.vpc & !0xFFF;
-        if let Some(list) = page_blks.get(&vp) {
-            let pos = list.partition_point(|&idx| all_blocks[idx].start_vpc <= s.vpc);
+        if let Some(pi) = find_page(s.vpc & !0xFFF) {
+            let (lo, hi) = page_ranges[pi];
+            let pos = all_blocks[lo..hi].partition_point(|b| b.start_vpc <= s.vpc);
             if pos > 0 {
-                let idx = list[pos - 1];
+                let idx = lo + pos - 1;
                 if s.vpc < all_blocks[idx].end_vpc {
-                    blk_weights[idx] += u64::from(s.hits) * 16;
+                    blk_weights[idx] += u64::from(w) * 16;
                 }
             }
         }
     }
 
-    // Never select blocks ending in `BlockTerm::Bail` (unsupported opcodes).
-    // Allow static `JAL` inside hot loops (pulling clean intra-function callee blocks into the
-    // module) AND allow `JALR` / `JR` indirect calls & jump tables (resolved in-Wasm via `L_LUT`,
-    // pulling hot profiled callees into the same module so calls + returns stay in `run()`).
-    let mut vpc_to_idx: HashMap<u64, usize> = HashMap::with_capacity(all_blocks.len() * 2);
-    for (i, b) in all_blocks.iter().enumerate() {
-        vpc_to_idx.insert(b.start_vpc, i);
-    }
-    let collect_clean_callee = |entry_vpc: u64, max_blks: usize| -> Option<Vec<usize>> {
-        let &first_idx = vpc_to_idx.get(&entry_vpc)?;
-        let mut visited: Vec<usize> = Vec::with_capacity(16);
-        let mut seen: HashSet<usize> = HashSet::with_capacity(24);
-        let mut stack = vec![first_idx];
-        seen.insert(first_idx);
-        while let Some(ci) = stack.pop() {
-            let cb = &all_blocks[ci];
-            match cb.term {
-                BlockTerm::Bail { .. } => {
-                    if blk_weights[ci] > 0 {
-                        return None;
-                    }
-                    continue;
-                }
-                _ => {
-                    visited.push(ci);
-                    if visited.len() > max_blks {
-                        return None;
-                    }
-                }
-            }
-            match cb.term {
-                BlockTerm::Bail { .. } => unreachable!(),
-                BlockTerm::Fallthrough { next_vpc } => {
-                    if let Some(&ni) = vpc_to_idx.get(&next_vpc) {
-                        if seen.insert(ni) {
-                            stack.push(ni);
+    let mut visit_mark = vec![0u32; n_blks];
+    let mut visit_gen = 0u32;
+    let mut collect_clean_fn =
+        |entry_vpc: u64, max_blks: usize, follow_jals: bool| -> Option<Vec<usize>> {
+            let first_idx = find_blk(entry_vpc)?;
+            visit_gen = visit_gen.wrapping_add(1);
+            let gen = visit_gen;
+            let mut visited: Vec<usize> = Vec::with_capacity(16);
+            let mut stack = vec![first_idx];
+            visit_mark[first_idx] = gen;
+            while let Some(ci) = stack.pop() {
+                let cb = &all_blocks[ci];
+                match cb.term {
+                    BlockTerm::Bail { .. } => {
+                        if blk_weights[ci] > 0 {
+                            return None;
                         }
-                    }
-                }
-                BlockTerm::Branch { br_vpc, br, .. } => {
-                    if br.tag == 65 {
-                        // Leaf return (`JR $ra`) or indirect jump: stop exploring this path.
                         continue;
                     }
-                    if br.tag != 66 {
-                        let fall_vpc = br_vpc.wrapping_add(8);
-                        if let Some(&ni) = vpc_to_idx.get(&fall_vpc) {
-                            if seen.insert(ni) {
-                                stack.push(ni);
-                            }
-                        }
-                    }
-                    if let Some(tgt) = static_branch_target(br_vpc, br) {
-                        if let Some(&ti) = vpc_to_idx.get(&tgt) {
-                            if seen.insert(ti) {
-                                stack.push(ti);
-                            }
-                        } else if br.tag == 64 && blk_weights[ci] > 0 {
-                            // Hot nested JAL outside profiled pages -> reject callee.
+                    _ => {
+                        visited.push(ci);
+                        if visited.len() > max_blks {
                             return None;
                         }
                     }
                 }
-            }
-        }
-        if visited.is_empty() {
-            None
-        } else {
-            Some(visited)
-        }
-    };
-
-    let total_weight: u64 = blk_weights.iter().copied().sum();
-    let min_loop_w = (total_weight / 100).max(16); // >= 1% of sampled execution!
-    // Select complete, closed, clean, high-weight inner loops (`<= 3 KiB`, `<= 64` blocks)
-    // plus any clean `JAL` callees (`<= 40` blocks) they invoke. Cold/unsampled `Bail`
-    // blocks (e.g. GCC `DIV` divide-by-zero `break 7` or Zig panic traps) and cold `JAL`s
-    // are skipped rather than disqualifying the surrounding hot loop.
-    let mut loop_spans: Vec<(u64, u64, u64, Vec<usize>)> = Vec::new();
-    for b in &all_blocks {
-        if let BlockTerm::Branch { br_vpc, br, .. } = b.term {
-            if let Some(dst) = static_branch_target(br_vpc, br) {
-                if dst <= br_vpc && br_vpc - dst <= 3072 {
-                    let vp0 = dst & !0xFFF;
-                    let vp1 = (br_vpc + 4) & !0xFFF;
-                    let mut span_w = 0u64;
-                    let mut span_cnt = 0usize;
-                    let mut clean = true;
-                    let mut callee_blks: Vec<usize> = Vec::new();
-                    let mut pages_ok = true;
-                    let mut vp_cur = vp0;
-                    loop {
-                        if !page_blks.contains_key(&vp_cur) {
-                            pages_ok = false;
-                            break;
+                match cb.term {
+                    BlockTerm::Bail { .. } => unreachable!(),
+                    BlockTerm::Fallthrough { next_vpc } => {
+                        if let Some(ni) = find_blk(next_vpc) {
+                            if visit_mark[ni] != gen {
+                                visit_mark[ni] = gen;
+                                stack.push(ni);
+                            }
                         }
-                        if vp_cur == vp1 {
-                            break;
-                        }
-                        vp_cur = vp_cur.wrapping_add(4096);
                     }
-                    if pages_ok {
-                        let mut vp_cur = vp0;
-                        loop {
-                            if let Some(list) = page_blks.get(&vp_cur) {
-                                for &idx in list {
-                                    let sv = all_blocks[idx].start_vpc;
-                                    if sv >= dst && sv <= br_vpc + 4 {
-                                        match all_blocks[idx].term {
-                                            BlockTerm::Bail { .. } => {
-                                                if blk_weights[idx] > 0 {
-                                                    clean = false;
-                                                }
-                                                continue;
-                                            }
-                                            BlockTerm::Branch { br_vpc: bv, br: b2, .. } => {
-                                                if b2.tag == 64 {
-                                                    if let Some(tgt) = static_branch_target(bv, b2) {
-                                                        if tgt < dst || tgt > br_vpc + 4 {
-                                                            if let Some(cb) =
-                                                                collect_clean_callee(tgt, 40)
-                                                            {
-                                                                callee_blks.extend(cb);
-                                                            } else if blk_weights[idx] > 0 {
-                                                                clean = false;
-                                                            }
-                                                        }
-                                                    } else if blk_weights[idx] > 0 {
-                                                        clean = false;
-                                                    }
-                                                }
-                                            }
-                                            BlockTerm::Fallthrough { .. } => {}
-                                        }
-                                        span_w += blk_weights[idx];
-                                        span_cnt += 1;
-                                    }
-                                }
-                            }
-                            if vp_cur == vp1 {
-                                break;
-                            }
-                            vp_cur = vp_cur.wrapping_add(4096);
+                    BlockTerm::Branch { br_vpc, br, .. } => {
+                        if br.tag == 65 {
+                            continue;
                         }
-                        if clean && span_w >= min_loop_w && span_cnt > 0 && span_cnt <= 64 {
-                            shell_sort_by(&mut callee_blks, |a, b| a < b);
-                            callee_blks.dedup();
-                            for &ci in &callee_blks {
-                                let sv = all_blocks[ci].start_vpc;
-                                if sv < dst || sv > br_vpc + 4 {
-                                    span_w += blk_weights[ci];
+                        if br.tag != 66 {
+                            let fall_vpc = br_vpc.wrapping_add(8);
+                            if let Some(ni) = find_blk(fall_vpc) {
+                                if visit_mark[ni] != gen {
+                                    visit_mark[ni] = gen;
+                                    stack.push(ni);
                                 }
                             }
-                            loop_spans.push((span_w, dst, br_vpc + 4, callee_blks));
+                        }
+                        if let Some(tgt) = static_branch_target(br_vpc, br) {
+                            if br.tag == 64 && !follow_jals {
+                                continue;
+                            }
+                            if let Some(ti) = find_blk(tgt) {
+                                if visit_mark[ti] != gen {
+                                    visit_mark[ti] = gen;
+                                    stack.push(ti);
+                                }
+                            } else if br.tag == 64 && follow_jals && blk_weights[ci] > 0 {
+                                return None;
+                            }
                         }
                     }
                 }
             }
-        }
-    }
-    shell_sort_by(&mut loop_spans, |a, b| a.0 > b.0 || (a.0 == b.0 && a.1 < b.1));
+            if visited.is_empty() {
+                None
+            } else {
+                Some(visited)
+            }
+        };
 
-    let mut chosen_set: HashSet<usize> = HashSet::new();
-    let mut chosen_list: Vec<usize> = Vec::with_capacity(MAX_JIT_BLOCKS);
-    for &(w, dst, end_v, ref callee_blks) in &loop_spans {
-        if chosen_list.len() >= MAX_JIT_BLOCKS {
-            break;
+    struct HotCand {
+        tier: u8,
+        is_fn: bool,
+        weight: u64,
+        entry: usize,
+        key_vpc: u64,
+        blks: Vec<usize>,
+        jals: Vec<usize>,
+    }
+
+    let total_weight: u64 = blk_weights.iter().copied().sum();
+    let min_loop_w = (total_weight / 100).max(16);
+    let mut cands: Vec<HotCand> = Vec::new();
+    for b in &all_blocks {
+        let BlockTerm::Branch { br_vpc, br, .. } = b.term else {
+            continue;
+        };
+        let Some(dst) = static_branch_target(br_vpc, br) else {
+            continue;
+        };
+        if dst > br_vpc || br_vpc - dst > 4096 {
+            continue;
         }
         let vp0 = dst & !0xFFF;
-        let vp1 = end_v & !0xFFF;
-        let mut to_add = Vec::new();
+        let vp1 = (br_vpc + 4) & !0xFFF;
+        let mut pages_ok = true;
         let mut vp_cur = vp0;
         loop {
-            if let Some(list) = page_blks.get(&vp_cur) {
-                for &idx in list {
+            if find_page(vp_cur).is_none() {
+                pages_ok = false;
+                break;
+            }
+            if vp_cur == vp1 {
+                break;
+            }
+            vp_cur = vp_cur.wrapping_add(4096);
+        }
+        if !pages_ok {
+            continue;
+        }
+        let mut span_w = 0u64;
+        let mut span_cnt = 0usize;
+        let mut clean = true;
+        let mut has_indirect = false;
+        let mut has_jal = false;
+        let mut blks: Vec<usize> = Vec::new();
+        let mut callee_blks: Vec<usize> = Vec::new();
+        let mut vp_cur = vp0;
+        loop {
+            if let Some(pi) = find_page(vp_cur) {
+                let (lo, hi) = page_ranges[pi];
+                for idx in lo..hi {
                     let sv = all_blocks[idx].start_vpc;
-                    if sv >= dst
-                        && sv <= end_v
-                        && !matches!(all_blocks[idx].term, BlockTerm::Bail { .. })
-                        && !chosen_set.contains(&idx)
-                    {
-                        to_add.push(idx);
+                    if sv >= dst && sv <= br_vpc + 4 {
+                        match all_blocks[idx].term {
+                            BlockTerm::Bail { .. } => {
+                                if blk_weights[idx] > 0 {
+                                    clean = false;
+                                }
+                                continue;
+                            }
+                            BlockTerm::Branch { br_vpc: bv, br: b2, .. } => {
+                                if b2.tag == 67 || (b2.tag == 65 && b2.b != 31) {
+                                    if blk_weights[idx] > 0 {
+                                        has_indirect = true;
+                                    }
+                                } else if b2.tag == 64 {
+                                    if let Some(tgt) = static_branch_target(bv, b2) {
+                                        if tgt < dst || tgt > br_vpc + 4 {
+                                            if let Some(cb) = collect_clean_fn(tgt, 64, true) {
+                                                has_jal = true;
+                                                callee_blks.extend(cb);
+                                            } else if blk_weights[idx] > 0 {
+                                                clean = false;
+                                            }
+                                        }
+                                    } else if blk_weights[idx] > 0 {
+                                        clean = false;
+                                    }
+                                }
+                            }
+                            BlockTerm::Fallthrough { .. } => {}
+                        }
+                        span_w += blk_weights[idx];
+                        span_cnt += 1;
+                        blks.push(idx);
                     }
                 }
             }
@@ -2196,22 +2237,250 @@ fn select_hot_blocks(
             }
             vp_cur = vp_cur.wrapping_add(4096);
         }
-        for &ci in callee_blks {
-            if !chosen_set.contains(&ci) && !to_add.contains(&ci) {
-                to_add.push(ci);
+        if !clean || span_w < min_loop_w || span_cnt == 0 || span_cnt > 80 {
+            continue;
+        }
+        shell_sort_by(&mut callee_blks, |a, b| a < b);
+        callee_blks.dedup();
+        let callee_has_indirect = callee_blks.iter().any(|&ci| {
+            matches!(all_blocks[ci].term, BlockTerm::Branch { br: b2, .. } if b2.tag == 67 || (b2.tag == 65 && b2.b != 31))
+        });
+        for &ci in &callee_blks {
+            let sv = all_blocks[ci].start_vpc;
+            if sv < dst || sv > br_vpc + 4 {
+                span_w += blk_weights[ci];
+            }
+            if !blks.contains(&ci) {
+                blks.push(ci);
             }
         }
-        let next_len = chosen_list.len() + to_add.len();
-        // Stay within single-chunk (`<= CHUNK_BLOCKS`) unless a genuinely hot loop (`>= 5%`
-        // weight) justifies multi-chunk trampoline overhead.
-        if next_len <= CHUNK_BLOCKS
-            || (next_len <= MAX_JIT_BLOCKS && w.saturating_mul(20) >= total_weight)
-        {
-            for idx in to_add {
-                chosen_set.insert(idx);
+        let is_tier_a = !has_indirect
+            && !callee_has_indirect
+            && span_cnt <= 64
+            && (!has_jal || callee_blks.len() <= 64);
+        let is_tier_b = span_w.saturating_mul(100) >= total_weight.saturating_mul(5);
+        if is_tier_a || is_tier_b {
+            let tier = if is_tier_a && !has_jal {
+                0u8
+            } else if is_tier_a {
+                1u8
+            } else {
+                2u8
+            };
+            cands.push(HotCand {
+                tier,
+                is_fn: false,
+                weight: span_w,
+                entry: 0,
+                key_vpc: dst,
+                blks,
+                jals: Vec::new(),
+            });
+        }
+    }
+
+    // Also discover hot, long, clean leaf/near-leaf straight-line functions (e.g., unrolled
+    // math kernels >= 64 instructions without backward branches). Only the function entry
+    // block gets an ICache trap (`trap_entry = true`) so short internal blocks never thrash.
+    let mut fn_entry_seen = vec![false; n_blks];
+    let mut fn_entries: Vec<usize> = Vec::new();
+    for (idx, b) in all_blocks.iter().enumerate() {
+        if let BlockTerm::Branch { br_vpc, br, .. } = b.term {
+            if br.tag == 64 {
+                if let Some(tgt) = static_branch_target(br_vpc, br) {
+                    if let Some(ti) = find_blk(tgt) {
+                        if !fn_entry_seen[ti] {
+                            fn_entry_seen[ti] = true;
+                            fn_entries.push(ti);
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(first) = b.body.first() {
+            if first.tag == 3 && first.a == 29 && first.b == 29 && (first.imm as i32) < 0 {
+                if !fn_entry_seen[idx] {
+                    fn_entry_seen[idx] = true;
+                    fn_entries.push(idx);
+                }
+            }
+        }
+    }
+    let min_fn_w = (total_weight / 50).max(32);
+    for entry_idx in fn_entries {
+        let Some(mut cb) = collect_clean_fn(all_blocks[entry_idx].start_vpc, 64, false) else {
+            continue;
+        };
+        shell_sort_by(&mut cb, |a, b| a < b);
+        cb.dedup();
+        let fn_w: u64 = cb.iter().map(|&ci| blk_weights[ci]).sum();
+        let fn_insns: usize = cb.iter().map(|&ci| all_blocks[ci].max_steps()).sum();
+        let entry_steps = all_blocks[entry_idx].max_steps();
+        if fn_w < min_fn_w || fn_insns < 64 {
+            continue;
+        }
+        let entry_is_ret = matches!(all_blocks[entry_idx].term, BlockTerm::Branch { br, .. } if br.tag == 65 || br.tag == 67);
+        if entry_is_ret && entry_steps < 48 {
+            continue;
+        }
+        if cb.iter().any(|&ci| matches!(all_blocks[ci].term, BlockTerm::Branch { br, .. } if br.tag == 67)) {
+            continue;
+        }
+        let mut hot_jals: Vec<usize> = Vec::new();
+        let mut bad_jal = false;
+        for &ci in &cb {
+            if let BlockTerm::Branch { br_vpc, br, .. } = all_blocks[ci].term {
+                if br.tag == 64 && blk_weights[ci] > 0 {
+                    if let Some(tgt) = static_branch_target(br_vpc, br) {
+                        if let Some(ti) = find_blk(tgt) {
+                            if !cb.contains(&ti) {
+                                hot_jals.push(ti);
+                            }
+                        } else {
+                            bad_jal = true;
+                        }
+                    } else {
+                        bad_jal = true;
+                    }
+                }
+            }
+        }
+        if bad_jal {
+            continue;
+        }
+        let key_vpc = all_blocks[entry_idx].start_vpc;
+        if hot_jals.is_empty() {
+            if entry_steps >= 24 || fn_w >= blk_weights[entry_idx].saturating_mul(5) {
+                cands.push(HotCand {
+                    tier: 0,
+                    is_fn: true,
+                    weight: fn_w,
+                    entry: entry_idx,
+                    key_vpc,
+                    blks: cb,
+                    jals: Vec::new(),
+                });
+            }
+        } else if entry_steps >= 16 || fn_w >= blk_weights[entry_idx].saturating_mul(4) {
+            cands.push(HotCand {
+                tier: 3, // Pass 2 closed caller
+                is_fn: true,
+                weight: fn_w,
+                entry: entry_idx,
+                key_vpc,
+                blks: cb,
+                jals: hot_jals,
+            });
+        }
+    }
+
+    let mut chosen = vec![false; n_blks];
+    let mut trap_entry = vec![false; n_blks];
+    let mut chosen_list: Vec<usize> = Vec::with_capacity(MAX_JIT_BLOCKS);
+    let mut used_cand = vec![false; cands.len()];
+
+    // Pass 1: greedy marginal selection scored by `new_w^2 / new_blks` in pure `u64`
+    // (balancing uncovered weight and compactness; pure closed loops and `prefer_idle`
+    // plans may use up to `MAX_JIT_BLOCKS`, other active-RSP candidates stay single-chunk).
+    loop {
+        let mut best_i: Option<usize> = None;
+        let mut best_score = 0u64;
+        let mut best_vpc = u64::MAX;
+        for (ci, cand) in cands.iter().enumerate() {
+            if used_cand[ci] || cand.tier == 3 {
+                continue;
+            }
+            let mut new_cnt = 0usize;
+            let mut new_w = 0u64;
+            for &idx in &cand.blks {
+                if !chosen[idx] {
+                    new_cnt += 1;
+                    new_w += blk_weights[idx];
+                }
+            }
+            if new_cnt == 0 {
+                used_cand[ci] = true;
+                continue;
+            }
+            let cap = if prefer_idle || (cand.tier == 0 && !cand.is_fn) {
+                MAX_JIT_BLOCKS
+            } else {
+                CHUNK_BLOCKS
+            };
+            let next_len = chosen_list.len() + new_cnt;
+            let fits = next_len <= cap
+                || (!cand.is_fn
+                    && cand.tier == 2
+                    && next_len <= MAX_JIT_BLOCKS
+                    && cand.weight.saturating_mul(2) >= total_weight);
+            if !fits {
+                continue;
+            }
+            let nw = (new_w >> 4).clamp(1, 2_000_000);
+            let tier_mul = if cand.tier == 2 { 3u64 } else { 4u64 };
+            let score = (nw * nw * tier_mul) / (new_cnt as u64);
+            if score > best_score || (score == best_score && cand.key_vpc < best_vpc) {
+                best_score = score;
+                best_vpc = cand.key_vpc;
+                best_i = Some(ci);
+            }
+        }
+        let Some(ci) = best_i else {
+            break;
+        };
+        used_cand[ci] = true;
+        for &idx in &cands[ci].blks {
+            if !chosen[idx] {
+                chosen[idx] = true;
                 chosen_list.push(idx);
             }
         }
+        if cands[ci].is_fn {
+            trap_entry[cands[ci].entry] = true;
+        }
+        if chosen_list.len() >= MAX_JIT_BLOCKS {
+            break;
+        }
+    }
+
+    // Pass 2: admit hot callers whose hot JAL targets are ALREADY compiled in `chosen`,
+    // eliminating `JR $ra` exits between hot caller/callee pairs with zero uncompiled JAL exits.
+    let pass2_cap = if prefer_idle { MAX_JIT_BLOCKS } else { CHUNK_BLOCKS };
+    for _ in 0..2 {
+        let mut best_i: Option<usize> = None;
+        let mut best_w = 0u64;
+        let mut best_vpc = u64::MAX;
+        for (ci, cand) in cands.iter().enumerate() {
+            if used_cand[ci] || cand.tier != 3 {
+                continue;
+            }
+            if !cand.jals.iter().all(|&ti| chosen[ti]) {
+                continue;
+            }
+            let new_cnt = cand.blks.iter().filter(|&&idx| !chosen[idx]).count();
+            if new_cnt == 0 {
+                used_cand[ci] = true;
+                continue;
+            }
+            if chosen_list.len() + new_cnt <= pass2_cap
+                && (cand.weight > best_w || (cand.weight == best_w && cand.key_vpc < best_vpc))
+            {
+                best_w = cand.weight;
+                best_vpc = cand.key_vpc;
+                best_i = Some(ci);
+            }
+        }
+        let Some(ci) = best_i else {
+            break;
+        };
+        used_cand[ci] = true;
+        for &idx in &cands[ci].blks {
+            if !chosen[idx] {
+                chosen[idx] = true;
+                chosen_list.push(idx);
+            }
+        }
+        trap_entry[cands[ci].entry] = true;
     }
 
     if chosen_list.is_empty() {
@@ -2221,8 +2490,6 @@ fn select_hot_blocks(
     // If any selected loop uses `JALR` (tag 67) or non-`$ra` `JR` (tag 65, jump table),
     // pull in hot sampled clean indirect callees / switch targets from `cand_pages` so
     // `emit_jump_dynamic` stays inside `run()` instead of exiting to the interpreter.
-    // Avoid adding uncalled non-loop functions into `L_LUT`, which would cause short
-    // non-loop burst entries that exit immediately on `JR $ra`.
     let direct_count = chosen_list.len();
     let has_indirect = chosen_list.iter().any(|&bi| {
         matches!(
@@ -2242,10 +2509,7 @@ fn select_hot_blocks(
             .enumerate()
             .filter_map(|(idx, b)| {
                 let w = blk_weights[idx];
-                if w >= min_callee_w
-                    && !chosen_set.contains(&idx)
-                    && !matches!(b.term, BlockTerm::Bail { .. })
-                {
+                if w >= min_callee_w && !chosen[idx] && !matches!(b.term, BlockTerm::Bail { .. }) {
                     Some((w, idx))
                 } else {
                     None
@@ -2257,20 +2521,17 @@ fn select_hot_blocks(
             if chosen_list.len() >= extra_cap {
                 break;
             }
-            if chosen_set.contains(&idx) {
+            if chosen[idx] {
                 continue;
             }
-            if let Some(cb) = collect_clean_callee(all_blocks[idx].start_vpc, 24) {
-                let mut to_add = Vec::new();
-                for ci in cb {
-                    if !chosen_set.contains(&ci) && !to_add.contains(&ci) {
-                        to_add.push(ci);
-                    }
-                }
-                if !to_add.is_empty() && chosen_list.len() + to_add.len() <= extra_cap {
-                    for ci in to_add {
-                        chosen_set.insert(ci);
-                        chosen_list.push(ci);
+            if let Some(cb) = collect_clean_fn(all_blocks[idx].start_vpc, 24, true) {
+                let new_cnt = cb.iter().filter(|&&ci| !chosen[ci]).count();
+                if new_cnt > 0 && chosen_list.len() + new_cnt <= extra_cap {
+                    for ci in cb {
+                        if !chosen[ci] {
+                            chosen[ci] = true;
+                            chosen_list.push(ci);
+                        }
                     }
                 }
             }
@@ -2294,6 +2555,7 @@ fn select_hot_blocks(
             let mut b = all_blocks[bi].clone();
             b.page_idx = old_to_new[b.page_idx];
             b.direct_entry = pos < direct_count;
+            b.trap_entry = trap_entry[bi];
             b
         })
         .collect();
@@ -2307,6 +2569,7 @@ fn select_hot_blocks(
         fpu_fr,
         has_rdp_guard,
         has_tlb: has_tlb || any_kuseg,
+        prefer_idle,
         oob_mask: !(ram.len() as u64 - 1),
         pages,
         page_word_masks,
@@ -2315,55 +2578,48 @@ fn select_hot_blocks(
     })
 }
 
+#[cold]
 #[inline(never)]
-fn build_selected_blocks(ram: &[u8], plan: &PendingPlan) -> (Vec<HotBlock>, HashMap<u64, u32>) {
+fn build_selected_blocks(ram: &[u8], plan: &PendingPlan) -> (Vec<HotBlock>, Vec<(u64, u32)>) {
     let selected: Vec<HotBlock> = if !plan.blocks.is_empty() {
         plan.blocks.clone()
     } else {
         let all = discover_all_blocks(ram, &plan.pages);
-        let mut by_vpc: HashMap<u64, HotBlock> = HashMap::with_capacity(all.len() * 2);
-        for b in all {
-            by_vpc.insert(b.start_vpc, b);
-        }
         let mut s = Vec::with_capacity(plan.block_vpcs.len());
         for &vpc in &plan.block_vpcs {
-            if let Some(b) = by_vpc.remove(&vpc) {
-                s.push(b);
+            if let Some(b) = all.iter().find(|b| b.start_vpc == vpc) {
+                s.push(b.clone());
             }
         }
         s
     };
-    let mut vpc_to_target = HashMap::with_capacity(selected.len() * 2);
+    let mut vpc_to_target: Vec<(u64, u32)> = Vec::with_capacity(selected.len());
     for (bid, b) in selected.iter().enumerate() {
         let min_steps = (b.max_steps().min(255)) as u32;
         let direct_bit = if b.direct_entry { 0x4000_0000 } else { 0 };
-        let packed = direct_bit | (min_steps << 16) | ((b.page_idx as u32) << 10) | (bid as u32);
-        vpc_to_target.insert(b.start_vpc, packed);
+        let trap_bit = if b.trap_entry { 0x8000_0000 } else { 0 };
+        let packed = trap_bit | direct_bit | (min_steps << 16) | ((b.page_idx as u32) << 10) | (bid as u32);
+        vpc_to_target.push((b.start_vpc, packed));
     }
+    shell_sort_by(&mut vpc_to_target, |a, b| a.0 < b.0);
     // Mark compiled loop headers (backward branch <= 8 KiB) as trap entry points (`0x8000_0000` -> `tag = 82`).
-    let mut entry_targets = Vec::new();
     for b in &selected {
         if let BlockTerm::Branch { br_vpc, br, .. } = b.term {
             if let Some(dst) = static_branch_target(br_vpc, br) {
                 if dst <= br_vpc && br_vpc - dst <= 8192 {
-                    entry_targets.push(dst);
+                    if let Ok(pos) = vpc_to_target.binary_search_by_key(&dst, |e| e.0) {
+                        vpc_to_target[pos].1 |= 0x8000_0000;
+                    }
                 }
             }
-        }
-    }
-    for dst in entry_targets {
-        if let Some(v) = vpc_to_target.get_mut(&dst) {
-            *v |= 0x8000_0000;
         }
     }
     (selected, vpc_to_target)
 }
 
-fn fill_lut(vpc_to_target: &HashMap<u64, u32>, lut: &mut [u64; LUT_SIZE]) {
+fn fill_lut(vpc_to_target: &[(u64, u32)], lut: &mut [u64; LUT_SIZE]) {
     lut.fill(0xFFFF_FFFFu64);
-    let mut entries: Vec<(u64, u32)> = vpc_to_target.iter().map(|(&k, &v)| (k, v)).collect();
-    shell_sort_by(&mut entries, |a, b| a.0 < b.0);
-    for (vpc, target) in entries {
+    for &(vpc, target) in vpc_to_target {
         let lo = vpc as u32;
         debug_assert_eq!(lo & 3, 0, "LUT entry PC must be 4-byte aligned");
         let slot = (((lo >> 2) ^ (lo >> 13)) as usize) & LUT_MASK;
@@ -2380,6 +2636,7 @@ struct PinPlan {
     reg_to_local: [u32; 32],
 }
 
+#[cold]
 #[inline(never)]
 fn analyze_pinned_gprs(blocks: &[HotBlock]) -> PinPlan {
     let mut reads = [0u32; 32];
@@ -4611,7 +4868,7 @@ impl WasmBuf {
         self_loop_depth_target: u32,
         is_taken_branch: bool,
         pages: &[JitPageMeta],
-        vpc_to_target: &HashMap<u64, u32>,
+        vpc_to_target: &[(u64, u32)],
     ) {
         if is_taken_branch {
             let back = prev_pc.wrapping_sub(target_vpc);
@@ -4642,10 +4899,11 @@ impl WasmBuf {
             }
         }
 
-        let Some(&packed) = vpc_to_target.get(&target_vpc) else {
+        let Ok(tpos) = vpc_to_target.binary_search_by_key(&target_vpc, |e| e.0) else {
             self.emit_exit_body(target_vpc, Some(prev_pc), 0, 1);
             return;
         };
+        let packed = vpc_to_target[tpos].1;
         let dst_page = ((packed >> 10) & 63) as usize;
         let dst_blk = (packed & 1023) as usize;
 
@@ -8792,6 +9050,7 @@ fn emit_fn_tlb_slow(oob_mask32: u32) -> Vec<u8> {
     w.b
 }
 
+#[cold]
 fn emit_run_trampoline(num_chunks: usize) -> Vec<u8> {
     debug_assert!(num_chunks > 1);
     let mut w = WasmBuf::new_helper(128 + num_chunks * 32);
@@ -8859,7 +9118,7 @@ fn emit_chunk_function(
     blocks: &[HotBlock],
     chunk_start: usize,
     pages: &[JitPageMeta],
-    vpc_to_target: &HashMap<u64, u32>,
+    vpc_to_target: &[(u64, u32)],
     plan: &PendingPlan,
     has_tiny_back: bool,
     multi_chunk: bool,
@@ -9645,6 +9904,7 @@ pub(crate) fn bridge_fixture(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
 
     fn compare_steps(m: &crate::Machine, reference: &mut crate::Machine, start: u64) {
         let n = m.cpu.steps - start;
@@ -9794,8 +10054,8 @@ mod tests {
         fn sequence(smc: bool) -> Vec<u32> {
             let (mut m, _cache) = bridge_fixture(&[0x2529_0001, 0x1000_fffe, 0], &[]);
             let jit = &mut m.cpu_jit;
-            let samples = [ProfPcSlot { vpc: m.cpu.pc, ppage: 4096, hits: 500 }];
-            let plan = select_hot_blocks(&m.ram, &samples, true, false, false).unwrap();
+            let samples = [ProfPcSlot { vpc: m.cpu.pc, ppage: 4096, hits: 500, idle_hits: 0 }];
+            let plan = select_hot_blocks(&m.ram, &samples, true, false, false, false).unwrap();
             jit.pending_hash = hash_plan(&m.ram, &plan);
             jit.pending_plan = Some(plan);
             assert!(jit.attach(7, &m.ram, &m.dirty, &mut m.icache));
@@ -9855,6 +10115,7 @@ mod tests {
             fpu_fr,
             has_rdp_guard,
             has_tlb: any_kuseg,
+            prefer_idle: false,
             oob_mask,
             pages,
             page_word_masks,
@@ -10124,11 +10385,11 @@ mod tests {
             ram[i * 4..i * 4 + 4].copy_from_slice(&w.to_be_bytes());
         }
         let samples = [
-            ProfPcSlot { vpc: 0xFFFF_FFFF_8000_0000, ppage: 0, hits: 100 },
-            ProfPcSlot { vpc: 0xFFFF_FFFF_8000_0010, ppage: 0, hits: 100 },
-            ProfPcSlot { vpc: 0xFFFF_FFFF_8000_0018, ppage: 0, hits: 100 },
+            ProfPcSlot { vpc: 0xFFFF_FFFF_8000_0000, ppage: 0, hits: 100, idle_hits: 100 },
+            ProfPcSlot { vpc: 0xFFFF_FFFF_8000_0010, ppage: 0, hits: 100, idle_hits: 100 },
+            ProfPcSlot { vpc: 0xFFFF_FFFF_8000_0018, ppage: 0, hits: 100, idle_hits: 100 },
         ];
-        let plan = select_hot_blocks(&ram, &samples, true, false, false)
+        let plan = select_hot_blocks(&ram, &samples, true, false, false, false)
             .expect("loop with DADD/DSUB and clean JAL callee should be selected");
         assert!(plan.block_vpcs.contains(&0xFFFF_FFFF_8000_0000));
         assert!(plan.block_vpcs.contains(&0xFFFF_FFFF_8000_0010));
@@ -10166,12 +10427,12 @@ mod tests {
             ram[i * 4..i * 4 + 4].copy_from_slice(&w.to_be_bytes());
         }
         let samples = [
-            ProfPcSlot { vpc: 0xFFFF_FFFF_8000_0000, ppage: 0, hits: 80 },
-            ProfPcSlot { vpc: 0xFFFF_FFFF_8000_0014, ppage: 0, hits: 80 },
-            ProfPcSlot { vpc: 0xFFFF_FFFF_8000_0024, ppage: 0, hits: 100 },
-            ProfPcSlot { vpc: 0xFFFF_FFFF_8000_0034, ppage: 0, hits: 100 },
+            ProfPcSlot { vpc: 0xFFFF_FFFF_8000_0000, ppage: 0, hits: 80, idle_hits: 80 },
+            ProfPcSlot { vpc: 0xFFFF_FFFF_8000_0014, ppage: 0, hits: 80, idle_hits: 80 },
+            ProfPcSlot { vpc: 0xFFFF_FFFF_8000_0024, ppage: 0, hits: 100, idle_hits: 100 },
+            ProfPcSlot { vpc: 0xFFFF_FFFF_8000_0034, ppage: 0, hits: 100, idle_hits: 100 },
         ];
-        let plan = select_hot_blocks(&ram, &samples, true, false, false)
+        let plan = select_hot_blocks(&ram, &samples, true, false, false, false)
             .expect("JALR + JR loop and NOP-padded indirect callees must be selected");
         assert!(plan.block_vpcs.contains(&0xFFFF_FFFF_8000_0000));
         assert!(plan.block_vpcs.contains(&0xFFFF_FFFF_8000_0014));
@@ -10198,10 +10459,10 @@ mod tests {
             ram[i * 4..i * 4 + 4].copy_from_slice(&w.to_be_bytes());
         }
         let samples = [
-            ProfPcSlot { vpc: 0xFFFF_FFFF_8000_0000, ppage: 0, hits: 100 },
-            ProfPcSlot { vpc: 0xFFFF_FFFF_8000_0080, ppage: 0, hits: 100 },
+            ProfPcSlot { vpc: 0xFFFF_FFFF_8000_0000, ppage: 0, hits: 100, idle_hits: 100 },
+            ProfPcSlot { vpc: 0xFFFF_FFFF_8000_0080, ppage: 0, hits: 100, idle_hits: 100 },
         ];
-        let plan = select_hot_blocks(&ram, &samples, true, false, false)
+        let plan = select_hot_blocks(&ram, &samples, true, false, false, false)
             .expect("long >32-insn loop body must split into continuation block and be selected");
         assert!(plan.block_vpcs.contains(&0xFFFF_FFFF_8000_0000));
         assert!(plan.block_vpcs.contains(&0xFFFF_FFFF_8000_0080));
@@ -10285,12 +10546,13 @@ mod tests {
                 vpc: 0xFFFF_FFFF_8000_0000 + (hdr as u64) * 4,
                 ppage: 0,
                 hits: 100,
+                idle_hits: 100,
             });
         }
         for (i, w) in prog.iter().enumerate() {
             ram[i * 4..i * 4 + 4].copy_from_slice(&w.to_be_bytes());
         }
-        let plan = select_hot_blocks(&ram, &samples, true, false, false)
+        let plan = select_hot_blocks(&ram, &samples, true, false, false, false)
             .expect("multi-chunk >128-block plan must be selected");
         assert!(plan.block_vpcs.len() > CHUNK_BLOCKS, "got {} blocks", plan.block_vpcs.len());
         let mut lut = [0xFFFF_FFFFu64; LUT_SIZE];
@@ -10450,11 +10712,11 @@ mod tests {
         // First verify a low-coverage post-50k sample (< 50% of sampled PCs inside the new
         // plan's compiled words) is rejected cleanly without replacing Phase-1.
         for _ in 0..100 {
-            jit.sample_pc(0xFFFF_FFFF_8000_1000, 4096);
+            jit.sample_pc(0xFFFF_FFFF_8000_1000, 4096, 1, true);
         }
         for k in 0..200u64 {
             // Uncompiled cold PCs elsewhere on page 1 -> plan covers only 100/300 = 33.3% < 50%.
-            jit.sample_pc(0xFFFF_FFFF_8000_1800 + (k & 63) * 4, 4096);
+            jit.sample_pc(0xFFFF_FFFF_8000_1800 + (k & 63) * 4, 4096, 1, true);
         }
         assert!(!jit.on_frame_begin(&ram, true, false));
         assert!(
@@ -10474,7 +10736,7 @@ mod tests {
         }
         assert!(jit.collecting);
         for _ in 0..300 {
-            jit.sample_pc(0xFFFF_FFFF_8000_1000, 4096);
+            jit.sample_pc(0xFFFF_FFFF_8000_1000, 4096, 1, true);
         }
         assert!(!jit.on_frame_begin(&ram, true, false));
         assert!(jit.pending_plan.is_some());
@@ -10716,9 +10978,9 @@ mod tests {
         // Profile only the hot path (cold BREAK at 0x20 has 0 samples): loop must be selected
         // and emitted into a valid Wasm module without being disqualified by the cold BREAK.
         let mut slots = [ProfPcSlot::default(); 8];
-        slots[0] = ProfPcSlot { vpc: 0xFFFF_FFFF_8000_0000, ppage: 0, hits: 500 };
-        slots[1] = ProfPcSlot { vpc: 0xFFFF_FFFF_8000_0014, ppage: 0, hits: 500 };
-        let plan = select_hot_blocks(&ram, &slots, true, false, false)
+        slots[0] = ProfPcSlot { vpc: 0xFFFF_FFFF_8000_0000, ppage: 0, hits: 500, idle_hits: 500 };
+        slots[1] = ProfPcSlot { vpc: 0xFFFF_FFFF_8000_0014, ppage: 0, hits: 500, idle_hits: 500 };
+        let plan = select_hot_blocks(&ram, &slots, true, false, false, false)
             .expect("hot loop with inline TEQ and cold BREAK must be selected");
         assert!(plan.block_vpcs.contains(&0xFFFF_FFFF_8000_0000));
         assert!(!plan.block_vpcs.contains(&0xFFFF_FFFF_8000_0020));
@@ -10750,11 +11012,11 @@ mod tests {
             let _ = jit.on_frame_begin(&ram, false, false);
         }
         for _ in 0..24 {
-            jit.sample_pc(0xFFFF_FFFF_8000_0000, 0);
+            jit.sample_pc(0xFFFF_FFFF_8000_0000, 0, 1, true);
         }
         for pg in 1..=24usize {
             for _ in 0..9 {
-                jit.sample_pc(0xFFFF_FFFF_8000_0000 + (pg as u64) * 4096, pg * 4096);
+                jit.sample_pc(0xFFFF_FFFF_8000_0000 + (pg as u64) * 4096, pg * 4096, 1, true);
             }
         }
         // Complete profile window (PROFILE_FRAMES = 4) -> must reject due to < 25% coverage
