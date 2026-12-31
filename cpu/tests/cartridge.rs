@@ -1497,3 +1497,117 @@ fn pi_dma_width_masking_and_sram_64bit_store_and_eeprom16k_detection() {
     restored.restore_checkpoint(&cp).unwrap();
     assert_eq!(restored.digest(), m.digest());
 }
+
+#[test]
+fn unaligned_word_and_dword_access_in_unmapped_rdram_reads_zero_drops_writes() {
+    let lwl = |rt: u32, off: i16, rs: u32| (0x22 << 26) | (rs << 21) | (rt << 16) | (off as u16 as u32);
+    let lwr = |rt: u32, off: i16, rs: u32| (0x26 << 26) | (rs << 21) | (rt << 16) | (off as u16 as u32);
+    let swl = |rt: u32, off: i16, rs: u32| (0x2A << 26) | (rs << 21) | (rt << 16) | (off as u16 as u32);
+    let swr = |rt: u32, off: i16, rs: u32| (0x2E << 26) | (rs << 21) | (rt << 16) | (off as u16 as u32);
+    let ldl = |rt: u32, off: i16, rs: u32| (0x1A << 26) | (rs << 21) | (rt << 16) | (off as u16 as u32);
+    let ldr = |rt: u32, off: i16, rs: u32| (0x1B << 26) | (rs << 21) | (rt << 16) | (off as u16 as u32);
+    let sdl = |rt: u32, off: i16, rs: u32| (0x2C << 26) | (rs << 21) | (rt << 16) | (off as u16 as u32);
+    let sdr = |rt: u32, off: i16, rs: u32| (0x2D << 26) | (rs << 21) | (rt << 16) | (off as u16 as u32);
+    let dsll32 = |rd: u32, rt: u32, sa: u32| (rt << 16) | (rd << 11) | ((sa & 31) << 6) | 0x3C;
+    let or = |rd: u32, rs: u32, rt: u32| (rs << 21) | (rt << 16) | (rd << 11) | 0x25;
+
+    let code = vec![
+        // Base 0x804B_D410 (unmapped RDRAM on 4 MiB, valid RDRAM on 8 MiB).
+        lui(T0, 0x804C),
+        ori(T1, ZERO, 0x2BF0),
+        // Build 0x804B_D410 = 0x804B_0000 | 0xD410
+        lui(T0, 0x804B),
+        ori(T0, T0, 0xD410),
+        // Seed T2 = 0x1122_3344_5566_7788
+        lui(T2, 0x1122),
+        ori(T2, T2, 0x3344),
+        dsll32(T2, T2, 0),
+        lui(T3, 0x5566),
+        ori(T3, T3, 0x7788),
+        // Zero-extend T3 via dsll32/dsrl32? Just use T2 high + low via addiu-safe mask:
+        // Easier: seed S0..S5 directly with known 32-bit/64-bit patterns.
+        lui(S0, 0x89AB),
+        ori(S0, S0, 0xCDEF), // 0xFFFF_FFFF_89AB_CDEF
+        lui(S1, 0x89AB),
+        ori(S1, S1, 0xCDEF),
+        or(S2, T2, ZERO),
+        ori(S2, S2, 0x5566), // 0x1122_3344_0000_5566
+        or(S3, S2, ZERO),
+        // Partial stores to unmapped RDRAM drop silently on 4 MiB, write on 8 MiB.
+        swl(S0, 0, T0),
+        swr(S0, 3, T0),
+        sdl(S2, 8, T0),
+        sdr(S2, 15, T0),
+        // Partial loads at k=1 (LWL/LWR) and k=2/k=5 (LDL/LDR):
+        // On 4 MiB memory word is 0:
+        //   lwl(S0, 1, T0): high 3 bytes zeroed, low byte 0xEF kept, sign-ext -> 0x0000_0000_0000_00EF
+        //   lwr(S1, 1, T0): low 2 bytes zeroed, upper 48 bits kept -> 0xFFFF_FFFF_89AB_0000
+        //   ldl(S2, 2, T0): high 6 bytes zeroed, low 2 bytes kept -> 0x0000_0000_0000_5566
+        //   ldr(S3, 5, T0): low 6 bytes zeroed, high 2 bytes kept -> 0x1122_0000_0000_0000
+        lwl(S0, 1, T0),
+        lwr(S1, 1, T0),
+        ldl(S2, 10, T0),
+        ldr(S3, 13, T0),
+        // Upper edge of unmapped RDRAM: 0x83EF_FFFF (still inside < 0x03F0_0000).
+        lui(T4, 0x83F0),
+        ori(S4, ZERO, 0x1234),
+        lwl(S4, -1, T4), // phys 0x03EF_FFFF, k=3 -> keeps low 3 bytes (0x00_1234)
+        swr(S4, -1, T4), // dropped silently
+        // First byte outside RDRAM (0x03F0_0000, RDRAM regs) must still fault!
+        lwl(S4, 0, T4),
+    ];
+    let rom = image(&code);
+
+    // 4 MiB: unmapped RDRAM partial ops succeed with zero-read / dropped-write semantics.
+    let mut m4 = cartridge::load(&rom, 4).unwrap();
+    run(&mut m4, code.len() - 1);
+    assert_eq!(m4.cpu().gpr[S0 as usize], 0x0000_0000_0000_00EF);
+    assert_eq!(m4.cpu().gpr[S1 as usize], 0xFFFF_FFFF_89AB_0000);
+    assert_eq!(m4.cpu().gpr[S2 as usize], 0x0000_0000_0000_5566);
+    assert_eq!(m4.cpu().gpr[S3 as usize], 0x1122_0000_0000_0000);
+    assert_eq!(m4.cpu().gpr[S4 as usize], 0x0000_0000_0000_1234);
+    assert!(matches!(
+        m4.step(),
+        Err(Fault::Unmapped {
+            addr: 0xFFFF_FFFF_83F0_0000,
+            ..
+        })
+    ));
+
+    // Also verify fast-path parity on 4 MiB via step_frame vs step_frame_fast.
+    let frame_code = vec![
+        lui(T0, 0x804B),
+        ori(T0, T0, 0xD410),
+        lui(S0, 0x89AB),
+        ori(S0, S0, 0xCDEF),
+        swl(S0, 0, T0),
+        swr(S0, 3, T0),
+        lwl(S0, 1, T0),
+        lwr(S1, 2, T0),
+        lui(T5, 0xA440),
+        ori(T1, ZERO, 0x0302),
+        sw(T1, 0x00, T5),
+        ori(T1, ZERO, 0x2000),
+        sw(T1, 0x04, T5),
+        ori(T1, ZERO, 4),
+        sw(T1, 0x08, T5),
+        ori(T1, ZERO, 10),
+        sw(T1, 0x0C, T5),
+        ori(T1, ZERO, 63),
+        sw(T1, 0x1C, T5),
+        ori(T1, ZERO, 11),
+        sw(T1, 0x18, T5),
+        beq(ZERO, ZERO, -1),
+        NOP,
+    ];
+    let frame_rom = image(&frame_code);
+    let mut ref_m = cartridge::load(&frame_rom, 4).unwrap();
+    let mut fast_m = cartridge::load(&frame_rom, 4).unwrap();
+    for _ in 0..3 {
+        ref_m.step_frame(longcouch_64::Pad::default(), 50_000).unwrap();
+        fast_m.step_frame_fast(longcouch_64::Pad::default(), 50_000).unwrap();
+        assert_eq!(ref_m.digest(), fast_m.digest());
+    }
+    assert_eq!(ref_m.cpu().gpr[S0 as usize], 0xEF);
+    assert_eq!(ref_m.cpu().gpr[S1 as usize], 0);
+}

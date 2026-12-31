@@ -868,6 +868,14 @@ fn ram_burst_store_slow(ctx_ptr: *mut BurstSlowCtx, p: usize, val: u64, size_tag
     true
 }
 
+#[cold]
+#[inline(never)]
+fn ram_burst_decode_trap(ctx_ptr: *mut BurstSlowCtx, p_pc: usize) -> u64 {
+    let ctx = unsafe { &*ctx_ptr };
+    let ram4 = unsafe { core::slice::from_raw_parts(ctx.ram_ptr as *const [u8; 4], ctx.wlen) };
+    pages::decode_vr4300(u32::from_be_bytes(ram4[p_pc >> 2]))
+}
+
 /// Translate a non-KSEG0/KSEG1 aligned RAM address via the cartridge TLB.
 /// Returns the physical address (or `u32::MAX` on miss/fault/out-of-RAM).
 /// A single-scalar return with no `&mut` arguments avoids allocating a Wasm
@@ -902,6 +910,11 @@ fn resolve_tlb_ram(
     } else {
         u32::MAX
     }
+}
+
+enum UnalignedRam {
+    Ram(usize, u32),
+    UnmappedRdram(u32),
 }
 
 // Big-endian unaligned word halves. `t` is the register, `m` the aligned
@@ -2037,7 +2050,7 @@ impl Machine {
                     max_burst = max_burst.min(64);
                 }
                 #[cfg(target_arch = "wasm32")]
-                if self.cpu_jit_active && max_burst >= 2 {
+                if self.cpu_jit_active && max_burst >= 2 && self.can_enter_cpu_jit() {
                     if let Some(cur_target) = self.cpu_jit.lookup_vpc(self.cpu.pc) {
                         match self.step_cpu_jit_burst(
                             cur_target,
@@ -2854,6 +2867,21 @@ impl Machine {
         1
     }
 
+    /// Cheap pre-check matching `try_run_cpu_jit`'s delay/COP0 status gates so callers
+    /// skip `lookup_vpc` (and false miss accounting) when `CU1=0`, `FR` mismatches, or
+    /// `delay` is set (preserving `rdp_guard_seen` inside `try_run_cpu_jit`).
+    #[cfg(target_arch = "wasm32")]
+    #[inline(always)]
+    fn can_enter_cpu_jit(&self) -> bool {
+        if self.system.as_ref().is_some_and(|s| s.delay) {
+            return false;
+        }
+        let init_status = self.system.as_ref().map_or(0, |s| s.status);
+        let cu1_init = (init_status & cop0::CU1 != 0) || (init_status == cop0::STATUS_RESET);
+        let fpu_fr = (init_status & cop0::FR != 0) || (init_status == cop0::STATUS_RESET);
+        cu1_init && self.cpu_jit.active_fpu_fr == fpu_fr
+    }
+
     /// Execute up to `max_steps` through the attached single-module VR4300 Wasm JIT when
     /// `self.cpu.pc` matches a compiled hot-loop leader. When `rsp_cache` is `Some`,
     /// refills RSP chunks in-place via `e.r` (`oc_cpu_jit_rsp_refill`) without exiting Wasm!
@@ -3317,7 +3345,7 @@ impl Machine {
                     max_burst = max_burst.min(64);
                 }
                 #[cfg(target_arch = "wasm32")]
-                if self.cpu_jit_active && max_burst >= 2 {
+                if self.cpu_jit_active && max_burst >= 2 && self.can_enter_cpu_jit() {
                     if let Some(cur_target) = self.cpu_jit.lookup_vpc(self.cpu.pc) {
                         let (rsp_mode, rsp_dma_rem) = match self.cartridge.as_deref() {
                             Some(c) if c.rsp.is_active() => {
@@ -3778,6 +3806,10 @@ impl Machine {
         let fpu_fr = (init_status & cop0::FR != 0) || (init_status == cop0::STATUS_RESET);
         let cart_ref = self.cartridge.as_deref_mut();
         let fpu_ok = cu1_init && cart_ref.is_some();
+        let can_enter_jit = self.cpu_jit_active
+            && cu1_init
+            && self.cpu_jit.active_fpu_fr == fpu_fr
+            && (!RDP_GUARD || self.cpu_jit.active_has_rdp_guard);
         let mut max_steps = max_steps.min(u32::MAX as u64 - 1) as u32;
         let rsp_halted = if RSP {
             let Some(cart) = cart_ref.as_deref() else {
@@ -4069,7 +4101,7 @@ impl Machine {
             } else {
                 0
             };
-            let raw = if (pc & (!0xFFF | 3)) == pc_ic_vpage {
+            let mut raw = if (pc & (!0xFFF | 3)) == pc_ic_vpage {
                 unsafe { *pc_page_ptr.add((pc as usize >> 2) & 1023) }
             } else {
                 let vp = pc & (!0xFFF | 3);
@@ -4134,6 +4166,13 @@ impl Machine {
                     }
                 }
             };
+            if (raw as u32) == 82 {
+                if can_enter_jit && done > 0 && !in_delay {
+                    break;
+                }
+                let p_pc = resolve_ram!(pc, 3, 4, false, pc_vpage, pc_ppage);
+                raw = ram_burst_decode_trap(slow_ctx, p_pc);
+            }
             let lo_w = raw as u32;
             let tag = lo_w & 0xFF;
             let mut delay = next_pc;
@@ -5293,28 +5332,33 @@ impl Machine {
             26 | 27 | 44 | 45 => {
                 (wb_reg, wb_val) = self.exec_unaligned_dword(op, rt, s.wrapping_add(simm), t)?;
             }
-            // Unaligned word halves: big-endian, RAM only (see `unaligned_ram`).
+            // Unaligned word halves: big-endian, RAM / unmapped RDRAM only (see `unaligned_ram`).
             34 | 38 => {
-                let (p, k) = self.unaligned_ram::<4>(s.wrapping_add(simm), false)?;
-                if self.rdp_guard_overlaps(p, 4) {
-                    return Err(Trap::RdpSyncBarrier);
-                }
-                let m = u32::from_be_bytes(self.ram[p..p + 4].try_into().unwrap());
+                let (m, k) = match self.unaligned_ram::<4>(s.wrapping_add(simm), false)? {
+                    UnalignedRam::Ram(p, k) => {
+                        if self.rdp_guard_overlaps(p, 4) {
+                            return Err(Trap::RdpSyncBarrier);
+                        }
+                        (u32::from_be_bytes(self.ram[p..p + 4].try_into().unwrap()), k)
+                    }
+                    UnalignedRam::UnmappedRdram(k) => (0, k),
+                };
                 wb_reg = rt;
                 wb_val = if op == 34 { lwl(t, m, k) } else { lwr(t, m, k) };
             }
             42 | 46 => {
                 let addr = s.wrapping_add(simm);
-                let (p, k) = self.unaligned_ram::<4>(addr, true)?;
-                if self.rdp_guard_overlaps(p, 4) {
-                    return Err(Trap::RdpSyncBarrier);
-                }
-                let m = u32::from_be_bytes(self.ram[p..p + 4].try_into().unwrap());
-                let v = if op == 42 { swl(t, m, k) } else { swr(t, m, k) };
-                // Checked above: nothing has changed if the address faults.
-                self.ram[p..p + 4].copy_from_slice(&v.to_be_bytes());
-                if !self.dirty.mark_byte_if_not_code(p) {
-                    self.icache.sync_step_store(p, 1, &self.ram);
+                if let UnalignedRam::Ram(p, k) = self.unaligned_ram::<4>(addr, true)? {
+                    if self.rdp_guard_overlaps(p, 4) {
+                        return Err(Trap::RdpSyncBarrier);
+                    }
+                    let m = u32::from_be_bytes(self.ram[p..p + 4].try_into().unwrap());
+                    let v = if op == 42 { swl(t, m, k) } else { swr(t, m, k) };
+                    // Checked above: nothing has changed if the address faults.
+                    self.ram[p..p + 4].copy_from_slice(&v.to_be_bytes());
+                    if !self.dirty.mark_byte_if_not_code(p) {
+                        self.icache.sync_step_store(p, 1, &self.ram);
+                    }
                 }
             }
             _ => return Err(Fault::Unimplemented { pc, word }.into()),
@@ -5506,23 +5550,32 @@ impl Machine {
         t: u64,
     ) -> Result<(usize, u64), Trap> {
         let is_write = op >= 44;
-        let (p, k) = self.unaligned_ram::<8>(addr, is_write)?;
-        if self.rdp_guard_overlaps(p, 8) {
-            return Err(Trap::RdpSyncBarrier);
-        }
-        let m = u64::from_be_bytes(self.ram[p..p + 8].try_into().unwrap());
-        match op {
-            26 => Ok((rt, ldl(t, m, k))),
-            27 => Ok((rt, ldr(t, m, k))),
-            44 | 45 => {
-                let v = if op == 44 { sdl(t, m, k) } else { sdr(t, m, k) };
-                self.ram[p..p + 8].copy_from_slice(&v.to_be_bytes());
-                if !self.dirty.mark_store_if_not_code(p, 2).0 {
-                    self.icache.sync_step_store(p, 2, &self.ram);
+        match self.unaligned_ram::<8>(addr, is_write)? {
+            UnalignedRam::Ram(p, k) => {
+                if self.rdp_guard_overlaps(p, 8) {
+                    return Err(Trap::RdpSyncBarrier);
                 }
-                Ok((0, 0))
+                let m = u64::from_be_bytes(self.ram[p..p + 8].try_into().unwrap());
+                match op {
+                    26 => Ok((rt, ldl(t, m, k))),
+                    27 => Ok((rt, ldr(t, m, k))),
+                    44 | 45 => {
+                        let v = if op == 44 { sdl(t, m, k) } else { sdr(t, m, k) };
+                        self.ram[p..p + 8].copy_from_slice(&v.to_be_bytes());
+                        if !self.dirty.mark_store_if_not_code(p, 2).0 {
+                            self.icache.sync_step_store(p, 2, &self.ram);
+                        }
+                        Ok((0, 0))
+                    }
+                    _ => unreachable!(),
+                }
             }
-            _ => unreachable!(),
+            UnalignedRam::UnmappedRdram(k) => match op {
+                26 => Ok((rt, ldl(t, 0, k))),
+                27 => Ok((rt, ldr(t, 0, k))),
+                44 | 45 => Ok((0, 0)),
+                _ => unreachable!(),
+            },
         }
     }
 
@@ -5611,20 +5664,31 @@ impl Machine {
 
     /// Translate the effective address for a partial load or store before
     /// aligning it, so BadVAddr preserves the offset. An aligned word or
-    /// doubleword fits in one TLB page. Refuse device accesses since they
-    /// need semantics beyond a RAM merge. @ref LLP 0002#d1
+    /// doubleword fits in one TLB page. Unmapped RDRAM (`ram.len()..0x03F0_0000`)
+    /// reads zero and drops writes on cartridge machines, matching aligned
+    /// accesses; refuse device/ROM accesses since they need semantics beyond a
+    /// RAM merge. @ref LLP 0002#d1 @ref LLP 0005#d1
     fn unaligned_ram<const WIDTH: u32>(
         &mut self,
         addr: u64,
         is_write: bool,
-    ) -> Result<(usize, u32), Trap> {
+    ) -> Result<UnalignedRam, Trap> {
         let phys = self.translate_mapped(addr, 1, is_write)?;
         let mask = WIDTH - 1;
-        let p = (phys & !mask) as usize;
+        let p_u32 = phys & !mask;
+        let p = p_u32 as usize;
+        let k = phys & mask;
         if p.checked_add(WIDTH as usize)
             .is_some_and(|end| end <= self.ram.len())
         {
-            return Ok((p, phys & mask));
+            return Ok(UnalignedRam::Ram(p, k));
+        }
+        if self.cartridge.is_some()
+            && p >= self.ram.len()
+            && p_u32 < 0x03F0_0000
+            && p_u32.saturating_add(WIDTH) <= 0x03F0_0000
+        {
+            return Ok(UnalignedRam::UnmappedRdram(k));
         }
         if Video::decodes(phys) {
             if let Some(v) = &mut self.video {
@@ -6409,5 +6473,85 @@ mod cpu_jit_misc_tests {
         assert_eq!(m.cpu_jit_misc(tlbwr, 0, 0), 1);
         assert_eq!(m.cpu_jit_misc(eret, 0, 0), 1);
         assert_eq!(m.system.as_ref().unwrap().status, orig_status);
+    }
+
+    #[test]
+    fn ram_burst_executes_past_jit_trap_when_cu1_disabled_and_matches_single_step() {
+        let mut rom = vec![0u8; 0x101000];
+        rom[0..4].copy_from_slice(&[0x80, 0x37, 0x12, 0x40]);
+        rom[8..12].copy_from_slice(&0x8000_0400u32.to_be_bytes());
+        // Program at 0x8000_0400 (phys 0x0400, word idx 0x100):
+        //   0x400: addiu t0 (8), r0, 20
+        //   0x404: addiu s0 (16), r0, 0
+        //   0x408: addiu t0 (8), t0, -1     <-- JIT_TRAP installed here (page 0, word 0x102)
+        //   0x40c: bne   t0 (8), r0, -2     (back to 0x408)
+        //   0x410: addiu s0 (16), s0, 3     (delay slot)
+        //   0x414: beq   r0, r0, -1
+        //   0x418: nop
+        let prog: [u32; 7] = [
+            (9 << 26) | (8 << 16) | 20,
+            (9 << 26) | (16 << 16),
+            (9 << 26) | (8 << 21) | (8 << 16) | 0xFFFF,
+            (5 << 26) | (8 << 21) | 0xFFFE,
+            (9 << 26) | (16 << 21) | (16 << 16) | 3,
+            (4 << 26) | 0xFFFF,
+            0,
+        ];
+        for (i, w) in prog.iter().enumerate() {
+            let off = 0x1000 + i * 4;
+            rom[off..off + 4].copy_from_slice(&w.to_be_bytes());
+        }
+
+        // Case 1: CU1 = 0 (`0x0000_FF01`) with active JIT trap on 0x8000_0408.
+        let mut fast = cartridge::load(&rom, 4).unwrap();
+        let mut single = cartridge::load(&rom, 4).unwrap();
+        fast.system.as_mut().unwrap().status = 0x0000_FF01;
+        single.system.as_mut().unwrap().status = 0x0000_FF01;
+        fast.cpu_jit_active = true;
+        fast.cpu_jit.active_fpu_fr = false;
+        fast.icache.set_jit_traps(
+            &[0],
+            vec![(0, 0x102)],
+            &mut fast.cpu_jit.jit_traps,
+            &fast.ram,
+            &fast.dirty,
+        );
+        // Must execute all 62 steps (2 setup + 20 * 3 loop) in ONE burst without bailing on trap 82.
+        let (done, _) = fast.run_ram_burst(62, false, u64::MAX);
+        assert_eq!(done, 62);
+        for _ in 0..62 {
+            single.step().unwrap();
+        }
+        assert_eq!(fast.cpu.gpr[16], 60);
+        assert_eq!(fast.digest(), single.digest());
+
+        // Case 2: CU1 = 1 (`0x2000_FF01`) -> breaks cleanly when reaching trap at done > 0,
+        // and executes past trap when entered directly at done == 0 (e.g. after JIT declined).
+        let mut m2 = cartridge::load(&rom, 4).unwrap();
+        let mut ref2 = cartridge::load(&rom, 4).unwrap();
+        m2.system.as_mut().unwrap().status = 0x2000_FF01;
+        ref2.system.as_mut().unwrap().status = 0x2000_FF01;
+        m2.cpu_jit_active = true;
+        m2.cpu_jit.active_fpu_fr = false;
+        m2.icache.set_jit_traps(
+            &[0],
+            vec![(0, 0x102)],
+            &mut m2.cpu_jit.jit_traps,
+            &m2.ram,
+            &m2.dirty,
+        );
+        // Stops right at 0x8000_0408 after 2 setup instructions so outer loop can enter JIT.
+        let (d1, _) = m2.run_ram_burst(62, false, u64::MAX);
+        assert_eq!(d1, 2);
+        assert_eq!(m2.cpu.pc, 0xFFFF_FFFF_8000_0408);
+        // Re-entering directly at trapped 0x8000_0408 (`done == 0`) executes 1 full iteration
+        // (3 steps) instead of returning `done == 0` into `step_one`.
+        let (d2, _) = m2.run_ram_burst(60, false, u64::MAX);
+        assert_eq!(d2, 3);
+        assert_eq!(m2.cpu.pc, 0xFFFF_FFFF_8000_0408);
+        for _ in 0..5 {
+            ref2.step().unwrap();
+        }
+        assert_eq!(m2.digest(), ref2.digest());
     }
 }
