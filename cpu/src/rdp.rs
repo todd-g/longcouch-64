@@ -480,13 +480,44 @@ impl Hidden {
 
 #[inline]
 fn all_threes(slice: &[u8]) -> bool {
-    let mut chunks = slice.chunks_exact(8);
-    for c in &mut chunks {
-        if u64::from_ne_bytes(c.try_into().unwrap()) != 0x0303_0303_0303_0303 {
-            return false;
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        use core::arch::wasm32::*;
+        let p3 = u8x16_splat(3);
+        let (chunks, rem) = slice.as_chunks::<64>();
+        for c in chunks {
+            let p = c.as_ptr();
+            // SAFETY: `c` is 64 contiguous readable bytes; Wasm `v128.load` accepts any alignment.
+            unsafe {
+                let d0 = v128_xor(v128_load(p.cast::<v128>()), p3);
+                let d1 = v128_xor(v128_load(p.add(16).cast::<v128>()), p3);
+                let d2 = v128_xor(v128_load(p.add(32).cast::<v128>()), p3);
+                let d3 = v128_xor(v128_load(p.add(48).cast::<v128>()), p3);
+                if v128_any_true(v128_or(v128_or(d0, d1), v128_or(d2, d3))) {
+                    return false;
+                }
+            }
         }
+        let (chunks16, tail) = rem.as_chunks::<16>();
+        for c in chunks16 {
+            unsafe {
+                if v128_any_true(v128_xor(v128_load(c.as_ptr().cast::<v128>()), p3)) {
+                    return false;
+                }
+            }
+        }
+        tail.iter().all(|&b| b == 3)
     }
-    chunks.remainder().iter().all(|&b| b == 3)
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    {
+        let mut chunks = slice.chunks_exact(8);
+        for c in &mut chunks {
+            if u64::from_ne_bytes(c.try_into().unwrap()) != 0x0303_0303_0303_0303 {
+                return false;
+            }
+        }
+        chunks.remainder().iter().all(|&b| b == 3)
+    }
 }
 
 impl PartialEq for Hidden {

@@ -897,20 +897,18 @@ fn pixel(ram: &[u8], at: usize, bpp: u64) -> [u8; 4] {
 }
 
 /// Unpack 8 big-endian RGBA5551 pixels (`v_raw`) into `(rg, ba)` `u16x8` vectors
-/// without byte-swapping (`rg` lanes = `r8 | (g8 << 8)`, `ba` lanes = `b8 | 0xFF00`).
+/// (`rg` lanes = `r8 | (g8 << 8)`, `ba` lanes = `b8 | 0xFF00`).
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[inline(always)]
 fn unpack_rgba5551_8_simd(v_raw: std::arch::wasm32::v128) -> (std::arch::wasm32::v128, std::arch::wasm32::v128) {
     use std::arch::wasm32::*;
+    let v = i8x16_shuffle::<1, 0, 3, 2, 5, 4, 7, 6, 9, 8, 11, 10, 13, 12, 15, 14>(v_raw, v_raw);
     let m_f8 = u16x8_splat(0x00F8);
     let r_hi = v128_and(v_raw, m_f8);
-    let g_hi = v128_or(
-        u16x8_shl(v_raw, 13),
-        v128_and(u16x8_shr(v_raw, 3), u16x8_splat(0x1800)),
-    );
+    let g_hi = v128_and(u16x8_shl(v, 5), u16x8_splat(0xF800));
     let rg_hi = v128_or(r_hi, g_hi);
-    let rg = v128_or(rg_hi, v128_and(u16x8_shr(rg_hi, 5), u16x8_splat(0x0707)));
-    let b_hi = v128_and(u16x8_shr(v_raw, 6), m_f8);
+    let rg = v128_or(rg_hi, u8x16_shr(rg_hi, 5));
+    let b_hi = v128_and(u16x8_shl(v, 2), m_f8);
     let ba = v128_or(v128_or(b_hi, u16x8_shr(b_hi, 5)), u16x8_splat(0xFF00));
     (rg, ba)
 }
@@ -931,21 +929,35 @@ fn rgba5551_pair(w: u32) -> u64 {
 }
 
 /// Convert a contiguous span of big-endian RGBA5551 pixels to RGBA8888 (alpha = 255).
+#[inline(never)]
 fn convert_rgba5551_span(src: &[u8], dst: &mut [u8]) {
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     {
         use std::arch::wasm32::*;
-        let (src16, src_rest) = src.as_chunks::<16>();
-        let (dst32, dst_rest) = dst.as_chunks_mut::<32>();
+        let (src32, src_rem32) = src.as_chunks::<32>();
+        let (dst64, dst_rem64) = dst.as_chunks_mut::<64>();
+        for (s, d) in src32.iter().zip(dst64.iter_mut()) {
+            // SAFETY: `s` is 32 readable bytes and `d` is 64 writable bytes; Wasm SIMD allows unaligned access.
+            unsafe {
+                let sp = s.as_ptr();
+                let dp = d.as_mut_ptr();
+                let (rg0, ba0) = unpack_rgba5551_8_simd(v128_load(sp.cast()));
+                let (rg1, ba1) = unpack_rgba5551_8_simd(v128_load(sp.add(16).cast()));
+                v128_store(dp.cast(), i16x8_shuffle::<0, 8, 1, 9, 2, 10, 3, 11>(rg0, ba0));
+                v128_store(dp.add(16).cast(), i16x8_shuffle::<4, 12, 5, 13, 6, 14, 7, 15>(rg0, ba0));
+                v128_store(dp.add(32).cast(), i16x8_shuffle::<0, 8, 1, 9, 2, 10, 3, 11>(rg1, ba1));
+                v128_store(dp.add(48).cast(), i16x8_shuffle::<4, 12, 5, 13, 6, 14, 7, 15>(rg1, ba1));
+            }
+        }
+        let (src16, src_rest) = src_rem32.as_chunks::<16>();
+        let (dst32, dst_rest) = dst_rem64.as_chunks_mut::<32>();
         for (s, d) in src16.iter().zip(dst32.iter_mut()) {
-            // SAFETY: `s` is 16 readable bytes and `d` is 32 writable bytes; Wasm SIMD allows unaligned access.
+            // SAFETY: `s` is 16 readable bytes and `d` is 32 writable bytes.
             unsafe {
                 let (rg, ba) = unpack_rgba5551_8_simd(v128_load(s.as_ptr().cast()));
-                let o0 = i8x16_shuffle::<0, 1, 16, 17, 2, 3, 18, 19, 4, 5, 20, 21, 6, 7, 22, 23>(rg, ba);
-                let o1 = i8x16_shuffle::<8, 9, 24, 25, 10, 11, 26, 27, 12, 13, 28, 29, 14, 15, 30, 31>(rg, ba);
                 let dp = d.as_mut_ptr();
-                v128_store(dp.cast(), o0);
-                v128_store(dp.add(16).cast(), o1);
+                v128_store(dp.cast(), i16x8_shuffle::<0, 8, 1, 9, 2, 10, 3, 11>(rg, ba));
+                v128_store(dp.add(16).cast(), i16x8_shuffle::<4, 12, 5, 13, 6, 14, 7, 15>(rg, ba));
             }
         }
         let (src_tail, _) = src_rest.as_chunks::<2>();
@@ -1040,21 +1052,42 @@ fn scan_rgba5551_2x1(ram: &[u8], origin: usize, stride: usize, w: usize, h: usiz
         #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
         {
             use std::arch::wasm32::*;
-            let (src16, src_rem) = src[..pairs * 2].as_chunks::<16>();
-            let (dst64, dst_rem) = dst_row[..pairs * 8].as_chunks_mut::<64>();
+            let (src32, src_rem32) = src[..pairs * 2].as_chunks::<32>();
+            let (dst128, dst_rem128) = dst_row[..pairs * 8].as_chunks_mut::<128>();
+            for (s, d) in src32.iter().zip(dst128.iter_mut()) {
+                // SAFETY: `s` is 32 readable bytes and `d` is 128 writable bytes; Wasm SIMD allows unaligned access.
+                unsafe {
+                    let sp = s.as_ptr();
+                    let dp = d.as_mut_ptr();
+                    let (rg0, ba0) = unpack_rgba5551_8_simd(v128_load(sp.cast()));
+                    let (rg1, ba1) = unpack_rgba5551_8_simd(v128_load(sp.add(16).cast()));
+                    let p0 = i16x8_shuffle::<0, 8, 1, 9, 2, 10, 3, 11>(rg0, ba0);
+                    let p1 = i16x8_shuffle::<4, 12, 5, 13, 6, 14, 7, 15>(rg0, ba0);
+                    v128_store(dp.cast(), i32x4_shuffle::<0, 0, 1, 1>(p0, p0));
+                    v128_store(dp.add(16).cast(), i32x4_shuffle::<2, 2, 3, 3>(p0, p0));
+                    v128_store(dp.add(32).cast(), i32x4_shuffle::<0, 0, 1, 1>(p1, p1));
+                    v128_store(dp.add(48).cast(), i32x4_shuffle::<2, 2, 3, 3>(p1, p1));
+                    let p2 = i16x8_shuffle::<0, 8, 1, 9, 2, 10, 3, 11>(rg1, ba1);
+                    let p3 = i16x8_shuffle::<4, 12, 5, 13, 6, 14, 7, 15>(rg1, ba1);
+                    v128_store(dp.add(64).cast(), i32x4_shuffle::<0, 0, 1, 1>(p2, p2));
+                    v128_store(dp.add(80).cast(), i32x4_shuffle::<2, 2, 3, 3>(p2, p2));
+                    v128_store(dp.add(96).cast(), i32x4_shuffle::<0, 0, 1, 1>(p3, p3));
+                    v128_store(dp.add(112).cast(), i32x4_shuffle::<2, 2, 3, 3>(p3, p3));
+                }
+            }
+            let (src16, src_rem) = src_rem32.as_chunks::<16>();
+            let (dst64, dst_rem) = dst_rem128.as_chunks_mut::<64>();
             for (s, d) in src16.iter().zip(dst64.iter_mut()) {
-                // SAFETY: `s` is 16 readable bytes and `d` is 64 writable bytes; Wasm SIMD allows unaligned access.
+                // SAFETY: `s` is 16 readable bytes and `d` is 64 writable bytes.
                 unsafe {
                     let (rg, ba) = unpack_rgba5551_8_simd(v128_load(s.as_ptr().cast()));
-                    let o0 = i8x16_shuffle::<0, 1, 16, 17, 0, 1, 16, 17, 2, 3, 18, 19, 2, 3, 18, 19>(rg, ba);
-                    let o1 = i8x16_shuffle::<4, 5, 20, 21, 4, 5, 20, 21, 6, 7, 22, 23, 6, 7, 22, 23>(rg, ba);
-                    let o2 = i8x16_shuffle::<8, 9, 24, 25, 8, 9, 24, 25, 10, 11, 26, 27, 10, 11, 26, 27>(rg, ba);
-                    let o3 = i8x16_shuffle::<12, 13, 28, 29, 12, 13, 28, 29, 14, 15, 30, 31, 14, 15, 30, 31>(rg, ba);
+                    let p0 = i16x8_shuffle::<0, 8, 1, 9, 2, 10, 3, 11>(rg, ba);
+                    let p1 = i16x8_shuffle::<4, 12, 5, 13, 6, 14, 7, 15>(rg, ba);
                     let dp = d.as_mut_ptr();
-                    v128_store(dp.cast(), o0);
-                    v128_store(dp.add(16).cast(), o1);
-                    v128_store(dp.add(32).cast(), o2);
-                    v128_store(dp.add(48).cast(), o3);
+                    v128_store(dp.cast(), i32x4_shuffle::<0, 0, 1, 1>(p0, p0));
+                    v128_store(dp.add(16).cast(), i32x4_shuffle::<2, 2, 3, 3>(p0, p0));
+                    v128_store(dp.add(32).cast(), i32x4_shuffle::<0, 0, 1, 1>(p1, p1));
+                    v128_store(dp.add(48).cast(), i32x4_shuffle::<2, 2, 3, 3>(p1, p1));
                 }
             }
             for (s, d) in src_rem.chunks_exact(2).zip(dst_rem.chunks_exact_mut(8)) {
@@ -1105,7 +1138,8 @@ fn scan_rgba5551_scaled(
     let max_sx = ((x_start as usize + (w - 1) * x_step as usize) >> 10) + 1;
     let mut y_acc = y_start as usize;
     if max_sx <= 1024 {
-        let mut row_rgba = [0u32; 1024];
+        let mut row_rgba_uninit = core::mem::MaybeUninit::<[u32; 1024]>::uninit();
+        let row_ptr = row_rgba_uninit.as_mut_ptr().cast::<u32>();
         let mut prev_sy = usize::MAX;
         let x_step = x_step as usize;
         for oy in 0..h {
@@ -1122,10 +1156,10 @@ fn scan_rgba5551_scaled(
             let src_row = &ram[row..row + max_sx * 2];
             #[cfg(target_endian = "little")]
             {
-                // SAFETY: `row_rgba` has `1024 * 4` bytes and `max_sx <= 1024`; on little-endian targets
-                // `[u8; 4]` written by `convert_rgba5551_span` matches `u32` native-endian representation.
+                // SAFETY: `row_rgba_uninit` holds 1024 `u32`s and `max_sx <= 1024`; `convert_rgba5551_span`
+                // initializes all `max_sx * 4` bytes before any gather reads `0..max_sx`.
                 let dst_bytes = unsafe {
-                    core::slice::from_raw_parts_mut(row_rgba.as_mut_ptr().cast::<u8>(), max_sx * 4)
+                    core::slice::from_raw_parts_mut(row_ptr.cast::<u8>(), max_sx * 4)
                 };
                 convert_rgba5551_span(src_row, dst_bytes);
             }
@@ -1133,13 +1167,15 @@ fn scan_rgba5551_scaled(
             {
                 let (src4, src_rem) = src_row.as_chunks::<4>();
                 let pairs = src4.len();
-                for (p, &chunk) in src4.iter().enumerate() {
-                    let pair = rgba5551_pair(u32::from_le_bytes(chunk));
-                    row_rgba[(p * 2) & 1023] = pair as u32;
-                    row_rgba[(p * 2 + 1) & 1023] = (pair >> 32) as u32;
-                }
-                if src_rem.len() >= 2 {
-                    row_rgba[(pairs * 2) & 1023] = rgba5551_one([src_rem[0], src_rem[1]]);
+                unsafe {
+                    for (p, &chunk) in src4.iter().enumerate() {
+                        let pair = rgba5551_pair(u32::from_le_bytes(chunk));
+                        row_ptr.add(p * 2).write(pair as u32);
+                        row_ptr.add(p * 2 + 1).write((pair >> 32) as u32);
+                    }
+                    if src_rem.len() >= 2 {
+                        row_ptr.add(pairs * 2).write(rgba5551_one([src_rem[0], src_rem[1]]));
+                    }
                 }
             }
             let dst_row = &mut out[dst_off..dst_off + row_out];
@@ -1147,38 +1183,58 @@ fn scan_rgba5551_scaled(
             #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
             {
                 use std::arch::wasm32::*;
-                let (dst16, dst_tail) = dst_row.as_chunks_mut::<16>();
+                let (dst32, dst_rem32) = dst_row.as_chunks_mut::<32>();
+                for oct in dst32 {
+                    // SAFETY: for all `ox < w`, `(x_acc >> 10) < max_sx <= 1024`, all initialized above.
+                    unsafe {
+                        let v0 = v128_load32_zero(row_ptr.add(x_acc >> 10));
+                        x_acc += x_step;
+                        let v0 = v128_load32_lane::<1>(v0, row_ptr.add(x_acc >> 10));
+                        x_acc += x_step;
+                        let v0 = v128_load32_lane::<2>(v0, row_ptr.add(x_acc >> 10));
+                        x_acc += x_step;
+                        let v0 = v128_load32_lane::<3>(v0, row_ptr.add(x_acc >> 10));
+                        x_acc += x_step;
+                        let v1 = v128_load32_zero(row_ptr.add(x_acc >> 10));
+                        x_acc += x_step;
+                        let v1 = v128_load32_lane::<1>(v1, row_ptr.add(x_acc >> 10));
+                        x_acc += x_step;
+                        let v1 = v128_load32_lane::<2>(v1, row_ptr.add(x_acc >> 10));
+                        x_acc += x_step;
+                        let v1 = v128_load32_lane::<3>(v1, row_ptr.add(x_acc >> 10));
+                        x_acc += x_step;
+                        let dp = oct.as_mut_ptr();
+                        v128_store(dp.cast(), v0);
+                        v128_store(dp.add(16).cast(), v1);
+                    }
+                }
+                let (dst16, dst_tail) = dst_rem32.as_chunks_mut::<16>();
                 for quad in dst16 {
-                    let p0 = row_rgba[(x_acc >> 10) & 1023];
-                    x_acc += x_step;
-                    let p1 = row_rgba[(x_acc >> 10) & 1023];
-                    x_acc += x_step;
-                    let p2 = row_rgba[(x_acc >> 10) & 1023];
-                    x_acc += x_step;
-                    let p3 = row_rgba[(x_acc >> 10) & 1023];
-                    x_acc += x_step;
-                    // SAFETY: `quad` is 16 writable bytes; Wasm SIMD allows unaligned stores.
-                    unsafe { v128_store(quad.as_mut_ptr().cast(), u32x4(p0, p1, p2, p3)) };
+                    unsafe {
+                        let v0 = v128_load32_zero(row_ptr.add(x_acc >> 10));
+                        x_acc += x_step;
+                        let v0 = v128_load32_lane::<1>(v0, row_ptr.add(x_acc >> 10));
+                        x_acc += x_step;
+                        let v0 = v128_load32_lane::<2>(v0, row_ptr.add(x_acc >> 10));
+                        x_acc += x_step;
+                        let v0 = v128_load32_lane::<3>(v0, row_ptr.add(x_acc >> 10));
+                        x_acc += x_step;
+                        v128_store(quad.as_mut_ptr().cast(), v0);
+                    }
                 }
                 for d in dst_tail.chunks_exact_mut(4) {
-                    d.copy_from_slice(&row_rgba[(x_acc >> 10) & 1023].to_le_bytes());
+                    let px = unsafe { *row_ptr.add(x_acc >> 10) };
+                    d.copy_from_slice(&px.to_le_bytes());
                     x_acc += x_step;
                 }
             }
             #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
             {
                 let (dst4, _) = dst_row.as_chunks_mut::<4>();
-                let (dst_pairs, dst_tail) = dst4.as_chunks_mut::<2>();
-                for pair in dst_pairs {
-                    let p0 = row_rgba[(x_acc >> 10) & 1023];
+                for d in dst4 {
+                    let px = unsafe { *row_ptr.add(x_acc >> 10) };
+                    *d = px.to_le_bytes();
                     x_acc += x_step;
-                    let p1 = row_rgba[(x_acc >> 10) & 1023];
-                    x_acc += x_step;
-                    pair[0] = p0.to_le_bytes();
-                    pair[1] = p1.to_le_bytes();
-                }
-                if let Some(d) = dst_tail.first_mut() {
-                    *d = row_rgba[(x_acc >> 10) & 1023].to_le_bytes();
                 }
             }
             y_acc += y_step as usize;
@@ -1311,35 +1367,61 @@ fn scan_rgba8888_scaled(
         let src_row = &ram[row..row + max_sx * 4];
         let dst_row = &mut out[dst_off..dst_off + row_out];
         let mut x_acc = x_start as usize;
-        #[inline(always)]
-        fn load_px(src_row: &[u8], sx: usize) -> u32 {
-            let at = sx * 4;
-            u32::from_le_bytes([src_row[at], src_row[at + 1], src_row[at + 2], 255])
-        }
         #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
         {
             use std::arch::wasm32::*;
-            let (dst16, dst_tail) = dst_row.as_chunks_mut::<16>();
+            let alpha_ff = u32x4_splat(0xFF00_0000);
+            let sp = src_row.as_ptr().cast::<u32>();
+            let (dst32, dst_rem32) = dst_row.as_chunks_mut::<32>();
+            for oct in dst32 {
+                // SAFETY: for all `ox < w`, `(x_acc >> 10) < max_sx`, so `((x_acc >> 10) * 4 + 4) <= src_row.len()`.
+                unsafe {
+                    let v0 = v128_load32_zero(sp.add(x_acc >> 10));
+                    x_acc += x_step;
+                    let v0 = v128_load32_lane::<1>(v0, sp.add(x_acc >> 10));
+                    x_acc += x_step;
+                    let v0 = v128_load32_lane::<2>(v0, sp.add(x_acc >> 10));
+                    x_acc += x_step;
+                    let v0 = v128_load32_lane::<3>(v0, sp.add(x_acc >> 10));
+                    x_acc += x_step;
+                    let v1 = v128_load32_zero(sp.add(x_acc >> 10));
+                    x_acc += x_step;
+                    let v1 = v128_load32_lane::<1>(v1, sp.add(x_acc >> 10));
+                    x_acc += x_step;
+                    let v1 = v128_load32_lane::<2>(v1, sp.add(x_acc >> 10));
+                    x_acc += x_step;
+                    let v1 = v128_load32_lane::<3>(v1, sp.add(x_acc >> 10));
+                    x_acc += x_step;
+                    let dp = oct.as_mut_ptr();
+                    v128_store(dp.cast(), v128_or(v0, alpha_ff));
+                    v128_store(dp.add(16).cast(), v128_or(v1, alpha_ff));
+                }
+            }
+            let (dst16, dst_tail) = dst_rem32.as_chunks_mut::<16>();
             for quad in dst16 {
-                let p0 = load_px(src_row, x_acc >> 10);
-                x_acc += x_step;
-                let p1 = load_px(src_row, x_acc >> 10);
-                x_acc += x_step;
-                let p2 = load_px(src_row, x_acc >> 10);
-                x_acc += x_step;
-                let p3 = load_px(src_row, x_acc >> 10);
-                x_acc += x_step;
-                unsafe { v128_store(quad.as_mut_ptr().cast(), u32x4(p0, p1, p2, p3)) };
+                unsafe {
+                    let v0 = v128_load32_zero(sp.add(x_acc >> 10));
+                    x_acc += x_step;
+                    let v0 = v128_load32_lane::<1>(v0, sp.add(x_acc >> 10));
+                    x_acc += x_step;
+                    let v0 = v128_load32_lane::<2>(v0, sp.add(x_acc >> 10));
+                    x_acc += x_step;
+                    let v0 = v128_load32_lane::<3>(v0, sp.add(x_acc >> 10));
+                    x_acc += x_step;
+                    v128_store(quad.as_mut_ptr().cast(), v128_or(v0, alpha_ff));
+                }
             }
             for d in dst_tail.chunks_exact_mut(4) {
-                d.copy_from_slice(&load_px(src_row, x_acc >> 10).to_le_bytes());
+                let px = unsafe { sp.add(x_acc >> 10).read_unaligned() } | 0xFF00_0000;
+                d.copy_from_slice(&px.to_le_bytes());
                 x_acc += x_step;
             }
         }
         #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
         {
             for d in dst_row.chunks_exact_mut(4) {
-                d.copy_from_slice(&load_px(src_row, x_acc >> 10).to_le_bytes());
+                let at = (x_acc >> 10) * 4;
+                d.copy_from_slice(&[src_row[at], src_row[at + 1], src_row[at + 2], 255]);
                 x_acc += x_step;
             }
         }

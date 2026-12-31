@@ -697,7 +697,13 @@ pub struct RdpHostQueue {
     /// by `PKT_FB_TO_TMEM` so subsequent CPU `PKT_TMEM_PATCH` loads into those chunks are never
     /// diff-trimmed away (even when the new texels equal old or inverted words).
     worker_tmem_poison: [u64; 8],
-    worker_tile_sizes: [u64; 8],
+    /// Bitmask of deferred register updates (`0..8`: tiles, `8..16`: tile_sizes, `16`: other_modes,
+    /// `17`: combine, `18`: scissor, `19`: prim, `20`: env, `21`: fog, `22`: blend, `23`: fill,
+    /// `24`: prim_depth, `25`: convert, `26`: key_gb, `27`: key_r, `28`: mask_image) coalesced
+    /// until the next draw or `PKT_FB_TO_TMEM`.
+    dirty_regs: u32,
+    /// Mirror of register payloads currently held by workers/GPU (initialized on `PKT_INIT_STATE`).
+    worker_regs: [u64; 29],
     /// Live RGBA5551 color targets rendered on WebGL2 GPU (presentation-only hints for
     /// `PKT_FB_TO_TMEM` closed-target R2T; never alters guest RDRAM/TMEM/batch cuts).
     gpu_fb_targets: [GpuFbTarget; 8],
@@ -779,7 +785,8 @@ impl RdpHostQueue {
             has_saved_tmem: false,
             worker_tmem: Box::new([0u16; 2048]),
             worker_tmem_poison: [0u64; 8],
-            worker_tile_sizes: [0u64; 8],
+            dirty_regs: 0,
+            worker_regs: [0u64; 29],
             gpu_fb_targets: [GpuFbTarget::default(); 8],
             gpu_present_targets: [GpuFbTarget::default(); 8],
             gpu_invalidated_bases: [(0, 0); 8],
@@ -827,6 +834,110 @@ impl RdpHostQueue {
         self.pending_fb_tmem.clear();
         self.pending_tmem_poison = [0u64; 8];
         self.pending_fb_tmem_tiles = 0;
+    }
+
+    #[inline]
+    fn snapshot_worker_regs(&mut self, rdp: &RdpState) {
+        const P56: u64 = 0x00ff_ffff_ffff_ffff;
+        for t in 0..8 {
+            self.worker_regs[t] = rdp.tiles[t] & P56;
+            self.worker_regs[8 + t] = rdp.tile_sizes[t];
+        }
+        self.worker_regs[16] = rdp.other_modes & P56;
+        self.worker_regs[17] = rdp.combine & P56;
+        self.worker_regs[18] = rdp.scissor & P56;
+        self.worker_regs[19] = rdp.prim & P56;
+        self.worker_regs[20] = u64::from(rdp.env);
+        self.worker_regs[21] = u64::from(rdp.fog);
+        self.worker_regs[22] = u64::from(rdp.blend);
+        self.worker_regs[23] = u64::from(rdp.fill);
+        self.worker_regs[24] = u64::from(rdp.prim_depth);
+        self.worker_regs[25] = rdp.convert & P56;
+        self.worker_regs[26] = rdp.key_gb & P56;
+        self.worker_regs[27] = rdp.key_r & P56;
+        self.worker_regs[28] = u64::from(rdp.mask_image);
+        self.dirty_regs = 0;
+    }
+
+    #[inline(always)]
+    fn mark_reg_dirty(&mut self, op: u8, w1: u32) {
+        let bit = match op {
+            0x35 => ((w1 >> 24) & 7) as u32,
+            0x32 => 8 + (((w1 >> 24) & 7) as u32),
+            0x2f => 16,
+            0x3c => 17,
+            0x2d => 18,
+            0x3a => 19,
+            0x3b => 20,
+            0x38 => 21,
+            0x39 => 22,
+            0x37 => 23,
+            0x2e => 24,
+            0x2c => 25,
+            0x2a => 26,
+            0x2b => 27,
+            0x3e => 28,
+            _ => return,
+        };
+        self.dirty_regs |= 1u32 << bit;
+    }
+
+    #[inline(always)]
+    fn flush_dirty_regs(&mut self, rdp: &RdpState) {
+        if self.dirty_regs != 0 {
+            self.flush_dirty_regs_slow(rdp);
+        }
+    }
+
+    #[inline(never)]
+    fn flush_dirty_regs_slow(&mut self, rdp: &RdpState) {
+        const P56: u64 = 0x00ff_ffff_ffff_ffff;
+        let mut mask = self.dirty_regs;
+        self.dirty_regs = 0;
+        self.cmds.reserve(mask.count_ones() as usize);
+        while mask != 0 {
+            let idx = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            let (cur, word) = match idx {
+                0..=7 => {
+                    let v = rdp.tiles[idx] & P56;
+                    (v, (0x35u64 << 56) | v)
+                }
+                8..=15 => {
+                    let t = idx - 8;
+                    let sz = rdp.tile_sizes[t];
+                    let slo = sz & 0xfff;
+                    let shi = (sz >> 12) & 0xfff;
+                    let tlo = (sz >> 24) & 0xfff;
+                    let thi = (sz >> 36) & 0xfff;
+                    let w = (0x32u64 << 56)
+                        | (slo << 44)
+                        | (tlo << 32)
+                        | ((t as u64) << 24)
+                        | (shi << 12)
+                        | thi;
+                    (sz, w)
+                }
+                16 => { let v = rdp.other_modes & P56; (v, (0x2fu64 << 56) | v) }
+                17 => { let v = rdp.combine & P56; (v, (0x3cu64 << 56) | v) }
+                18 => { let v = rdp.scissor & P56; (v, (0x2du64 << 56) | v) }
+                19 => { let v = rdp.prim & P56; (v, (0x3au64 << 56) | v) }
+                20 => { let v = u64::from(rdp.env); (v, (0x3bu64 << 56) | v) }
+                21 => { let v = u64::from(rdp.fog); (v, (0x38u64 << 56) | v) }
+                22 => { let v = u64::from(rdp.blend); (v, (0x39u64 << 56) | v) }
+                23 => { let v = u64::from(rdp.fill); (v, (0x37u64 << 56) | v) }
+                24 => { let v = u64::from(rdp.prim_depth); (v, (0x2eu64 << 56) | v) }
+                25 => { let v = rdp.convert & P56; (v, (0x2cu64 << 56) | v) }
+                26 => { let v = rdp.key_gb & P56; (v, (0x2au64 << 56) | v) }
+                27 => { let v = rdp.key_r & P56; (v, (0x2bu64 << 56) | v) }
+                _ => { let v = u64::from(rdp.mask_image); (v, (0x3eu64 << 56) | v) }
+            };
+            if self.worker_regs[idx] != cur {
+                self.worker_regs[idx] = cur;
+                self.cmds.push(word);
+                self.canonical_batch_words += 1;
+            }
+        }
     }
 
     fn record_target_slot(targets: &mut [GpuFbTarget; 8], base: usize, width: u32, rows: u32) {
@@ -1153,7 +1264,8 @@ impl RdpHostQueue {
             rdp.tile_sizes[tile] = sz;
             rdp.scratch.invalidate_tile(tile);
         }
-        self.worker_tile_sizes[tile] = sz;
+        self.worker_regs[8 + tile] = sz;
+        self.dirty_regs &= !(1u32 << (8 + tile));
         let fb = GpuFbTarget {
             base: self.c_base,
             end: self.c_end,
@@ -1226,6 +1338,7 @@ impl RdpHostQueue {
         self.no_new_batch = false;
         self.worker_tmem_valid = false;
         self.worker_tmem_poison = [0u64; 8];
+        self.dirty_regs = 0;
         self.c_base = 0;
         self.c_end = 0;
         self.z_base = 0;
@@ -1405,6 +1518,7 @@ impl RdpHostQueue {
         self.batch_rows = 0;
         self.queued_draws = 0;
         self.batch_bytes_sent = 0;
+        self.dirty_regs = 0;
         self.pending_prefix_words = (0, 0);
         self.cmds.clear();
     }
@@ -1818,10 +1932,14 @@ impl RdpHostQueue {
                 return Ok(false);
             }
             Some((lo, hi)) if self.overlaps(lo, hi.saturating_sub(lo)) => {
+                let dirty_n = self.dirty_regs.count_ones() as usize;
                 if self.gpu_mode
-                    && self.canonical_batch_words + FB_TO_TMEM_WORDS <= MAX_BATCH_CMD_WORDS
+                    && self.canonical_batch_words + dirty_n + FB_TO_TMEM_WORDS <= MAX_BATCH_CMD_WORDS
                 {
                     if let Some(pkt) = self.try_build_open_fb_to_tmem(rdp, op, w0, w1, lo, hi) {
+                        // Flush pending `SetTile` (etc.) before emitting `PKT_FB_TO_TMEM` so
+                        // `cancel_tiny_batch_on_host` replays `tmem::load` with exact `rdp.tiles`.
+                        self.flush_dirty_regs(rdp);
                         self.cmds.extend_from_slice(&pkt);
                         self.canonical_batch_words += FB_TO_TMEM_WORDS;
                         out.cmds += 1;
@@ -1838,9 +1956,12 @@ impl RdpHostQueue {
         } else {
             0
         };
-        if self.canonical_batch_words + 4 + TMEM_PACKED_WORDS + extra_hint_words > MAX_BATCH_CMD_WORDS
+        let dirty_n = self.dirty_regs.count_ones() as usize;
+        if self.canonical_batch_words + dirty_n + 4 + TMEM_PACKED_WORDS + extra_hint_words
+            > MAX_BATCH_CMD_WORDS
             || (!self.gpu_mode
-                && self.batch_bytes_sent + (self.cmds.len() + 4 + TMEM_PACKED_WORDS) * 8
+                && self.batch_bytes_sent
+                    + (self.cmds.len() + dirty_n + 4 + TMEM_PACKED_WORDS) * 8
                     > MAX_BATCH_CMD_BYTES)
         {
             return Ok(false);
@@ -1862,62 +1983,73 @@ impl RdpHostQueue {
         let (tm4, _) = rdp.tmem.as_chunks::<4>();
         let (wtm4, _) = self.worker_tmem.as_chunks_mut::<4>();
         let poison = self.worker_tmem_poison;
-        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-        {
-            use core::arch::wasm32::*;
-            while first4 + 2 <= last4
-                && !Self::is_tmem_poisoned(&poison, first4)
-                && !Self::is_tmem_poisoned(&poison, first4 + 1)
+        let no_poison = (poison[0] | poison[1] | poison[2] | poison[3]
+            | poison[4] | poison[5] | poison[6] | poison[7]) == 0;
+        if no_poison {
+            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
             {
-                let eq = unsafe {
-                    let a = v128_load(tm4.as_ptr().add(first4).cast::<v128>());
-                    let b = v128_load(wtm4.as_ptr().add(first4).cast::<v128>());
-                    !v128_any_true(v128_xor(a, b))
-                };
-                if !eq {
-                    break;
+                use core::arch::wasm32::*;
+                let tp = tm4.as_ptr();
+                let wp = wtm4.as_ptr();
+                while first4 + 2 <= last4 {
+                    let eq = unsafe {
+                        !v128_any_true(v128_xor(
+                            v128_load(tp.add(first4).cast::<v128>()),
+                            v128_load(wp.add(first4).cast::<v128>()),
+                        ))
+                    };
+                    if !eq {
+                        break;
+                    }
+                    first4 += 2;
                 }
-                first4 += 2;
+                while last4 >= first4 + 2 {
+                    let eq = unsafe {
+                        !v128_any_true(v128_xor(
+                            v128_load(tp.add(last4 - 2).cast::<v128>()),
+                            v128_load(wp.add(last4 - 2).cast::<v128>()),
+                        ))
+                    };
+                    if !eq {
+                        break;
+                    }
+                    last4 -= 2;
+                }
             }
-            while last4 >= first4 + 2
-                && !Self::is_tmem_poisoned(&poison, last4 - 2)
+            while first4 < last4 && tm4[first4] == wtm4[first4] {
+                first4 += 1;
+            }
+            while last4 > first4 && tm4[last4 - 1] == wtm4[last4 - 1] {
+                last4 -= 1;
+            }
+        } else {
+            while first4 < last4 && !Self::is_tmem_poisoned(&poison, first4) && tm4[first4] == wtm4[first4] {
+                first4 += 1;
+            }
+            while last4 > first4
                 && !Self::is_tmem_poisoned(&poison, last4 - 1)
+                && tm4[last4 - 1] == wtm4[last4 - 1]
             {
-                let eq = unsafe {
-                    let a = v128_load(tm4.as_ptr().add(last4 - 2).cast::<v128>());
-                    let b = v128_load(wtm4.as_ptr().add(last4 - 2).cast::<v128>());
-                    !v128_any_true(v128_xor(a, b))
-                };
-                if !eq {
-                    break;
-                }
-                last4 -= 2;
+                last4 -= 1;
             }
-        }
-        while first4 < last4 && !Self::is_tmem_poisoned(&poison, first4) && tm4[first4] == wtm4[first4] {
-            first4 += 1;
-        }
-        while last4 > first4
-            && !Self::is_tmem_poisoned(&poison, last4 - 1)
-            && tm4[last4 - 1] == wtm4[last4 - 1]
-        {
-            last4 -= 1;
         }
         let new_sz = rdp.tile_sizes[tile];
-        if first4 < last4 || new_sz != self.worker_tile_sizes[tile] {
-            self.worker_tile_sizes[tile] = new_sz;
+        // Any deferred `SetTileSize` for `tile` is superseded by this load's `new_sz`.
+        self.dirty_regs &= !(1u32 << (8 + tile));
+        if first4 < last4 || new_sz != self.worker_regs[8 + tile] {
+            self.worker_regs[8 + tile] = new_sz;
             let mut split_gap = None;
             if first4 < 256 && last4 > 256 {
                 let mut lo_end = 256usize;
+                let mut hi_start = 256usize;
                 while lo_end > first4
-                    && !Self::is_tmem_poisoned(&poison, lo_end - 1)
+                    && (no_poison || !Self::is_tmem_poisoned(&poison, lo_end - 1))
                     && tm4[lo_end - 1] == wtm4[lo_end - 1]
                 {
                     lo_end -= 1;
                 }
-                let mut hi_start = 256usize;
                 while hi_start < last4
-                    && !Self::is_tmem_poisoned(&poison, hi_start)
+                    && (no_poison || !Self::is_tmem_poisoned(&poison, hi_start))
                     && tm4[hi_start] == wtm4[hi_start]
                 {
                     hi_start += 1;
@@ -1929,8 +2061,10 @@ impl RdpHostQueue {
             if let Some((lo_end, hi_start)) = split_gap {
                 wtm4[first4..lo_end].copy_from_slice(&tm4[first4..lo_end]);
                 wtm4[hi_start..last4].copy_from_slice(&tm4[hi_start..last4]);
-                Self::clear_tmem_poison(&mut self.worker_tmem_poison, first4, lo_end);
-                Self::clear_tmem_poison(&mut self.worker_tmem_poison, hi_start, last4);
+                if !no_poison {
+                    Self::clear_tmem_poison(&mut self.worker_tmem_poison, first4, lo_end);
+                    Self::clear_tmem_poison(&mut self.worker_tmem_poison, hi_start, last4);
+                }
                 let lo_words = lo_end - first4;
                 let hi_words = last4 - hi_start;
                 self.cmds.reserve(4 + lo_words + hi_words);
@@ -1953,7 +2087,9 @@ impl RdpHostQueue {
             } else {
                 if first4 < last4 {
                     wtm4[first4..last4].copy_from_slice(&tm4[first4..last4]);
-                    Self::clear_tmem_poison(&mut self.worker_tmem_poison, first4, last4);
+                    if !no_poison {
+                        Self::clear_tmem_poison(&mut self.worker_tmem_poison, first4, last4);
+                    }
                 }
                 let first = first4 * 4;
                 let count = (last4 - first4) * 4;
@@ -2000,7 +2136,8 @@ impl RdpHostQueue {
         let mut p = *wpos;
         let mut sc_ylo = (((rdp.scissor >> 32) as u32) & 0xfff) as i32;
         let mut sc_yhi = ((rdp.scissor as u32) & 0xfff) as i32;
-        let mut uses_z = ((rdp.other_modes >> 52) & 3) < 2 && (rdp.other_modes & 0x30) != 0;
+        let mut cycle = (rdp.other_modes >> 52) & 3;
+        let mut uses_z = cycle < 2 && (rdp.other_modes & 0x30) != 0;
         let color_ok = rdp.color_image == self.color_image;
         while p < total_w && !self.want_push {
             // SAFETY: `p < total_w == words.len()`.
@@ -2016,24 +2153,34 @@ impl RdpHostQueue {
                     rdp.tex_image = w0_64;
                     p += 1;
                 }
-                0x08..=0x0f => {
-                    let need = 4
-                        + (((op & 1) as usize) << 1)
-                        + (((op & 2) as usize) << 2)
-                        + (((op & 4) as usize) << 1);
+                0x08..=0x0f | 0x24 | 0x25 | 0x36 => {
+                    let is_tri = op <= 0x0f;
+                    let need = if is_tri {
+                        4 + (((op & 1) as usize) << 1)
+                            + (((op & 2) as usize) << 2)
+                            + (((op & 4) as usize) << 1)
+                    } else if op == 0x36 {
+                        1
+                    } else {
+                        2
+                    };
+                    let dirty_n = self.dirty_regs.count_ones() as usize;
                     if p + need > total_w
                         || !color_ok
-                        || self.canonical_batch_words + need > MAX_BATCH_CMD_WORDS
+                        || self.canonical_batch_words + dirty_n + need > MAX_BATCH_CMD_WORDS
                         || (!self.gpu_mode
-                            && self.batch_bytes_sent + (self.cmds.len() + need) * 8
+                            && self.batch_bytes_sent + (self.cmds.len() + dirty_n + need) * 8
                                 > MAX_BATCH_CMD_BYTES)
                     {
                         break;
                     }
                     let w0 = (w0_64 >> 32) as u32;
                     let w1 = w0_64 as u32;
-                    let yh = sext14(w1);
-                    let yl = sext14(w0);
+                    let (yh, yl) = if is_tri {
+                        (sext14(w1), sext14(w0))
+                    } else {
+                        ((w1 & 0xfff) as i32, ((w0 & 0xfff) as i32) | if cycle >= 2 { 3 } else { 0 })
+                    };
                     let min_line = yh.max(sc_ylo) >> 2;
                     let max_line = (yl - 1).min(sc_yhi - 1) >> 2;
                     let empty = max_line < min_line;
@@ -2045,17 +2192,17 @@ impl RdpHostQueue {
                     if !fits_y || !fits_z {
                         break;
                     }
+                    self.flush_dirty_regs(rdp);
                     out.cmds += 1;
                     rdp.prims = rdp.prims.wrapping_add(1);
                     self.canonical_batch_words += need;
                     let old = self.cmds.len();
                     self.cmds.reserve(need);
-                    // SAFETY: `self.cmds` has spare capacity for `need` (even: 4..=22) words
-                    // and `p + need <= total_w`.
+                    // SAFETY: `self.cmds` has spare capacity for `need` words and `p + need <= total_w`.
                     unsafe {
                         let dst = self.cmds.as_mut_ptr().add(old);
                         #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-                        {
+                        if is_tri {
                             use core::arch::wasm32::*;
                             let src = words.as_ptr().add(p).cast::<u8>();
                             let dst_b = dst.cast::<u8>();
@@ -2075,6 +2222,11 @@ impl RdpHostQueue {
                                 v128_store(dst_b.add(off).cast::<v128>(), swapped);
                                 off += 16;
                             }
+                        } else {
+                            *dst = w0_64 & !(3u64 << 62);
+                            if need == 2 {
+                                *dst.add(1) = u64::from_be_bytes(*words.get_unchecked(p + 1));
+                            }
                         }
                         #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
                         {
@@ -2089,9 +2241,19 @@ impl RdpHostQueue {
                     }
                     if !empty {
                         self.queued_draws += 1;
-                        self.batch_has_color_draw = true;
-                        self.batch_max_row = self.batch_max_row.max((last_line as u32) + 1);
-                        if !self.gpu_mode {
+                        if self.gpu_mode {
+                            let is_z_clear = op == 0x36
+                                && cycle == 3
+                                && (self.c_base == (rdp.mask_image & 0x00ff_ffff) as usize
+                                    || self.is_gpu_known_z(self.c_base));
+                            if is_z_clear {
+                                self.record_gpu_z_base(self.c_base);
+                                self.evict_gpu_fb(self.c_base);
+                            } else {
+                                self.batch_has_color_draw = true;
+                                self.batch_max_row = self.batch_max_row.max((last_line as u32) + 1);
+                            }
+                        } else {
                             let flush_at = if self.need_init_fb {
                                 FIRST_FLUSH_WORDS
                             } else {
@@ -2114,31 +2276,40 @@ impl RdpHostQueue {
                     }
                     p += 1;
                 }
-                0x2d | 0x2e | 0x2f | 0x32 | 0x35 | 0x37 | 0x38 | 0x39 | 0x3a | 0x3b | 0x3c => {
-                    if self.canonical_batch_words + 1 > MAX_BATCH_CMD_WORDS
-                        || (!self.gpu_mode
-                            && self.batch_bytes_sent + (self.cmds.len() + 1) * 8
-                                > MAX_BATCH_CMD_BYTES)
-                    {
+                0x2a | 0x2b | 0x2c | 0x2d | 0x2e | 0x2f | 0x32 | 0x35 | 0x37 | 0x38 | 0x39 | 0x3a | 0x3b
+                | 0x3c => {
+                    out.cmds += 1;
+                    let changed = apply_reg_word(rdp, op, w0_64);
+                    if changed {
+                        if op == 0x2d {
+                            sc_ylo = (((w0_64 >> 32) as u32) & 0xfff) as i32;
+                            sc_yhi = ((w0_64 as u32) & 0xfff) as i32;
+                        } else if op == 0x2f {
+                            cycle = (w0_64 >> 52) & 3;
+                            uses_z = cycle < 2 && (w0_64 & 0x30) != 0;
+                        }
+                        self.mark_reg_dirty(op, w0_64 as u32);
+                    }
+                    p += 1;
+                }
+                0x3e => {
+                    let new_mask = (w0_64 as u32) & 0x00ff_ffff;
+                    if self.has_z && new_mask != self.mask_image {
                         break;
                     }
                     out.cmds += 1;
-                    let mut changed = apply_reg_word(rdp, op, w0_64);
-                    if op == 0x2d && changed {
-                        sc_ylo = (((w0_64 >> 32) as u32) & 0xfff) as i32;
-                        sc_yhi = ((w0_64 as u32) & 0xfff) as i32;
-                    } else if op == 0x2f && changed {
-                        uses_z = ((w0_64 >> 52) & 3) < 2 && (w0_64 & 0x30) != 0;
-                    } else if op == 0x32 {
-                        let tile = (((w0_64 as u32) >> 24) & 7) as usize;
-                        let sz = rdp.tile_sizes[tile];
-                        changed = self.worker_tile_sizes[tile] != sz;
-                        self.worker_tile_sizes[tile] = sz;
+                    if rdp.mask_image != new_mask {
+                        rdp.mask_image = new_mask;
+                        rdp.scratch.invalidate_ctx();
+                        self.dirty_regs |= 1u32 << 28;
                     }
-                    if changed {
-                        self.cmds.push(w0_64 & !(3u64 << 62));
-                        self.canonical_batch_words += 1;
+                    p += 1;
+                }
+                0x3f => {
+                    if w0_64 != self.color_image {
+                        break;
                     }
+                    out.cmds += 1;
                     p += 1;
                 }
                 _ => break,
@@ -2328,25 +2499,10 @@ impl RdpHostQueue {
             }
             0x2a | 0x2b | 0x2c | 0x2d | 0x2e | 0x2f | 0x32 | 0x35 | 0x37 | 0x38 | 0x39 | 0x3a | 0x3b
             | 0x3c => {
-                if self.active
-                    && (self.canonical_batch_words + 1 > MAX_BATCH_CMD_WORDS
-                        || (!self.gpu_mode
-                            && self.batch_bytes_sent + (self.cmds.len() + 1) * 8
-                                > MAX_BATCH_CMD_BYTES))
-                {
-                    return Ok(false);
-                }
                 out.cmds += 1;
-                let mut changed = apply_reg_word(rdp, op, cmd[0]);
-                if op == 0x32 && self.active {
-                    let tile = ((w1 >> 24) & 7) as usize;
-                    let sz = rdp.tile_sizes[tile];
-                    changed = self.worker_tile_sizes[tile] != sz;
-                    self.worker_tile_sizes[tile] = sz;
-                }
+                let changed = apply_reg_word(rdp, op, cmd[0]);
                 if self.active && changed {
-                    self.cmds.push(cmd[0] & !(3u64 << 62));
-                    self.canonical_batch_words += 1;
+                    self.mark_reg_dirty(op, w1);
                 }
                 Ok(true)
             }
@@ -2356,23 +2512,13 @@ impl RdpHostQueue {
                 if self.active && self.has_z && new_mask != self.mask_image {
                     return Ok(false);
                 }
-                if self.active
-                    && (self.canonical_batch_words + 1 > MAX_BATCH_CMD_WORDS
-                        || (!self.gpu_mode
-                            && self.batch_bytes_sent + (self.cmds.len() + 1) * 8
-                                > MAX_BATCH_CMD_BYTES))
-                {
-                    return Ok(false);
-                }
                 out.cmds += 1;
-                let changed = rdp.mask_image != new_mask;
-                if changed {
+                if rdp.mask_image != new_mask {
                     rdp.mask_image = new_mask;
                     rdp.scratch.invalidate_ctx();
-                }
-                if self.active && changed {
-                    self.cmds.push(cmd[0] & !(3u64 << 62));
-                    self.canonical_batch_words += 1;
+                    if self.active {
+                        self.dirty_regs |= 1u32 << 28;
+                    }
                 }
                 Ok(true)
             }
@@ -2381,23 +2527,10 @@ impl RdpHostQueue {
                 if self.active && cmd[0] != self.color_image {
                     return Ok(false);
                 }
-                if self.active
-                    && (self.canonical_batch_words + 1 > MAX_BATCH_CMD_WORDS
-                        || (!self.gpu_mode
-                            && self.batch_bytes_sent + (self.cmds.len() + 1) * 8
-                                > MAX_BATCH_CMD_BYTES))
-                {
-                    return Ok(false);
-                }
                 out.cmds += 1;
-                let changed = rdp.color_image != cmd[0];
-                if changed {
+                if rdp.color_image != cmd[0] {
                     rdp.color_image = cmd[0];
                     rdp.scratch.invalidate_ctx();
-                }
-                if self.active && changed {
-                    self.cmds.push(cmd[0] & !(3u64 << 62));
-                    self.canonical_batch_words += 1;
                 }
                 Ok(true)
             }
@@ -2541,14 +2674,16 @@ impl RdpHostQueue {
 
         if self.active {
             // Check whether this draw fits in the active batch.
+            let dirty_n = self.dirty_regs.count_ones() as usize;
             let fits_y = empty || (min_line >= self.batch_y_lo as i32 && (last_line as u32) < self.batch_rows);
             let fits_z = empty || !uses_z || (self.has_z && rdp.mask_image == self.mask_image);
             let fits_c = rdp.color_image == self.color_image;
-            let fits_buf = self.canonical_batch_words + cmd.len() <= MAX_BATCH_CMD_WORDS
+            let fits_buf = self.canonical_batch_words + dirty_n + cmd.len() <= MAX_BATCH_CMD_WORDS
                 && (self.gpu_mode
-                    || self.batch_bytes_sent + (self.cmds.len() + cmd.len()) * 8
+                    || self.batch_bytes_sent + (self.cmds.len() + dirty_n + cmd.len()) * 8
                         <= MAX_BATCH_CMD_BYTES);
             if fits_y && fits_z && fits_c && fits_buf {
+                self.flush_dirty_regs(rdp);
                 out.cmds += 1;
                 rdp.prims = rdp.prims.wrapping_add(1);
                 self.canonical_batch_words += cmd.len();
@@ -2746,7 +2881,7 @@ impl RdpHostQueue {
         let include_tmem = !self.worker_tmem_valid;
         self.cmds.push((PKT_INIT_STATE << 62) | u64::from(include_tmem));
         write_state_regs(rdp, &mut self.cmds);
-        self.worker_tile_sizes = rdp.tile_sizes;
+        self.snapshot_worker_regs(rdp);
         if include_tmem {
             *self.worker_tmem = *rdp.tmem;
             self.worker_tmem_poison = [0u64; 8];
@@ -3127,5 +3262,139 @@ mod tests {
         assert!(sync_full, "gpu_mode missed SYNC_FULL");
         assert_eq!(host_rdp, ref_rdp, "gpu_mode readback RdpState mismatch");
         assert_eq!(host_ram, ref_ram, "gpu_mode readback RDRAM mismatch");
+    }
+
+    #[test]
+    fn coalesced_regs_elide_dead_writes_and_preserve_bit_exactness() {
+        const RAM_SIZE: usize = 0x20_0000;
+        const FB: u32 = 0x04_0000;
+        const ZB: u32 = 0x0C_0000;
+        const TEX: u32 = 0x01_0000;
+        const WIDTH: u32 = 320;
+
+        let mut init_ram = vec![0u8; RAM_SIZE];
+        for i in 0..1024 {
+            let v = ((i * 25173 + 13849) & 0xffff) as u16;
+            init_ram[TEX as usize + i * 2] = (v >> 8) as u8;
+            init_ram[TEX as usize + i * 2 + 1] = v as u8;
+        }
+        let mut list = Vec::new();
+        list.push(cmd(0x2d00_0000, ((WIDTH * 4) << 12) | (96 * 4)));
+        list.push(cmd(0x3f10_0000 | (WIDTH - 1), FB));
+        list.push(cmd(0x3e00_0000, ZB));
+        list.push(cmd(0x2f30_0000, 0));
+        list.push(cmd(0x3700_0000, 0x1085_1085));
+        // Opens batch in gpu_mode:
+        list.push(cmd(0x3600_0000 | (((WIDTH - 1) * 4) << 12) | (95 * 4), 0));
+        // Dead register writes: toggle fill/env/other_modes back and forth with no draws in between.
+        list.push(cmd(0x3700_0000, 0xaaaa_aaaa));
+        list.push(cmd(0x3700_0000, 0x1085_1085)); // reverted to worker value -> 0 words emitted!
+        list.push(cmd(0x3b00_0000, 0x1122_3344));
+        list.push(cmd(0x3b00_0000, 0x5566_7788));
+        list.push(cmd(0x3b00_0000, 0x99aa_bbcc)); // only final value emitted (1 word, not 3)
+        list.push(cmd(0x2f00_0800, 0x0044_2008));
+        list.push(cmd(0x2f08_0800, 0x0044_2078));
+        list.push(cmd(0x2f00_0800, 0x0044_2008)); // only final value emitted (1 word, not 3)
+        // Load texture, with a dead SetTileSize before LoadTile (superseded by LoadTile!)
+        list.push(cmd(0x3d10_0000 | 15, TEX));
+        list.push(cmd(0x3510_1000, 0x0000_0000));
+        list.push(cmd(0x3200_0000, (7 << 14) | (7 << 2)));
+        list.push(cmd(0x3400_0000, (15 << 14) | (15 << 2)));
+        // Combine + TexRect (handled inside drain_active_fast!)
+        list.push(cmd(0x3c12_1824, 0xff33_ffff));
+        list.push(cmd(0x2400_0000 | ((60 * 4) << 12) | (60 * 4), ((20 * 4) << 12) | (20 * 4)));
+        list.push(cmd(0x0000_0000, 0x0400_0400));
+        // Trailing dead register writes after last draw before SYNC_FULL:
+        list.push(cmd(0x3a00_0000, 0xdead_beef));
+        list.push(cmd(0x3800_0000, 0xcafe_babe));
+        list.push(cmd(0x2900_0000, 0));
+
+        let bytes = words_to_be_bytes(&list);
+        let mut ref_rdp = RdpState::new();
+        let mut ref_ram = init_ram.clone();
+        ref_rdp.run_list_slice(&mut ref_ram, &bytes).unwrap();
+
+        // Check both GPU-mode readback replay AND 2-worker parallel execution.
+        let mut host_rdp = RdpState::new();
+        let mut host_ram = init_ram.clone();
+        let dirty = crate::pages::DirtyPages::new(RAM_SIZE / 4096);
+        let mut queue = RdpHostQueue::new();
+        queue.enabled = true;
+        queue.gpu_mode = true;
+        let mut pending = [0u64; 21];
+        let mut pending_len = 0u8;
+        let (mut out, mut step) = queue
+            .stream_bytes(&mut host_rdp, &mut host_ram, &bytes, &mut pending, &mut pending_len, false, 0)
+            .unwrap();
+        // Verify dead reg writes were actually elided from `queue.cmds` before sync:
+        assert!(queue.active);
+        let mut raw_reg_ops = Vec::new();
+        let mut idx = 0usize;
+        while idx < queue.cmds.len() {
+            let hdr = queue.cmds[idx];
+            match hdr >> 62 {
+                PKT_INIT_STATE => {
+                    idx += 1 + INIT_REG_WORDS + if (hdr & 1) != 0 { TMEM_PACKED_WORDS } else { 0 };
+                }
+                PKT_TMEM_PATCH => {
+                    let count = (hdr & 0xfff) as usize;
+                    idx += 2 + count.div_ceil(4);
+                }
+                PKT_FB_TO_TMEM => idx += FB_TO_TMEM_WORDS,
+                _ => {
+                    let op = ((hdr >> 56) & 0x3f) as u8;
+                    if matches!(op, 0x2a..=0x2f | 0x32 | 0x35 | 0x37..=0x3c | 0x3e) {
+                        raw_reg_ops.push(op);
+                    }
+                    idx += command_words(op).unwrap();
+                }
+            }
+        }
+        // Fill (reverted), SetTileSize (superseded by LoadTile), trailing Prim/Fog (no draw after)
+        // must all be elided; only SetTile, SetOtherModes (1x), SetEnv (1x), SetCombine (1x) remain!
+        assert!(!raw_reg_ops.contains(&0x37), "reverted SetFillColor should be elided");
+        assert!(!raw_reg_ops.contains(&0x32), "superseded SetTileSize should be elided");
+        assert!(!raw_reg_ops.contains(&0x3a), "trailing SetPrimColor should be elided");
+        assert!(!raw_reg_ops.contains(&0x38), "trailing SetFogColor should be elided");
+        assert_eq!(raw_reg_ops.iter().filter(|&&o| o == 0x2f).count(), 1);
+        assert_eq!(raw_reg_ops.iter().filter(|&&o| o == 0x3b).count(), 1);
+
+        let mut sync_full = out.sync_full;
+        while step != QueueStep::Done {
+            queue.cancel_on_host_with_dirty(&mut host_rdp, &mut host_ram, &dirty).unwrap();
+            let res = queue
+                .drain_pending(&mut host_rdp, &mut host_ram, &mut pending, &mut pending_len)
+                .unwrap();
+            out = res.0;
+            step = res.1;
+            sync_full |= out.sync_full;
+        }
+        assert!(sync_full);
+        assert_eq!(host_rdp, ref_rdp);
+        assert_eq!(host_ram, ref_ram);
+
+        // Also test 2-worker parallel execution on the exact same list.
+        let mut w_rdp = RdpState::new();
+        let mut w_ram = init_ram;
+        let mut wq = RdpHostQueue::new();
+        wq.enabled = true;
+        let mut workers = vec![RdpWorker::new(RAM_SIZE, 2, 0), RdpWorker::new(RAM_SIZE, 2, 1)];
+        let mut w_pending = [0u64; 21];
+        let mut w_plen = 0u8;
+        let (_, mut wstep) = wq
+            .stream_bytes(&mut w_rdp, &mut w_ram, &bytes, &mut w_pending, &mut w_plen, false, 0)
+            .unwrap();
+        while wstep != QueueStep::Done {
+            wq.test_sync_with_workers(&mut w_rdp, &mut w_ram, &mut workers);
+            let (_, s) = wq
+                .drain_pending(&mut w_rdp, &mut w_ram, &mut w_pending, &mut w_plen)
+                .unwrap();
+            wstep = s;
+        }
+        if wq.active {
+            wq.test_sync_with_workers(&mut w_rdp, &mut w_ram, &mut workers);
+        }
+        assert_eq!(w_rdp, ref_rdp);
+        assert_eq!(w_ram, ref_ram);
     }
 }
