@@ -20,9 +20,10 @@
 //!   idle-loop detection, KUSEG TLB validity (`tlb_mask: u64`), dirty-page
 //!   tracking, self-modifying code invalidation, and `RDP_GUARD` barriers.
 
-use crate::fpu::{Fpu, FCSR_C};
+use crate::fpu::{Fpu, FCSR_C, FCSR_WRITABLE};
 use crate::idle;
 use crate::pages::decode_vr4300;
+use core::cell::Cell;
 use std::collections::{HashMap, HashSet};
 
 /// Maximum distinct 4 KiB virtual pages referenced by one compiled module (`<= 64` so
@@ -110,8 +111,21 @@ pub const SAFE_MAP_PAGES: usize = 2048;
 /// Profiling hash table size (distinct sampled PCs).
 const PROF_PC_TABLE_SIZE: usize = 4096;
 
-/// Number of frames to uniformly sample PCs before compiling a hot-loop module.
+/// Number of frames to uniformly sample PCs before compiling the initial hot-loop module.
 const PROFILE_FRAMES: u32 = 6;
+/// Single-frame profiling window used for deterministic boot-escape re-profiling
+/// (extends automatically if the frame is quiet and collects fewer than 200 samples).
+const REPROFILE_FRAMES: u32 = 1;
+/// Maximum deterministic boot-escape re-profile attempts per session (bounds profiling
+/// overhead so late gameplay is never throttled by repeated unsuccessful re-profiles).
+const MAX_REPROFILE_ATTEMPTS: u32 = 1;
+/// Initial cooldown in frames between dead-module phase-change re-profiles.
+const INIT_REPROFILE_COOLDOWN: u32 = 24;
+/// Maximum backed-off cooldown in frames when re-profiling finds no better module.
+const MAX_REPROFILE_COOLDOWN: u32 = 180;
+/// Dead-module miss threshold over a 24-frame window (when active module has gone cold
+/// after a boot/overlay transition).
+const DEAD_REPROFILE_MISSES: u32 = 4_000;
 
 /// Shared context struct passed to compiled Wasm functions via linear memory.
 /// Never serialized into snapshots or checkpoints.
@@ -218,6 +232,51 @@ fn compute_page_word_masks(page_count: usize, blocks: &[HotBlock]) -> Vec<[u64; 
     masks
 }
 
+/// Merge surviving unmodified blocks from `prev` into `plan` (up to `MAX_JIT_BLOCKS` /
+/// `MAX_JIT_PAGES`) so intermittent hot loops (e.g. decompression/audio) are preserved
+/// across phase transitions.
+fn merge_surviving_plan(plan: &mut PendingPlan, prev: &PendingPlan) {
+    if plan.blocks.len() >= MAX_JIT_BLOCKS {
+        return;
+    }
+    let mut added = false;
+    for blk in &prev.blocks {
+        if plan.blocks.len() >= MAX_JIT_BLOCKS {
+            break;
+        }
+        if plan.blocks.iter().any(|b| b.start_vpc == blk.start_vpc) {
+            continue;
+        }
+        let pm = prev.pages[blk.page_idx];
+        let dst_pi = match plan.pages.iter().position(|p| p.vpage == pm.vpage) {
+            Some(pi) => {
+                if plan.pages[pi].ppage != pm.ppage {
+                    continue;
+                }
+                pi
+            }
+            None => {
+                if plan.pages.len() >= MAX_JIT_PAGES {
+                    continue;
+                }
+                let pi = plan.pages.len();
+                plan.pages.push(pm);
+                pi
+            }
+        };
+        let mut nb = blk.clone();
+        nb.page_idx = dst_pi;
+        plan.blocks.push(nb);
+        added = true;
+    }
+    if added {
+        shell_sort_by(&mut plan.blocks, |a, b| a.start_vpc < b.start_vpc);
+        plan.blocks.dedup_by_key(|b| b.start_vpc);
+        plan.block_vpcs = plan.blocks.iter().map(|b| b.start_vpc).collect();
+        plan.page_word_masks = compute_page_word_masks(plan.pages.len(), &plan.blocks);
+    }
+}
+
 /// Transient VR4300 JIT profiler + active module state on `Machine`.
 /// Never serialized into snapshots or checkpoints.
 pub struct Vr4300Jit {
@@ -261,6 +320,18 @@ pub struct Vr4300Jit {
     pub buf: Vec<u8>,
     pub hits: u32,
     pub misses: u32,
+    /// Per-burst `lookup_vpc` miss counter accumulated deterministically between frames.
+    lookup_misses: Cell<u32>,
+    /// Rolling-window counters for deterministic phase-change re-profiling.
+    win_misses: u32,
+    win_hits_base: u32,
+    win_steps_base: u64,
+    attach_steps_base: u64,
+    frames_since_reprofile: u32,
+    reprofile_cooldown: u32,
+    reprofile_attempts: u32,
+    no_plan_cooldown: u32,
+    no_plan_wait: u32,
     pub recompiles: u32,
     pub jit_steps: u64,
     pub active_blocks: u32,
@@ -294,7 +365,7 @@ impl Vr4300Jit {
             jit_traps: Vec::new(),
             jit_check_epoch: 0,
             safe_store_map: Box::new([0u8; SAFE_MAP_PAGES]),
-            safe_map_key: (u32::MAX, usize::MAX, 0, 0, 0, 0, 0),
+            safe_map_key: (u32::MAX, usize::MAX, 0, usize::MAX, 0, usize::MAX, 0),
             rdp_page_mask: u64::MAX,
             rdp_mask_key: (usize::MAX, 0, 0, 0),
             tlb_mask: 0,
@@ -309,6 +380,16 @@ impl Vr4300Jit {
             buf: Vec::new(),
             hits: 0,
             misses: 0,
+            lookup_misses: Cell::new(0),
+            win_misses: 0,
+            win_hits_base: 0,
+            win_steps_base: 0,
+            attach_steps_base: 0,
+            frames_since_reprofile: 0,
+            reprofile_cooldown: INIT_REPROFILE_COOLDOWN,
+            reprofile_attempts: 0,
+            no_plan_cooldown: 0,
+            no_plan_wait: 0,
             recompiles: 0,
             jit_steps: 0,
             active_blocks: 0,
@@ -329,17 +410,27 @@ impl Vr4300Jit {
         self.tlb_mask = 0;
         self.tlb_mask_gen = 0;
         self.safe_store_map.fill(0);
-        self.safe_map_key = (u32::MAX, usize::MAX, 0, 0, 0, 0, 0);
+        self.safe_map_key = (u32::MAX, usize::MAX, 0, usize::MAX, 0, usize::MAX, 0);
         self.rdp_page_mask = u64::MAX;
         self.rdp_mask_key = (usize::MAX, 0, 0, 0);
         self.hits = 0;
         self.misses = 0;
+        self.lookup_misses.set(0);
+        self.win_misses = 0;
+        self.win_hits_base = 0;
+        self.win_steps_base = self.jit_steps;
+        self.attach_steps_base = self.jit_steps;
+        self.frames_since_reprofile = 0;
         self.active_blocks = 0;
         dirty.clear_jit_watched();
     }
 
     pub(crate) fn invalidate(&mut self, dirty: &crate::pages::DirtyPages) {
         self.last_plan = None;
+        self.no_plan_wait = 0;
+        self.no_plan_cooldown = 0;
+        self.reprofile_cooldown = INIT_REPROFILE_COOLDOWN;
+        self.reprofile_attempts = 0;
         self.detach_active(dirty);
         self.reset_profiler();
     }
@@ -361,6 +452,8 @@ impl Vr4300Jit {
     #[cfg(target_arch = "wasm32")]
     pub(crate) fn disable_for_session(&mut self, dirty: &crate::pages::DirtyPages) {
         self.last_plan = None;
+        self.no_plan_wait = 0;
+        self.no_plan_cooldown = 0;
         self.detach_active(dirty);
         self.collecting = false;
     }
@@ -427,14 +520,18 @@ impl Vr4300Jit {
         self.lut.data_tlb_cache.fill(0xFFFF_FFFFu64);
         self.lut.data_tlb_count = 0;
         self.safe_store_map.fill(0);
-        self.safe_map_key = (u32::MAX, usize::MAX, 0, 0, 0, 0, 0);
+        self.safe_map_key = (u32::MAX, usize::MAX, 0, usize::MAX, 0, usize::MAX, 0);
         self.rdp_page_mask = u64::MAX;
         self.rdp_mask_key = (usize::MAX, 0, 0, 0);
     }
 
     pub fn reset_profiler(&mut self) {
+        self.reset_profiler_with(PROFILE_FRAMES);
+    }
+
+    fn reset_profiler_with(&mut self, frames: u32) {
         self.collecting = true;
-        self.prof_frames_left = PROFILE_FRAMES;
+        self.prof_frames_left = frames;
         self.prof_total = 0;
         self.prof_tick = 0;
         for s in self.prof_slots.iter_mut() {
@@ -444,7 +541,10 @@ impl Vr4300Jit {
         }
     }
 
-    /// Ensure `safe_store_map` is synchronized with `dirty.safe_store_gen()` and `rdp_guard`.
+    /// Ensure `safe_store_map` is synchronized with `dirty.safe_store_gen()`, `rdp_guard`,
+    /// and the active AI DMA buffer. Quantizes hazard bounds to 4 KiB page ranges and clears
+    /// only newly overlapping hazard pages when `safe_gen` is unchanged, avoiding full-map
+    /// wipes as AI DMA advances by 4 bytes per audio sample.
     #[inline]
     pub fn sync_safe_store_map(
         &mut self,
@@ -456,11 +556,43 @@ impl Vr4300Jit {
         ai_lo: usize,
         ai_len: usize,
     ) {
-        let key = (safe_gen, c_lo, c_len, z_lo, z_len, ai_lo, ai_len);
-        if key != self.safe_map_key {
-            self.safe_store_map.fill(0);
-            self.safe_map_key = key;
+        let page_range = |lo: usize, len: usize| -> (usize, usize) {
+            if len == 0 {
+                (usize::MAX, 0)
+            } else {
+                let p0 = lo >> 12;
+                let p1 = ((lo + len - 1) >> 12).min(SAFE_MAP_PAGES - 1);
+                if p0 <= p1 { (p0, p1) } else { (usize::MAX, 0) }
+            }
+        };
+        let (c0, c1) = page_range(c_lo, c_len);
+        let (z0, z1) = page_range(z_lo, z_len);
+        let (a0, a1) = if ai_len == 0 {
+            (usize::MAX, 0)
+        } else {
+            let lo = ai_lo & !7;
+            let hi = (ai_lo + ai_len + 7) & !7;
+            let p0 = lo >> 12;
+            let p1 = ((hi - 1) >> 12).min(SAFE_MAP_PAGES - 1);
+            if p0 <= p1 { (p0, p1) } else { (usize::MAX, 0) }
+        };
+        let key = (safe_gen, c0, c1, z0, z1, a0, a1);
+        if key == self.safe_map_key {
+            return;
         }
+        if safe_gen != self.safe_map_key.0 {
+            self.safe_store_map.fill(0);
+        } else {
+            // `safe_gen` is unchanged, so every `1` entry already satisfies
+            // `!code_clean && !jit_watched && dirty`; only clear pages overlapping
+            // the newly active RDP/AI hazard ranges.
+            for (p0, p1) in [(c0, c1), (z0, z1), (a0, a1)] {
+                if p0 <= p1 {
+                    self.safe_store_map[p0..=p1].fill(0);
+                }
+            }
+        }
+        self.safe_map_key = key;
     }
 
     /// Uniformly sample PC `(vpc, ppage)` across all `PROFILE_FRAMES`.
@@ -492,15 +624,19 @@ impl Vr4300Jit {
     pub fn lookup_vpc(&self, vpc: u64) -> Option<u32> {
         let lo = vpc as u32;
         if (lo & 3) != 0 || lo as i32 as i64 as u64 != vpc {
+            self.lookup_misses.set(self.lookup_misses.get().saturating_add(1));
             return None;
         }
         let slot = (((lo >> 2) ^ (lo >> 13)) as usize) & LUT_MASK;
         let entry = self.lut.lut[slot];
         if (entry as u32) == lo {
-            Some(((entry >> 32) as u32) & 0x7FFF_FFFF)
-        } else {
-            None
+            let hi = (entry >> 32) as u32;
+            if (hi & 0x4000_0000) != 0 {
+                return Some(hi & 0x3FFF_FFFF);
+            }
         }
+        self.lookup_misses.set(self.lookup_misses.get().saturating_add(1));
+        None
     }
 
     /// Fast O(1) check whether `vpc` is a compiled hot loop header (bit 63 set in LUT entry).
@@ -543,6 +679,11 @@ impl Vr4300Jit {
         if rdp_guard_now {
             self.rdp_guard_seen = true;
         }
+        let new_misses = self.lookup_misses.replace(0);
+        if new_misses != 0 {
+            self.misses = self.misses.saturating_add(new_misses);
+            self.win_misses = self.win_misses.saturating_add(new_misses);
+        }
         // Re-offer preserved plan immediately after a restore-driven invalidation if live RAM
         // and execution mode still match its hash; otherwise fall back to normal profiling.
         if self.fn_idx == 0 && self.pending_hash == 0 {
@@ -560,18 +701,54 @@ impl Vr4300Jit {
                 self.reset_profiler();
                 return true;
             }
+            if !self.collecting && self.no_plan_wait > 0 {
+                self.no_plan_wait -= 1;
+                if self.no_plan_wait == 0 {
+                    self.reset_profiler_with(REPROFILE_FRAMES);
+                    return true;
+                }
+                return false;
+            }
         }
+        // Deterministic boot-escape phase-change detection: if the initial compiled module
+        // has never done substantial work (`jit_steps < 50_000`) and goes completely cold
+        // (`win_hits == 0` with >= `DEAD_REPROFILE_MISSES` misses over a full cooldown window
+        // after boot), re-profile deterministically to capture post-boot gameplay loops
+        // without evicting proven profitable modules.
         if !self.collecting
             && self.pending_hash == 0
             && self.fn_idx != 0
-            && self.recompiles < 10
-            && self.misses >= 12_000
-            && self.misses > self.hits.saturating_mul(3)
+            && self.jit_steps < 50_000
         {
-            self.hits = 0;
-            self.misses = 0;
-            self.reset_profiler();
-            return self.collecting;
+            self.frames_since_reprofile = self.frames_since_reprofile.saturating_add(1);
+            if self.reprofile_attempts < MAX_REPROFILE_ATTEMPTS {
+                // Skip the first 48 frames after `rec=1` (intro/logo fade-in) before
+                // opening the 24-frame dead-module measurement window.
+                let wait = if self.recompiles == 1 && self.reprofile_cooldown == INIT_REPROFILE_COOLDOWN {
+                    48
+                } else {
+                    self.reprofile_cooldown
+                };
+                if self.frames_since_reprofile >= wait {
+                    let win_hits = self.hits.saturating_sub(self.win_hits_base);
+                    let is_grace_end = self.recompiles == 1
+                        && self.reprofile_cooldown == INIT_REPROFILE_COOLDOWN;
+                    let is_dead = !is_grace_end
+                        && win_hits == 0
+                        && self.win_misses >= DEAD_REPROFILE_MISSES;
+                    self.win_misses = 0;
+                    self.win_hits_base = self.hits;
+                    self.win_steps_base = self.jit_steps;
+                    self.frames_since_reprofile = 0;
+                    if is_grace_end {
+                        self.reprofile_cooldown = INIT_REPROFILE_COOLDOWN + 1;
+                    } else if is_dead {
+                        self.reprofile_attempts = self.reprofile_attempts.saturating_add(1);
+                        self.reset_profiler_with(REPROFILE_FRAMES);
+                        return self.collecting;
+                    }
+                }
+            }
         }
         if !self.collecting {
             return false;
@@ -587,19 +764,73 @@ impl Vr4300Jit {
             return true;
         }
         self.collecting = false;
-        let Some(plan) = select_hot_blocks(
+        let Some(mut plan) = select_hot_blocks(
             ram,
             &self.prof_slots[..],
             fpu_fr,
             self.rdp_guard_seen,
         ) else {
+            if self.fn_idx != 0 {
+                self.reprofile_cooldown =
+                    self.reprofile_cooldown.saturating_mul(2).min(MAX_REPROFILE_COOLDOWN);
+                self.win_misses = 0;
+                self.win_hits_base = self.hits;
+                self.win_steps_base = self.jit_steps;
+                self.frames_since_reprofile = 0;
+            } else {
+                self.no_plan_cooldown =
+                    self.no_plan_cooldown.saturating_mul(2).clamp(12, 60);
+                self.no_plan_wait = self.no_plan_cooldown;
+            }
             return false;
         };
+        // If the active module's instruction words are still unchanged in live RAM and it
+        // wasn't a low-trip-count dud, preserve its compiled loops alongside the newly
+        // discovered phase loops (so intermittent decompression/audio/render loops are never lost).
+        let cur_steps = self.jit_steps.saturating_sub(self.attach_steps_base);
+        let cur_worth_keeping = self.hits < 64 || cur_steps >= u64::from(self.hits) * 128;
+        if self.fn_idx != 0 && cur_worth_keeping {
+            if let Some((ref cur, cur_hash)) = self.last_plan {
+                if cur.fpu_fr == plan.fpu_fr
+                    && cur.oob_mask == plan.oob_mask
+                    && hash_plan(ram, cur) == cur_hash
+                {
+                    merge_surviving_plan(&mut plan, cur);
+                }
+            }
+        }
         let hash = hash_plan(ram, &plan);
-        if hash == self.active_hash && self.fn_idx != 0 {
-            self.hits = 0;
-            self.misses = 0;
-            return false;
+        if self.fn_idx != 0 {
+            let same_or_similar = hash == self.active_hash
+                || self.last_plan.as_ref().is_some_and(|(cur, _)| {
+                    let mut shared = 0usize;
+                    let mut i = 0usize;
+                    let mut j = 0usize;
+                    let a = &cur.block_vpcs;
+                    let b = &plan.block_vpcs;
+                    while i < a.len() && j < b.len() {
+                        if a[i] == b[j] {
+                            shared += 1;
+                            i += 1;
+                            j += 1;
+                        } else if a[i] < b[j] {
+                            i += 1;
+                        } else {
+                            j += 1;
+                        }
+                    }
+                    let denom = a.len().max(b.len()).max(1);
+                    shared * 10 >= denom * 7
+                });
+            if same_or_similar {
+                self.reprofile_cooldown =
+                    self.reprofile_cooldown.saturating_mul(2).min(MAX_REPROFILE_COOLDOWN);
+                self.win_misses = 0;
+                self.win_hits_base = self.hits;
+                self.win_steps_base = self.jit_steps;
+                self.frames_since_reprofile = 0;
+                return false;
+            }
         }
         self.pending_plan = Some(plan);
         self.pending_hash = hash;
@@ -685,14 +916,30 @@ impl Vr4300Jit {
         self.active_has_rdp_guard = plan.has_rdp_guard;
         self.active_hash = saved_hash;
         self.pending_hash = 0;
+        self.collecting = false;
         self.fn_idx = table_idx;
         self.jit_check_epoch = dirty.jit_epoch();
         self.safe_store_map.fill(0);
-        self.safe_map_key = (u32::MAX, usize::MAX, 0, 0, 0, 0, 0);
+        self.safe_map_key = (u32::MAX, usize::MAX, 0, usize::MAX, 0, usize::MAX, 0);
         self.rdp_mask_key = (usize::MAX, 0, 0, 0);
         self.tlb_mask_gen = 0;
         self.hits = 0;
         self.misses = 0;
+        self.lookup_misses.set(0);
+        self.win_misses = 0;
+        self.win_hits_base = 0;
+        self.win_steps_base = self.jit_steps;
+        self.attach_steps_base = self.jit_steps;
+        self.frames_since_reprofile = 0;
+        self.reprofile_cooldown = if self.recompiles == 0 {
+            INIT_REPROFILE_COOLDOWN
+        } else {
+            self.reprofile_cooldown
+                .saturating_add(INIT_REPROFILE_COOLDOWN)
+                .min(MAX_REPROFILE_COOLDOWN)
+        };
+        self.no_plan_wait = 0;
+        self.no_plan_cooldown = 0;
         self.recompiles = self.recompiles.saturating_add(1);
         true
     }
@@ -840,8 +1087,8 @@ fn is_branch_tag(tag: u8) -> bool {
 }
 
 #[inline]
-fn is_supported_body_tag(tag: u8) -> bool {
-    matches!(tag, 0..=61 | 76..=80)
+fn is_supported_body_insn(ins: DecodedInsn) -> bool {
+    matches!(ins.tag, 0..=61 | 76..=80)
 }
 
 #[inline]
@@ -921,6 +1168,9 @@ struct HotBlock {
     end_vpc: u64,
     body: Vec<DecodedInsn>,
     term: BlockTerm,
+    /// True for blocks belonging to hot loops (eligible for direct Rust->Wasm `lookup_vpc`
+    /// entry); false for indirect-only `hot_extra` callees (reachable via in-Wasm `JALR`/`JR`).
+    direct_entry: bool,
 }
 
 impl HotBlock {
@@ -982,7 +1232,7 @@ fn discover_all_blocks(ram: &[u8], pages: &[JitPageMeta]) -> Vec<HotBlock> {
                         }
                     }
                 }
-            } else if !is_supported_body_tag(ins.tag) && i + 1 < 1024 {
+            } else if !is_supported_body_insn(ins) && i + 1 < 1024 {
                 leaders[pi][i + 1] = true;
                 let mut k = i + 1;
                 while k < 1024 && insns[k].tag == 0 {
@@ -1008,7 +1258,7 @@ fn discover_all_blocks(ram: &[u8], pages: &[JitPageMeta]) -> Vec<HotBlock> {
                 if start == 1023 {
                     continue;
                 }
-            } else if !is_supported_body_tag(first.tag) {
+            } else if !is_supported_body_insn(first) {
                 continue;
             }
 
@@ -1041,7 +1291,7 @@ fn discover_all_blocks(ram: &[u8], pages: &[JitPageMeta]) -> Vec<HotBlock> {
                         };
                     }
                     let delay = insns[cur + 1];
-                    if is_branch_tag(delay.tag) || !is_supported_body_tag(delay.tag) {
+                    if is_branch_tag(delay.tag) || !is_supported_body_insn(delay) {
                         break BlockTerm::Bail {
                             exit_vpc: p.vpage.wrapping_add((cur as u64) * 4),
                         };
@@ -1052,7 +1302,7 @@ fn discover_all_blocks(ram: &[u8], pages: &[JitPageMeta]) -> Vec<HotBlock> {
                         delay,
                     };
                 }
-                if !is_supported_body_tag(ins.tag) {
+                if !is_supported_body_insn(ins) {
                     break BlockTerm::Bail {
                         exit_vpc: p.vpage.wrapping_add((cur as u64) * 4),
                     };
@@ -1077,6 +1327,7 @@ fn discover_all_blocks(ram: &[u8], pages: &[JitPageMeta]) -> Vec<HotBlock> {
                 end_vpc,
                 body,
                 term,
+                direct_entry: true,
             });
         }
     }
@@ -1166,12 +1417,12 @@ fn select_hot_blocks(
     // Never select blocks ending in `BlockTerm::Bail` (unsupported opcodes).
     // Allow static `JAL` inside hot loops (pulling clean intra-function callee blocks into the
     // module) AND allow `JALR` / `JR` indirect calls & jump tables (resolved in-Wasm via `L_LUT`,
-    // pulling hot profiled indirect callees into the same module so calls + returns stay in `run()`).
+    // pulling hot profiled callees into the same module so calls + returns stay in `run()`).
     let mut vpc_to_idx: HashMap<u64, usize> = HashMap::with_capacity(all_blocks.len() * 2);
     for (i, b) in all_blocks.iter().enumerate() {
         vpc_to_idx.insert(b.start_vpc, i);
     }
-    let collect_clean_callee = |entry_vpc: u64| -> Option<Vec<usize>> {
+    let collect_clean_callee = |entry_vpc: u64, max_blks: usize| -> Option<Vec<usize>> {
         let &first_idx = vpc_to_idx.get(&entry_vpc)?;
         let mut visited: Vec<usize> = Vec::with_capacity(16);
         let mut seen: HashSet<usize> = HashSet::with_capacity(24);
@@ -1180,7 +1431,7 @@ fn select_hot_blocks(
         while let Some(ci) = stack.pop() {
             let cb = &all_blocks[ci];
             visited.push(ci);
-            if visited.len() > 24 {
+            if visited.len() > max_blks {
                 return None;
             }
             match cb.term {
@@ -1224,25 +1475,34 @@ fn select_hot_blocks(
     let total_weight: u64 = blk_weights.iter().copied().sum();
     let min_loop_w = (total_weight / 100).max(16); // >= 1% of sampled execution!
     // Select complete, closed, clean, high-weight inner loops (`<= 2 KiB`, `<= 48` blocks)
-    // plus any small clean `JAL` callees they invoke.
+    // plus any clean `JAL` callees (`<= 24` blocks) they invoke.
     let mut loop_spans: Vec<(u64, u64, u64, Vec<usize>)> = Vec::new();
     for b in &all_blocks {
         if let BlockTerm::Branch { br_vpc, br, .. } = b.term {
             if let Some(dst) = static_branch_target(br_vpc, br) {
                 if dst <= br_vpc && br_vpc - dst <= 2048 {
                     let vp0 = dst & !0xFFF;
-                    let vp1 = br_vpc & !0xFFF;
+                    let vp1 = (br_vpc + 4) & !0xFFF;
                     let mut span_w = 0u64;
                     let mut span_cnt = 0usize;
                     let mut clean = true;
                     let mut callee_blks: Vec<usize> = Vec::new();
-                    let mut pages_ok = page_blks.contains_key(&vp0);
-                    if vp1 != vp0 {
-                        pages_ok &= page_blks.contains_key(&vp1);
+                    let mut pages_ok = true;
+                    let mut vp_cur = vp0;
+                    loop {
+                        if !page_blks.contains_key(&vp_cur) {
+                            pages_ok = false;
+                            break;
+                        }
+                        if vp_cur == vp1 {
+                            break;
+                        }
+                        vp_cur = vp_cur.wrapping_add(4096);
                     }
                     if pages_ok {
-                        for vp in [vp0, vp1] {
-                            if let Some(list) = page_blks.get(&vp) {
+                        let mut vp_cur = vp0;
+                        loop {
+                            if let Some(list) = page_blks.get(&vp_cur) {
                                 for &idx in list {
                                     let sv = all_blocks[idx].start_vpc;
                                     if sv >= dst && sv <= br_vpc + 4 {
@@ -1252,7 +1512,9 @@ fn select_hot_blocks(
                                                 if b2.tag == 64 {
                                                     if let Some(tgt) = static_branch_target(bv, b2) {
                                                         if tgt < dst || tgt > br_vpc + 4 {
-                                                            if let Some(cb) = collect_clean_callee(tgt) {
+                                                            if let Some(cb) =
+                                                                collect_clean_callee(tgt, 24)
+                                                            {
                                                                 callee_blks.extend(cb);
                                                             } else {
                                                                 clean = false;
@@ -1270,9 +1532,10 @@ fn select_hot_blocks(
                                     }
                                 }
                             }
-                            if vp1 == vp0 {
+                            if vp_cur == vp1 {
                                 break;
                             }
+                            vp_cur = vp_cur.wrapping_add(4096);
                         }
                         if clean && span_w >= min_loop_w && span_cnt > 0 && span_cnt <= 48 {
                             shell_sort_by(&mut callee_blks, |a, b| a < b);
@@ -1301,18 +1564,24 @@ fn select_hot_blocks(
         let vp0 = dst & !0xFFF;
         let vp1 = end_v & !0xFFF;
         let mut to_add = Vec::new();
-        for vp in [vp0, vp1] {
-            if let Some(list) = page_blks.get(&vp) {
+        let mut vp_cur = vp0;
+        loop {
+            if let Some(list) = page_blks.get(&vp_cur) {
                 for &idx in list {
                     let sv = all_blocks[idx].start_vpc;
-                    if sv >= dst && sv <= end_v && !chosen_set.contains(&idx) {
+                    if sv >= dst
+                        && sv <= end_v
+                        && !matches!(all_blocks[idx].term, BlockTerm::Bail { .. })
+                        && !chosen_set.contains(&idx)
+                    {
                         to_add.push(idx);
                     }
                 }
             }
-            if vp1 == vp0 {
+            if vp_cur == vp1 {
                 break;
             }
+            vp_cur = vp_cur.wrapping_add(4096);
         }
         for &ci in callee_blks {
             if !chosen_set.contains(&ci) && !to_add.contains(&ci) {
@@ -1326,6 +1595,7 @@ fn select_hot_blocks(
             }
         }
     }
+
     if chosen_list.is_empty() {
         return None;
     }
@@ -1333,6 +1603,9 @@ fn select_hot_blocks(
     // If any selected loop uses `JALR` (tag 67) or non-`$ra` `JR` (tag 65, jump table),
     // pull in hot sampled clean indirect callees / switch targets from `cand_pages` so
     // `emit_jump_dynamic` stays inside `run()` instead of exiting to the interpreter.
+    // Avoid adding uncalled non-loop functions into `L_LUT`, which would cause short
+    // non-loop burst entries that exit immediately on `JR $ra`.
+    let direct_count = chosen_list.len();
     let has_indirect = chosen_list.iter().any(|&bi| {
         matches!(
             all_blocks[bi].term,
@@ -1340,7 +1613,7 @@ fn select_hot_blocks(
         )
     });
     if has_indirect && chosen_list.len() < MAX_JIT_BLOCKS {
-        let min_callee_w = (total_weight / 500).max(16);
+        let min_callee_w = (total_weight / 200).max(32);
         let mut hot_extra: Vec<(u64, usize)> = all_blocks
             .iter()
             .enumerate()
@@ -1364,14 +1637,14 @@ fn select_hot_blocks(
             if chosen_set.contains(&idx) {
                 continue;
             }
-            if let Some(cb) = collect_clean_callee(all_blocks[idx].start_vpc) {
+            if let Some(cb) = collect_clean_callee(all_blocks[idx].start_vpc, 24) {
                 let mut to_add = Vec::new();
                 for ci in cb {
                     if !chosen_set.contains(&ci) && !to_add.contains(&ci) {
                         to_add.push(ci);
                     }
                 }
-                if chosen_list.len() + to_add.len() <= MAX_JIT_BLOCKS {
+                if !to_add.is_empty() && chosen_list.len() + to_add.len() <= MAX_JIT_BLOCKS {
                     for ci in to_add {
                         chosen_set.insert(ci);
                         chosen_list.push(ci);
@@ -1393,9 +1666,11 @@ fn select_hot_blocks(
 
     let mut blocks: Vec<HotBlock> = chosen_list
         .into_iter()
-        .map(|bi| {
+        .enumerate()
+        .map(|(pos, bi)| {
             let mut b = all_blocks[bi].clone();
             b.page_idx = old_to_new[b.page_idx];
+            b.direct_entry = pos < direct_count;
             b
         })
         .collect();
@@ -1435,15 +1710,16 @@ fn build_selected_blocks(ram: &[u8], plan: &PendingPlan) -> (Vec<HotBlock>, Hash
     let mut vpc_to_target = HashMap::with_capacity(selected.len() * 2);
     for (bid, b) in selected.iter().enumerate() {
         let min_steps = (b.max_steps().min(255)) as u32;
-        let packed = (min_steps << 16) | ((b.page_idx as u32) << 10) | (bid as u32);
+        let direct_bit = if b.direct_entry { 0x4000_0000 } else { 0 };
+        let packed = direct_bit | (min_steps << 16) | ((b.page_idx as u32) << 10) | (bid as u32);
         vpc_to_target.insert(b.start_vpc, packed);
     }
-    // Mark compiled loop headers (backward branch <= 4 KiB) as trap entry points (`0x8000_0000` -> `tag = 82`).
+    // Mark compiled loop headers (backward branch <= 8 KiB) as trap entry points (`0x8000_0000` -> `tag = 82`).
     let mut entry_targets = Vec::new();
     for b in &selected {
         if let BlockTerm::Branch { br_vpc, br, .. } = b.term {
             if let Some(dst) = static_branch_target(br_vpc, br) {
-                if dst <= br_vpc && br_vpc - dst <= 4096 {
+                if dst <= br_vpc && br_vpc - dst <= 8192 {
                     entry_targets.push(dst);
                 }
             }
@@ -1626,7 +1902,7 @@ const FN_FPU_ADD_S: u32 = 7; // (ctx, fpu, word, fs_off, ft_off, fd_off, xor_y) 
 const FN_FPU_CMP_S: u32 = 8; // (ctx, fpu, word, fs_off, ft_off, cond) -> i32
 const FN_FPU_DIV_S: u32 = 9; // (ctx, fpu, word, fs_off, ft_off, fd_off) -> i32
 const FN_FPU_CVT_S_W: u32 = 10; // (ctx, fpu, word, fs_off, fd_off) -> i32
-const FN_FPU_TRUNC_W_S: u32 = 11; // (ctx, fpu, word, fs_off, fd_off) -> i32
+const FN_FPU_TO_W_S: u32 = 11; // (ctx, fpu, word, fs_off, fd_off, rm_arg) -> i32
 const FN_FPU_MUL_D: u32 = 12; // (ctx, fpu, word, fs_off, ft_off, fd_off) -> i32
 const FN_FPU_ADD_D: u32 = 13; // (ctx, fpu, word, fs_off, ft_off, fd_off, is_sub) -> i32
 const FN_FPU_CMP_D: u32 = 14; // (ctx, fpu, word, fs_off, ft_off, cond) -> i32
@@ -1635,9 +1911,11 @@ const FN_FPU_CVT_S_D: u32 = 16; // (ctx, fpu, word, fs_off, fd_off) -> i32
 const FN_FPU_CVT_D_S: u32 = 17; // (ctx, fpu, word, fs_off, fd_off) -> i32
 const FN_FPU_CVT_D_W: u32 = 18; // (ctx, fpu, word, fs_off, fd_off) -> i32
 const FN_FPU_TRUNC_W_D: u32 = 19; // (ctx, fpu, word, fs_off, fd_off) -> i32
-const FN_TLB_RESOLVE: u32 = 20; // (lut, va64, align_mask, is_write) -> i32 (phys or -1)
-const FN_RUN: u32 = 21; // exported "run" trampoline
-const FN_CHUNK_BASE: u32 = 22; // chunk functions 22..22+num_chunks
+const FN_FPU_SQRT_S: u32 = 20; // (ctx, fpu, word, fs_off, fd_off) -> i32
+const FN_TLB_RESOLVE: u32 = 21; // (lut, va64, align_mask, is_write) -> i32 (inline L1 fast path)
+const FN_TLB_SLOW: u32 = 22; // (lut, va32, vpn, slot_addr, is_write) -> i32 (cold L2 walker)
+const FN_RUN: u32 = 23; // exported "run" trampoline
+const FN_CHUNK_BASE: u32 = 24; // chunk functions 24..24+num_chunks
 
 // Mutable i32 Wasm globals for zero-overhead cross-chunk handoff:
 const G_BLK: u32 = 0;
@@ -1684,6 +1962,7 @@ struct WasmBuf {
     b: Vec<u8>,
     fpu_fr: bool,
     has_rdp_guard: bool,
+    any_kuseg_page: bool,
     oob_mask: u64,
     pin_regs: Vec<u8>,
     pin_written: Vec<bool>,
@@ -1713,6 +1992,7 @@ impl WasmBuf {
         cap: usize,
         fpu_fr: bool,
         has_rdp_guard: bool,
+        any_kuseg_page: bool,
         oob_mask: u64,
         pin: PinPlan,
         chunk_start: usize,
@@ -1723,6 +2003,7 @@ impl WasmBuf {
             b: Vec::with_capacity(cap),
             fpu_fr,
             has_rdp_guard,
+            any_kuseg_page,
             oob_mask,
             pin_regs: pin.regs,
             pin_written: pin.written,
@@ -1739,6 +2020,7 @@ impl WasmBuf {
             b: Vec::with_capacity(cap),
             fpu_fr: true,
             has_rdp_guard: false,
+            any_kuseg_page: false,
             oob_mask: 0,
             pin_regs: Vec::new(),
             pin_written: Vec::new(),
@@ -3141,6 +3423,17 @@ impl WasmBuf {
                     self.if_();
                     side_exit.emit(self, 6);
                     self.end();
+                } else if fmt == 16 && funct == 4 && ft == 0 {
+                    // SQRT.S in-module pure-integer helper!
+                    self.local_get(L_CTX);
+                    self.local_get(L_FPU);
+                    self.i32_const(imm as i32);
+                    self.i32_const(self.fpr32_off(fs) as i32);
+                    self.i32_const(self.fpr32_off(fd) as i32);
+                    self.call(FN_FPU_SQRT_S);
+                    self.if_();
+                    side_exit.emit(self, 6);
+                    self.end();
                 } else if fmt == 20 && funct == 32 && ft == 0 {
                     // CVT.S.W in-module pure-integer helper!
                     self.local_get(L_CTX);
@@ -3152,14 +3445,16 @@ impl WasmBuf {
                     self.if_();
                     side_exit.emit(self, 6);
                     self.end();
-                } else if fmt == 16 && funct == 13 && ft == 0 {
-                    // TRUNC.W.S in-module pure-integer helper!
+                } else if fmt == 16 && matches!(funct, 12..=15 | 36) && ft == 0 {
+                    // ROUND/TRUNC/CEIL/FLOOR/CVT.W.S in-module pure-integer helper!
+                    let rm_arg = if funct == 36 { 4 } else { (funct & 3) as i32 };
                     self.local_get(L_CTX);
                     self.local_get(L_FPU);
                     self.i32_const(imm as i32);
                     self.i32_const(self.fpr32_off(fs) as i32);
                     self.i32_const(self.fpr32_off(fd) as i32);
-                    self.call(FN_FPU_TRUNC_W_S);
+                    self.i32_const(rm_arg);
+                    self.call(FN_FPU_TO_W_S);
                     self.if_();
                     side_exit.emit(self, 6);
                     self.end();
@@ -3319,7 +3614,7 @@ impl WasmBuf {
                     self.end();
                 }
             }
-            32 if matches!(b, 0 | 1 | 2 | 4 | 5) => match b {
+            32 if matches!(b, 0 | 1 | 2 | 4 | 5 | 6) => match b {
                 0 => {
                     if a != 0 {
                         self.local_get(L_FPU);
@@ -3360,6 +3655,35 @@ impl WasmBuf {
                     self.local_get(L_FPU);
                     self.get_gpr(a);
                     self.i64_store(3, self.fpr64_off(c));
+                }
+                6 => {
+                    // CTC1: only FCR31 (FCSR) is writable; traps iff written Cause enables an FPE.
+                    if c == 31 {
+                        self.get_gpr(a);
+                        self.op(0xA7);
+                        self.i32_const(FCSR_WRITABLE as i32);
+                        self.op(0x71);
+                        self.local_tee(L_T0);
+                        // cause = (new_fcsr >> 12) & 0x3F; enables = (new_fcsr >> 7) & 0x1F
+                        self.i32_const(12);
+                        self.op(0x76);
+                        self.i32_const(0x3F);
+                        self.op(0x71);
+                        self.local_get(L_T0);
+                        self.i32_const(7);
+                        self.op(0x76);
+                        self.i32_const(0x1F);
+                        self.op(0x71);
+                        self.i32_const(0x20); // EXC_UNIMPLEMENTED
+                        self.op(0x72);
+                        self.op(0x71); // cause & (enables | EXC_UNIMPLEMENTED)
+                        self.if_();
+                        side_exit.emit(self, 6);
+                        self.end();
+                        self.local_get(L_FPU);
+                        self.local_get(L_T0);
+                        self.i32_store(2, Fpu::OFF_FCSR);
+                    }
                 }
                 _ => unreachable!(),
             },
@@ -3594,25 +3918,23 @@ impl WasmBuf {
         self.local_get(L_T0);
         self.i32_const(3);
         self.op(0x71);
-        self.i32_const(0);
-        self.op(0x47);
         self.op(0x72);
         self.if_();
         self.emit_exit_dyn_pc(prev_pc, 0, 2);
         self.end();
 
+        // Fused LUT byte offset: (((lo >> 2) ^ (lo >> 13)) & LUT_MASK) << 3
+        // == ((lo << 1) ^ (lo >> 10)) & (LUT_MASK << 3) because `lo & 3 == 0` above.
         self.local_get(L_LUT);
         self.local_get(L_T0);
-        self.i32_const(2);
-        self.op(0x76);
+        self.i32_const(1);
+        self.op(0x74);
         self.local_get(L_T0);
-        self.i32_const(13);
+        self.i32_const(10);
         self.op(0x76);
         self.op(0x73);
-        self.i32_const(LUT_MASK as i32);
+        self.i32_const((LUT_MASK << 3) as i32);
         self.op(0x71);
-        self.i32_const(3);
-        self.op(0x74);
         self.op(0x6A);
         self.i64_load(3, 0);
         self.local_tee(L_X0);
@@ -3627,22 +3949,23 @@ impl WasmBuf {
         self.i64_const(32);
         self.op(0x88);
         self.op(0xA7);
-        self.local_tee(L_T1);
-        self.i32_const(10);
-        self.op(0x76);
-        self.i32_const(63);
-        self.op(0x71);
-        self.op(0xAD);
-        self.local_set(L_X1);
-        self.local_get(L_TLB);
-        self.local_get(L_X1);
-        self.op(0x88);
-        self.i64_const(1);
-        self.op(0x83);
-        self.op(0x50);
-        self.if_();
-        self.emit_exit_dyn_pc(prev_pc, 0, 3);
-        self.end();
+        self.local_set(L_T1);
+        if self.any_kuseg_page || self.has_rdp_guard {
+            self.local_get(L_TLB);
+            self.local_get(L_T1);
+            self.i32_const(10);
+            self.op(0x76);
+            self.i32_const(63);
+            self.op(0x71);
+            self.op(0xAD);
+            self.op(0x88);
+            self.i64_const(1);
+            self.op(0x83);
+            self.op(0x50);
+            self.if_();
+            self.emit_exit_dyn_pc(prev_pc, 0, 3);
+            self.end();
+        }
 
         self.i32_const(prev_pc as i32);
         self.local_set(L_PREV_PC32);
@@ -4809,6 +5132,37 @@ fn emit_fn_fpu_div_s() -> Vec<u8> {
     w.op(0x0F);
     w.end();
     w.end();
+    w.else_();
+    // 0 / normal exact zero fast path
+    w.local_get(X);
+    w.i32_const(0x7FFF_FFFF);
+    w.op(0x71);
+    w.op(0x45);
+    w.local_get(EY);
+    w.i32_const(1);
+    w.op(0x6B);
+    w.i32_const(254);
+    w.op(0x49);
+    w.op(0x71);
+    w.if_();
+    w.local_get(1);
+    w.local_get(1);
+    w.i32_load(2, Fpu::OFF_FCSR);
+    w.i32_const(!(0x3F << 12));
+    w.op(0x71);
+    w.i32_store(2, Fpu::OFF_FCSR);
+    w.local_get(1);
+    w.local_get(5);
+    w.op(0x6A);
+    w.local_get(X);
+    w.local_get(Y);
+    w.op(0x73);
+    w.i32_const(0x8000_0000u32 as i32);
+    w.op(0x71);
+    w.i32_store(2, 0);
+    w.i32_const(0);
+    w.op(0x0F);
+    w.end();
     w.end();
 
     w.local_get(0);
@@ -4818,18 +5172,23 @@ fn emit_fn_fpu_div_s() -> Vec<u8> {
     w.b
 }
 
-/// Pure-integer `CVT.S.W` fast path for exact 24-bit integers + zero (ZERO host FP per `LLP 0001#d1`,
-/// 100% bit-exact with `fpu.rs:457-476`).
+/// Pure-integer `CVT.S.W` fast path (ZERO host FP per `LLP 0001#d1`, full 32-bit `i32`
+/// range, 100% bit-exact with `fpu.rs:455-486`).
 /// Params: `(0: ctx, 1: fpu, 2: word, 3: fs_off, 4: fd_off) -> i32`.
 fn emit_fn_fpu_cvt_s_w() -> Vec<u8> {
-    let mut w = WasmBuf::new_helper(144);
-    // Extra i32 locals: V=5, MAG=6, WIDTH=7
+    let mut w = WasmBuf::new_helper(256);
+    // Extra i32 locals: V=5, MAG=6, WIDTH=7, SH=8, KEPT=9, REM=10, FCSR=11, UP=12
     const V: u32 = 5;
     const MAG: u32 = 6;
     const WIDTH: u32 = 7;
+    const SH: u32 = 8;
+    const KEPT: u32 = 9;
+    const REM: u32 = 10;
+    const FCSR: u32 = 11;
+    const UP: u32 = 12;
 
     w.uleb(1);
-    w.uleb(3);
+    w.uleb(8);
     w.op(0x7F);
 
     w.local_get(1);
@@ -4854,7 +5213,7 @@ fn emit_fn_fpu_cvt_s_w() -> Vec<u8> {
     w.op(0x0F);
     w.end();
 
-    // mag = if v <s 0 { 0 - v } else { v }
+    // mag = if v <s 0 { 0 - v } else { v } (works for i32::MIN too: 0 - 0x80000000 = 0x80000000)
     w.i32_const(0);
     w.local_get(V);
     w.op(0x6B);
@@ -4864,9 +5223,6 @@ fn emit_fn_fpu_cvt_s_w() -> Vec<u8> {
     w.op(0x48); // lt_s
     w.op(0x1B); // select
     w.local_tee(MAG);
-    w.i32_const(1 << 24);
-    w.op(0x49); // mag <u (1 << 24)
-    w.if_();
     // width = 32 - clz(mag)
     w.i32_const(32);
     w.local_get(MAG);
@@ -4874,6 +5230,9 @@ fn emit_fn_fpu_cvt_s_w() -> Vec<u8> {
     w.op(0x6B);
     w.local_set(WIDTH);
 
+    w.i32_const(1 << 24);
+    w.op(0x49); // mag <u (1 << 24)
+    w.if_();
     w.local_get(1);
     w.local_get(1);
     w.i32_load(2, Fpu::OFF_FCSR);
@@ -4908,6 +5267,121 @@ fn emit_fn_fpu_cvt_s_w() -> Vec<u8> {
     w.op(0x0F);
     w.end();
 
+    // mag >= (1 << 24): shift = width - 24 (1..=8)
+    w.local_get(WIDTH);
+    w.i32_const(24);
+    w.op(0x6B);
+    w.local_set(SH);
+    w.local_get(MAG);
+    w.local_get(SH);
+    w.op(0x76); // mag >>u sh
+    w.local_set(KEPT);
+    // rem = mag & ((1 << sh) - 1)
+    w.i32_const(1);
+    w.local_get(SH);
+    w.op(0x74);
+    w.i32_const(1);
+    w.op(0x6B);
+    w.local_get(MAG);
+    w.op(0x71);
+    w.local_set(REM);
+
+    w.local_get(1);
+    w.i32_load(2, Fpu::OFF_FCSR);
+    w.local_set(FCSR);
+
+    // if !((fcsr & 0x80) != 0 && rem != 0)
+    w.local_get(FCSR);
+    w.i32_const(0x80);
+    w.op(0x71);
+    w.i32_const(0);
+    w.op(0x47);
+    w.local_get(REM);
+    w.i32_const(0);
+    w.op(0x47);
+    w.op(0x71);
+    w.op(0x45);
+    w.if_();
+    // rm -> UP (temp)
+    w.local_get(FCSR);
+    w.i32_const(3);
+    w.op(0x71);
+    w.local_tee(UP);
+    w.op(0x45); // rm == 0 (RN)
+    w.if_();
+    // (rem + (kept & 1)) >u (1 << (sh - 1))
+    w.local_get(REM);
+    w.local_get(KEPT);
+    w.i32_const(1);
+    w.op(0x71);
+    w.op(0x6A);
+    w.i32_const(1);
+    w.local_get(SH);
+    w.i32_const(1);
+    w.op(0x6B);
+    w.op(0x74);
+    w.op(0x4B); // gt_u
+    w.local_set(UP);
+    w.else_();
+    // (rem != 0) & (((rm == 2) & (v >=s 0)) | ((rm == 3) & (v <s 0)))
+    w.local_get(REM);
+    w.i32_const(0);
+    w.op(0x47);
+    w.local_get(UP);
+    w.i32_const(2);
+    w.op(0x46);
+    w.local_get(V);
+    w.i32_const(0);
+    w.op(0x4E); // ge_s
+    w.op(0x71);
+    w.local_get(UP);
+    w.i32_const(3);
+    w.op(0x46);
+    w.local_get(V);
+    w.i32_const(0);
+    w.op(0x48); // lt_s
+    w.op(0x71);
+    w.op(0x72);
+    w.op(0x71);
+    w.local_set(UP);
+    w.end();
+
+    w.local_get(1);
+    w.local_get(FCSR);
+    w.i32_const(!(0x3F << 12));
+    w.op(0x71);
+    w.local_get(REM);
+    w.i32_const(0);
+    w.op(0x47);
+    w.i32_const(0x1004);
+    w.op(0x6C);
+    w.op(0x72);
+    w.i32_store(2, Fpu::OFF_FCSR);
+
+    // bits = (v & 0x8000_0000) | (((125 + width) << 23) + kept + up)
+    // (Note: when kept + up == 1 << 24, the addition carries +1 into exponent automatically.)
+    w.local_get(1);
+    w.local_get(4);
+    w.op(0x6A);
+    w.local_get(V);
+    w.i32_const(0x8000_0000u32 as i32);
+    w.op(0x71);
+    w.i32_const(125);
+    w.local_get(WIDTH);
+    w.op(0x6A);
+    w.i32_const(23);
+    w.op(0x74);
+    w.local_get(KEPT);
+    w.op(0x6A);
+    w.local_get(UP);
+    w.op(0x6A);
+    w.op(0x72);
+    w.i32_store(2, 0);
+
+    w.i32_const(0);
+    w.op(0x0F);
+    w.end();
+
     w.local_get(0);
     w.local_get(2);
     w.call(FN_IMP_FPU);
@@ -4915,22 +5389,25 @@ fn emit_fn_fpu_cvt_s_w() -> Vec<u8> {
     w.b
 }
 
-/// Pure-integer `TRUNC.W.S` fast path (ZERO host FP per `LLP 0001#d1`,
-/// 100% bit-exact with `fpu.rs:413-436`).
-/// Params: `(0: ctx, 1: fpu, 2: word, 3: fs_off, 4: fd_off) -> i32`.
-fn emit_fn_fpu_trunc_w_s() -> Vec<u8> {
-    let mut w = WasmBuf::new_helper(224);
-    // Extra i32 locals: X=5, EX=6, VAL=7, INEXACT=8, M=9, E=10, FCSR=11
-    const X: u32 = 5;
-    const EX: u32 = 6;
-    const VAL: u32 = 7;
-    const INEXACT: u32 = 8;
-    const M: u32 = 9;
-    const E: u32 = 10;
-    const FCSR: u32 = 11;
+/// Pure-integer `ROUND.W.S`/`TRUNC.W.S`/`CEIL.W.S`/`FLOOR.W.S`/`CVT.W.S` fast path
+/// (ZERO host FP per `LLP 0001#d1`, 100% bit-exact with `fpu.rs`).
+/// Params: `(0: ctx, 1: fpu, 2: word, 3: fs_off, 4: fd_off, 5: rm_arg) -> i32`.
+/// `rm_arg`: 0=RN, 1=RZ, 2=RP, 3=RM, 4=use `fcsr & 3`.
+fn emit_fn_fpu_to_w_s() -> Vec<u8> {
+    let mut w = WasmBuf::new_helper(320);
+    // Extra i32 locals: X=6, EX=7, VAL=8, INEXACT=9, M=10, E=11, FCSR=12, RM=13, REM=14
+    const X: u32 = 6;
+    const EX: u32 = 7;
+    const VAL: u32 = 8;
+    const INEXACT: u32 = 9;
+    const M: u32 = 10;
+    const E: u32 = 11;
+    const FCSR: u32 = 12;
+    const RM: u32 = 13;
+    const REM: u32 = 14;
 
     w.uleb(1);
-    w.uleb(7);
+    w.uleb(9);
     w.op(0x7F);
 
     w.local_get(1);
@@ -4957,7 +5434,7 @@ fn emit_fn_fpu_trunc_w_s() -> Vec<u8> {
     w.op(0x0F);
     w.end();
 
-    // ex = (x >> 23) & 0xFF; fast iff (ex - 1) <u 157 (i.e. 1 <= ex <= 157)
+    // ex = (x >> 23) & 0xFF; fast iff 1 <= ex <= 157 (result magnitude strictly < 2^31 always)
     w.local_get(X);
     w.i32_const(23);
     w.op(0x76);
@@ -4970,14 +5447,68 @@ fn emit_fn_fpu_trunc_w_s() -> Vec<u8> {
     w.op(0x49);
     w.if_();
 
+    w.local_get(1);
+    w.i32_load(2, Fpu::OFF_FCSR);
+    w.local_set(FCSR);
+
+    // rm = if rm_arg == 4 { fcsr & 3 } else { rm_arg }
+    w.local_get(FCSR);
+    w.i32_const(3);
+    w.op(0x71);
+    w.local_get(5);
+    w.local_get(5);
+    w.i32_const(4);
+    w.op(0x46);
+    w.op(0x1B);
+    w.local_set(RM);
+
     w.local_get(EX);
     w.i32_const(127);
-    w.op(0x49); // ex <u 127
+    w.op(0x49); // ex <u 127 (0 < |x| < 1)
+    w.if_();
+    w.i32_const(1);
+    w.local_set(INEXACT);
+    w.local_get(RM);
+    w.i32_const(1);
+    w.op(0x46); // RZ
     w.if_();
     w.i32_const(0);
     w.local_set(VAL);
-    w.i32_const(1);
-    w.local_set(INEXACT);
+    w.else_();
+    w.local_get(RM);
+    w.op(0x45); // RN
+    w.if_();
+    // ex == 126 && (x & 0x7F_FFFF) != 0 (strictly > 0.5; exact 0.5 rounds to even 0)
+    w.local_get(EX);
+    w.i32_const(126);
+    w.op(0x46);
+    w.local_get(X);
+    w.i32_const(0x7F_FFFF);
+    w.op(0x71);
+    w.i32_const(0);
+    w.op(0x47);
+    w.op(0x71);
+    w.local_set(VAL);
+    w.else_();
+    // RP (2): !neg; RM (3): neg
+    w.local_get(RM);
+    w.i32_const(2);
+    w.op(0x46);
+    w.local_get(X);
+    w.i32_const(0);
+    w.op(0x4E); // >=s 0 (!neg)
+    w.op(0x71);
+    w.local_get(RM);
+    w.i32_const(3);
+    w.op(0x46);
+    w.local_get(X);
+    w.i32_const(0);
+    w.op(0x48); // <s 0 (neg)
+    w.op(0x71);
+    w.op(0x72);
+    w.local_set(VAL);
+    w.end();
+    w.end();
     w.else_();
     // m = (x & 0x7F_FFFF) | 0x80_0000
     w.local_get(X);
@@ -5001,16 +5532,16 @@ fn emit_fn_fpu_trunc_w_s() -> Vec<u8> {
     w.i32_const(0);
     w.local_set(INEXACT);
     w.else_();
-    // sh = 0 - e -> overwrite E
+    // sh = 0 - e (1..=23) -> E
     w.i32_const(0);
     w.local_get(E);
     w.op(0x6B);
     w.local_set(E);
     w.local_get(M);
     w.local_get(E);
-    w.op(0x76); // m >>u sh
+    w.op(0x76); // kept = m >>u sh
     w.local_set(VAL);
-    // inexact = (m & ((1 << sh) - 1)) != 0
+    // rem = m & ((1 << sh) - 1)
     w.local_get(M);
     w.i32_const(1);
     w.local_get(E);
@@ -5018,10 +5549,52 @@ fn emit_fn_fpu_trunc_w_s() -> Vec<u8> {
     w.i32_const(1);
     w.op(0x6B);
     w.op(0x71);
+    w.local_tee(REM);
     w.i32_const(0);
     w.op(0x47);
-    w.local_set(INEXACT);
+    w.local_tee(INEXACT);
+    w.if_();
+    w.local_get(RM);
+    w.op(0x45); // RN
+    w.if_();
+    w.local_get(VAL);
+    w.local_get(REM);
+    w.local_get(VAL);
+    w.i32_const(1);
+    w.op(0x71);
+    w.op(0x6A);
+    w.i32_const(1);
+    w.local_get(E);
+    w.i32_const(1);
+    w.op(0x6B);
+    w.op(0x74);
+    w.op(0x4B); // (rem + (kept & 1)) >u (1 << (sh - 1))
+    w.op(0x6A);
+    w.local_set(VAL);
+    w.else_();
+    w.local_get(VAL);
+    w.local_get(RM);
+    w.i32_const(2);
+    w.op(0x46);
+    w.local_get(X);
+    w.i32_const(0);
+    w.op(0x4E);
+    w.op(0x71);
+    w.local_get(RM);
+    w.i32_const(3);
+    w.op(0x46);
+    w.local_get(X);
+    w.i32_const(0);
+    w.op(0x48);
+    w.op(0x71);
+    w.op(0x72);
+    w.op(0x6A);
+    w.local_set(VAL);
     w.end();
+    w.end();
+    w.end();
+    w.end();
+
     // if x <s 0: val = 0 - val
     w.i32_const(0);
     w.local_get(VAL);
@@ -5032,11 +5605,7 @@ fn emit_fn_fpu_trunc_w_s() -> Vec<u8> {
     w.op(0x48); // lt_s
     w.op(0x1B);
     w.local_set(VAL);
-    w.end();
 
-    w.local_get(1);
-    w.i32_load(2, Fpu::OFF_FCSR);
-    w.local_set(FCSR);
     // if !((fcsr & 0x80) != 0 && inexact != 0)
     w.local_get(FCSR);
     w.i32_const(0x80);
@@ -5073,12 +5642,211 @@ fn emit_fn_fpu_trunc_w_s() -> Vec<u8> {
     w.b
 }
 
+/// Pure-integer single-precision `SQRT.S` fast path (ZERO host FP per `LLP 0001#d1`,
+/// 100% bit-exact with `fpu.rs::sqrt_s_fast` using 5 exact integer Newton steps).
+/// Params: `(0: ctx, 1: fpu, 2: word, 3: fs_off, 4: fd_off) -> i32`.
+fn emit_fn_fpu_sqrt_s() -> Vec<u8> {
+    let mut w = WasmBuf::new_helper(288);
+    // Extra locals: 7 i32 (5..=11) + 2 i64 (12..=13)
+    const X: u32 = 5;
+    const EX: u32 = 6;
+    const E: u32 = 7;
+    const GUARD: u32 = 8;
+    const INX: u32 = 9;
+    const FCSR: u32 = 10;
+    const UP: u32 = 11;
+    const N: u32 = 12;
+    const R: u32 = 13;
+
+    w.uleb(2);
+    w.uleb(7);
+    w.op(0x7F);
+    w.uleb(2);
+    w.op(0x7E);
+
+    w.local_get(1);
+    w.local_get(3);
+    w.op(0x6A);
+    w.i32_load(2, 0);
+    w.local_tee(X);
+    w.i32_const(0x7FFF_FFFF);
+    w.op(0x71);
+    w.op(0x45); // ±0
+    w.if_();
+    w.local_get(1);
+    w.local_get(1);
+    w.i32_load(2, Fpu::OFF_FCSR);
+    w.i32_const(!(0x3F << 12));
+    w.op(0x71);
+    w.i32_store(2, Fpu::OFF_FCSR);
+    w.local_get(1);
+    w.local_get(4);
+    w.op(0x6A);
+    w.local_get(X); // preserves -0.0
+    w.i32_store(2, 0);
+    w.i32_const(0);
+    w.op(0x0F);
+    w.end();
+
+    // Positive normal: (x >=s 0) && ((ex - 1) <u 254)
+    w.local_get(X);
+    w.i32_const(23);
+    w.op(0x76);
+    w.i32_const(0xFF);
+    w.op(0x71);
+    w.local_tee(EX);
+    w.i32_const(1);
+    w.op(0x6B);
+    w.i32_const(254);
+    w.op(0x49);
+    w.local_get(X);
+    w.i32_const(0);
+    w.op(0x4E); // >=s 0
+    w.op(0x71);
+    w.if_();
+
+    // e = ex - 127
+    w.local_get(EX);
+    w.i32_const(127);
+    w.op(0x6B);
+    w.local_set(E);
+
+    // n = u64((x & 0x7F_FFFF) | 0x80_0000) << (25 + (e & 1))
+    w.local_get(X);
+    w.i32_const(0x7F_FFFF);
+    w.op(0x71);
+    w.i32_const(0x80_0000);
+    w.op(0x72);
+    w.op(0xAD);
+    w.i32_const(25);
+    w.local_get(E);
+    w.i32_const(1);
+    w.op(0x71);
+    w.op(0x6A);
+    w.op(0xAD);
+    w.op(0x86);
+    w.local_set(N);
+
+    // Exact integer isqrt(n) for n in [2^48, 2^50) via 5 Newton steps from r = 1 << 25
+    w.i64_const(1i64 << 25);
+    w.local_set(R);
+    for _ in 0..5 {
+        w.local_get(R);
+        w.local_get(N);
+        w.local_get(R);
+        w.op(0x80); // i64.div_u
+        w.op(0x7C);
+        w.i64_const(1);
+        w.op(0x88);
+        w.local_set(R);
+    }
+    w.local_get(R);
+    w.local_get(R);
+    w.op(0x7E);
+    w.local_get(N);
+    w.op(0x56); // r * r >u n
+    w.if_();
+    w.local_get(R);
+    w.i64_const(1);
+    w.op(0x7D);
+    w.local_set(R);
+    w.end();
+
+    // guard = (r as i32) & 1; inexact = guard | ((n - r*r) != 0)
+    w.local_get(R);
+    w.op(0xA7);
+    w.i32_const(1);
+    w.op(0x71);
+    w.local_tee(GUARD);
+    w.local_get(N);
+    w.local_get(R);
+    w.local_get(R);
+    w.op(0x7E);
+    w.op(0x52); // n != r*r
+    w.op(0x72);
+    w.local_set(INX);
+
+    w.local_get(1);
+    w.i32_load(2, Fpu::OFF_FCSR);
+    w.local_set(FCSR);
+
+    // if !((fcsr & 0x80) != 0 && inx != 0)
+    w.local_get(FCSR);
+    w.i32_const(0x80);
+    w.op(0x71);
+    w.i32_const(0);
+    w.op(0x47);
+    w.local_get(INX);
+    w.op(0x71);
+    w.op(0x45);
+    w.if_();
+    // rm -> UP (temp): 0 => guard, 2 => inx, else 0
+    w.local_get(FCSR);
+    w.i32_const(3);
+    w.op(0x71);
+    w.local_tee(UP);
+    w.op(0x45); // rm == 0
+    w.if_();
+    w.local_get(GUARD);
+    w.local_set(UP);
+    w.else_();
+    w.local_get(INX);
+    w.i32_const(0);
+    w.local_get(UP);
+    w.i32_const(2);
+    w.op(0x46);
+    w.op(0x1B);
+    w.local_set(UP);
+    w.end();
+
+    w.local_get(1);
+    w.local_get(FCSR);
+    w.i32_const(!(0x3F << 12));
+    w.op(0x71);
+    w.local_get(INX);
+    w.i32_const(0x1004);
+    w.op(0x6C);
+    w.op(0x72);
+    w.i32_store(2, Fpu::OFF_FCSR);
+
+    // bits = (((e >>s 1) + 126) << 23) + ((r as i32) >>u 1) + up
+    w.local_get(1);
+    w.local_get(4);
+    w.op(0x6A);
+    w.local_get(E);
+    w.i32_const(1);
+    w.op(0x75); // i32.shr_s
+    w.i32_const(126);
+    w.op(0x6A);
+    w.i32_const(23);
+    w.op(0x74);
+    w.local_get(R);
+    w.op(0xA7);
+    w.i32_const(1);
+    w.op(0x76);
+    w.op(0x6A);
+    w.local_get(UP);
+    w.op(0x6A);
+    w.i32_store(2, 0);
+
+    w.i32_const(0);
+    w.op(0x0F);
+    w.end();
+    w.end();
+
+    w.local_get(0);
+    w.local_get(2);
+    w.call(FN_IMP_FPU);
+    w.op(0x0B);
+    w.b
+}
+
 /// Pure-integer double-precision `MUL.D` fast path (ZERO host FP per `LLP 0001#d1`,
 /// 100% bit-exact with `fpu.rs::mul_d_fast` + exact-zero fast path).
 /// Params: `(0: ctx, 1: fpu, 2: word, 3: fs_off, 4: ft_off, 5: fd_off) -> i32`.
 fn emit_fn_fpu_mul_d() -> Vec<u8> {
     let mut w = WasmBuf::new_helper(512);
-    // Extra locals: 7 i32 (6..=12) + 12 i64 (13..=24)
+    // Extra locals: 7 i32 (6..=12) + 14 i64 (13..=26)
     const EX: u32 = 6;
     const EY: u32 = 7;
     const TOP106: u32 = 8;
@@ -5088,8 +5856,8 @@ fn emit_fn_fpu_mul_d() -> Vec<u8> {
     const UP: u32 = 12;
     const X: u32 = 13;
     const Y: u32 = 14;
-    const MA: u32 = 15;
-    const MB: u32 = 16;
+    const A_LO: u32 = 15;
+    const B_LO: u32 = 16;
     const P0: u32 = 17;
     const P1: u32 = 18;
     const P2: u32 = 19;
@@ -5098,11 +5866,13 @@ fn emit_fn_fpu_mul_d() -> Vec<u8> {
     const PHI: u32 = 22;
     const K: u32 = 23;
     const SIGN: u32 = 24;
+    const A_HI: u32 = 25;
+    const B_HI: u32 = 26;
 
     w.uleb(2);
     w.uleb(7);
     w.op(0x7F);
-    w.uleb(12);
+    w.uleb(14);
     w.op(0x7E);
 
     // x = fpu64[fs_off], y = fpu64[ft_off]
@@ -5144,49 +5914,46 @@ fn emit_fn_fpu_mul_d() -> Vec<u8> {
     w.op(0x71);
     w.if_();
 
-    // ma = (x & 0xF_FFFF_FFFF_FFFF) | (1 << 52)
+    // Split ma, mb directly into 32-bit low / 21-bit high halves (saves 4 redundant masks/shifts)
     w.local_get(X);
-    w.i64_const(0xF_FFFF_FFFF_FFFFi64);
+    w.i64_const(0xFFFF_FFFFi64);
     w.op(0x83);
-    w.i64_const(1i64 << 52);
+    w.local_set(A_LO);
+    w.local_get(X);
+    w.i64_const(32);
+    w.op(0x88);
+    w.i64_const(0xF_FFFFi64);
+    w.op(0x83);
+    w.i64_const(1i64 << 20);
     w.op(0x84);
-    w.local_set(MA);
+    w.local_set(A_HI);
 
     w.local_get(Y);
-    w.i64_const(0xF_FFFF_FFFF_FFFFi64);
+    w.i64_const(0xFFFF_FFFFi64);
     w.op(0x83);
-    w.i64_const(1i64 << 52);
+    w.local_set(B_LO);
+    w.local_get(Y);
+    w.i64_const(32);
+    w.op(0x88);
+    w.i64_const(0xF_FFFFi64);
+    w.op(0x83);
+    w.i64_const(1i64 << 20);
     w.op(0x84);
-    w.local_set(MB);
+    w.local_set(B_HI);
 
-    // 2x2 32-bit partial products -> (PHI, PLO)
-    // p0 = (ma & 0xFFFFFFFF) * (mb & 0xFFFFFFFF)
-    w.local_get(MA);
-    w.i64_const(0xFFFF_FFFFi64);
-    w.op(0x83);
-    w.local_get(MB);
-    w.i64_const(0xFFFF_FFFFi64);
-    w.op(0x83);
+    // 2x2 partial products -> (PHI, PLO)
+    w.local_get(A_LO);
+    w.local_get(B_LO);
     w.op(0x7E);
     w.local_set(P0);
 
-    // p1 = (ma & 0xFFFFFFFF) * (mb >> 32)
-    w.local_get(MA);
-    w.i64_const(0xFFFF_FFFFi64);
-    w.op(0x83);
-    w.local_get(MB);
-    w.i64_const(32);
-    w.op(0x88);
+    w.local_get(A_LO);
+    w.local_get(B_HI);
     w.op(0x7E);
     w.local_set(P1);
 
-    // p2 = (ma >> 32) * (mb & 0xFFFFFFFF)
-    w.local_get(MA);
-    w.i64_const(32);
-    w.op(0x88);
-    w.local_get(MB);
-    w.i64_const(0xFFFF_FFFFi64);
-    w.op(0x83);
+    w.local_get(A_HI);
+    w.local_get(B_LO);
     w.op(0x7E);
     w.local_set(P2);
 
@@ -5214,13 +5981,9 @@ fn emit_fn_fpu_mul_d() -> Vec<u8> {
     w.op(0x84);
     w.local_set(PLO);
 
-    // prod_hi = ((ma >> 32) * (mb >> 32)) + (p1 >> 32) + (p2 >> 32) + (mid >> 32)
-    w.local_get(MA);
-    w.i64_const(32);
-    w.op(0x88);
-    w.local_get(MB);
-    w.i64_const(32);
-    w.op(0x88);
+    // prod_hi = (a_hi * b_hi) + (p1 >> 32) + (p2 >> 32) + (mid >> 32)
+    w.local_get(A_HI);
+    w.local_get(B_HI);
     w.op(0x7E);
     w.local_get(P1);
     w.i64_const(32);
@@ -5902,41 +6665,36 @@ fn emit_fn_fpu_cmp_d() -> Vec<u8> {
     w.uleb(4);
     w.op(0x7E);
 
+    // Reuse `ax = x & 0x7FFF_FFFF_FFFF_FFFF` for both finite check (`<u 0x7FF0..0`) and `ox`.
     w.local_get(1);
     w.local_get(3);
     w.op(0x6A);
     w.i64_load(3, 0);
     w.local_tee(X);
-    w.i64_const(52);
-    w.op(0x88);
-    w.op(0xA7);
-    w.i32_const(0x7FF);
-    w.op(0x71);
-    w.i32_const(0x7FF);
-    w.op(0x47);
+    w.i64_const(0x7FFF_FFFF_FFFF_FFFFi64);
+    w.op(0x83);
+    w.local_tee(OX);
+    w.i64_const(0x7FF0_0000_0000_0000i64);
+    w.op(0x54); // lt_u (exp != 0x7FF)
 
     w.local_get(1);
     w.local_get(4);
     w.op(0x6A);
     w.i64_load(3, 0);
     w.local_tee(Y);
-    w.i64_const(52);
-    w.op(0x88);
-    w.op(0xA7);
-    w.i32_const(0x7FF);
-    w.op(0x71);
-    w.i32_const(0x7FF);
-    w.op(0x47);
+    w.i64_const(0x7FFF_FFFF_FFFF_FFFFi64);
+    w.op(0x83);
+    w.local_tee(OY);
+    w.i64_const(0x7FF0_0000_0000_0000i64);
+    w.op(0x54); // lt_u
     w.op(0x71);
     w.if_();
 
-    // ox = if x <s 0 { -(x & 0x7FFF_FFFF_FFFF_FFFF) } else { x }
+    // ox = if x <s 0 { -ox } else { ox }
     w.i64_const(0);
-    w.local_get(X);
-    w.i64_const(0x7FFF_FFFF_FFFF_FFFFi64);
-    w.op(0x83);
+    w.local_get(OX);
     w.op(0x7D);
-    w.local_get(X);
+    w.local_get(OX);
     w.local_get(X);
     w.i64_const(0);
     w.op(0x53); // lt_s
@@ -5944,11 +6702,9 @@ fn emit_fn_fpu_cmp_d() -> Vec<u8> {
     w.local_set(OX);
 
     w.i64_const(0);
-    w.local_get(Y);
-    w.i64_const(0x7FFF_FFFF_FFFF_FFFFi64);
-    w.op(0x83);
+    w.local_get(OY);
     w.op(0x7D);
-    w.local_get(Y);
+    w.local_get(OY);
     w.local_get(Y);
     w.i64_const(0);
     w.op(0x53);
@@ -6836,27 +7592,27 @@ fn emit_fn_fpu_trunc_w_d() -> Vec<u8> {
 /// L2 compact active-ASID canonical TLB table scan in `JitLutBlock`).
 /// Returns physical RDRAM offset (`>= 0`) or `-1` on miss/invalid/modified/OOB/unaligned.
 /// Params: `(0: lut_ptr, 1: va64, 2: align_mask, 3: is_write) -> i32`.
-fn emit_fn_tlb_resolve(oob_mask32: u32) -> Vec<u8> {
-    let mut w = WasmBuf::new_helper(384);
-    // Extra locals: 9 i32 (4..=12) + 1 i64 (13)
-    const CNT: u32 = 4;
-    const VA32: u32 = 5;
-    const VPN: u32 = 6;
-    const SLOT_ADDR: u32 = 7;
-    const HI: u32 = 8;
-    const PTR: u32 = 9;
-    const END_PTR: u32 = 10;
-    const OFF_MASK: u32 = 11;
-    const LO: u32 = 12;
-    const ENTRY: u32 = 13;
+/// Tiny loop-free L1 data-TLB probe (`FN_TLB_RESOLVE`) designed for V8 TurboFan inlining:
+/// constant-folds `align_mask` and `is_write` at every KUSEG load/store site and delegates
+/// only L1 misses to the cold L2 walker (`FN_TLB_SLOW`).
+/// Params: `(0: lut, 1: va64, 2: align_mask, 3: is_write) -> i32` (phys or -1).
+fn emit_fn_tlb_resolve() -> Vec<u8> {
+    let mut w = WasmBuf::new_helper(128);
+    // Extra locals: 4 i32 (4..=7) + 1 i64 (8)
+    const VA32: u32 = 4;
+    const VPN: u32 = 5;
+    const SLOT_ADDR: u32 = 6;
+    const HI: u32 = 7;
+    const ENTRY: u32 = 8;
 
     w.uleb(2);
-    w.uleb(9);
+    w.uleb(4);
     w.op(0x7F);
     w.uleb(1);
     w.op(0x7E);
 
-    // 1. Canonical 32-bit, alignment, and non-KSEG0/KSEG1 check
+    // 1. Canonical 32-bit and alignment check (KSEG0/KSEG1 VPNs are never cached in L1,
+    //    so defer the KSEG0/KSEG1 range check to `FN_TLB_SLOW`).
     w.local_get(1);
     w.op(0xA7);
     w.local_tee(VA32);
@@ -6865,34 +7621,29 @@ fn emit_fn_tlb_resolve(oob_mask32: u32) -> Vec<u8> {
     w.op(0x52); // sext32(va32) != va64
     w.local_get(VA32);
     w.local_get(2);
-    w.op(0x71);
-    w.i32_const(0);
-    w.op(0x47); // (va32 & align_mask) != 0
-    w.op(0x72);
-    w.local_get(VA32);
-    w.i32_const(0x8000_0000u32 as i32);
-    w.op(0x6B);
-    w.i32_const(0x4000_0000);
-    w.op(0x49); // (va32 - 0x8000_0000) <u 0x4000_0000 (KSEG0/KSEG1)
+    w.op(0x71); // va32 & align_mask
     w.op(0x72);
     w.if_();
     w.i32_const(-1);
     w.op(0x0F);
     w.end();
 
-    // 2. L1 512-slot direct-mapped 4 KiB cache probe (empty slots hold 0xFFFF_FFFF != 20-bit vpn)
+    // 2. L1 512-slot direct-mapped 4 KiB cache probe with fused byte-offset hash:
+    //    (((va32 >> 9) ^ (va32 >> 18)) & (DATA_TLB_CACHE_MASK << 3))
     w.local_get(VA32);
     w.i32_const(12);
     w.op(0x76);
-    w.local_tee(VPN);
-    w.local_get(VPN);
+    w.local_set(VPN);
+
+    w.local_get(VA32);
     w.i32_const(9);
     w.op(0x76);
+    w.local_get(VA32);
+    w.i32_const(18);
+    w.op(0x76);
     w.op(0x73);
-    w.i32_const(DATA_TLB_CACHE_MASK as i32);
+    w.i32_const((DATA_TLB_CACHE_MASK << 3) as i32);
     w.op(0x71);
-    w.i32_const(3);
-    w.op(0x74);
     w.local_get(0);
     w.op(0x6A);
     w.local_tee(SLOT_ADDR);
@@ -6927,7 +7678,45 @@ fn emit_fn_tlb_resolve(oob_mask32: u32) -> Vec<u8> {
     w.op(0x0F);
     w.end();
 
-    // 3. L2 scan: quick exit if no valid TLB entries exist
+    // 3. L1 miss -> cold L2 walker
+    w.local_get(0);
+    w.local_get(VA32);
+    w.local_get(VPN);
+    w.local_get(SLOT_ADDR);
+    w.local_get(3);
+    w.call(FN_TLB_SLOW);
+    w.op(0x0B);
+    w.b
+}
+
+/// Cold L2 data-TLB active-ASID entry walker + L1 cache fill (`FN_TLB_SLOW`).
+/// Params: `(0: lut, 1: va32, 2: vpn, 3: slot_addr, 4: is_write) -> i32` (phys or -1).
+fn emit_fn_tlb_slow(oob_mask32: u32) -> Vec<u8> {
+    let mut w = WasmBuf::new_helper(256);
+    // Extra locals: 6 i32 (5..=10)
+    const CNT: u32 = 5;
+    const HI: u32 = 6;
+    const PTR: u32 = 7;
+    const END_PTR: u32 = 8;
+    const OFF_MASK: u32 = 9;
+    const LO: u32 = 10;
+
+    w.uleb(1);
+    w.uleb(6);
+    w.op(0x7F);
+
+    // Reject KSEG0/KSEG1 on L1 miss (OOB KSEG0/KSEG1 MMIO must not consult TLB)
+    w.local_get(1);
+    w.i32_const(0x8000_0000u32 as i32);
+    w.op(0x6B);
+    w.i32_const(0x4000_0000);
+    w.op(0x49); // (va32 - 0x8000_0000) <u 0x4000_0000
+    w.if_();
+    w.i32_const(-1);
+    w.op(0x0F);
+    w.end();
+
+    // Quick exit if no valid TLB entries exist
     w.local_get(0);
     w.i32_load(2, JitLutBlock::OFF_DTLB_COUNT);
     w.local_tee(CNT);
@@ -6957,7 +7746,7 @@ fn emit_fn_tlb_resolve(oob_mask32: u32) -> Vec<u8> {
     w.end();
 
     // (va32 & cmp_mask) == cmp_key
-    w.local_get(VA32);
+    w.local_get(1);
     w.local_get(PTR);
     w.i32_load(2, 0);
     w.op(0x71);
@@ -6973,7 +7762,7 @@ fn emit_fn_tlb_resolve(oob_mask32: u32) -> Vec<u8> {
     w.i32_load(2, 16);
     w.local_get(PTR);
     w.i32_load(2, 12);
-    w.local_get(VA32);
+    w.local_get(1);
     w.local_get(OFF_MASK);
     w.i32_const(1);
     w.op(0x6A);
@@ -6991,7 +7780,7 @@ fn emit_fn_tlb_resolve(oob_mask32: u32) -> Vec<u8> {
     w.local_get(LO);
     w.i32_const(!0xFFF);
     w.op(0x71);
-    w.local_get(VA32);
+    w.local_get(1);
     w.local_get(OFF_MASK);
     w.op(0x71);
     w.op(0x72);
@@ -7004,8 +7793,8 @@ fn emit_fn_tlb_resolve(oob_mask32: u32) -> Vec<u8> {
     w.end();
 
     // Fill L1 slot: low 32 = vpn, high 32 = (phys & !0xFFF) | (lo & 1)
-    w.local_get(SLOT_ADDR);
-    w.local_get(VPN);
+    w.local_get(3);
+    w.local_get(2);
     w.op(0xAD);
     w.local_get(HI);
     w.i32_const(!0xFFF);
@@ -7021,7 +7810,7 @@ fn emit_fn_tlb_resolve(oob_mask32: u32) -> Vec<u8> {
     w.i64_store(3, JitLutBlock::OFF_DTLB_CACHE);
 
     // Check dirty on write: if is_write >u (lo & 1) -> -1
-    w.local_get(3);
+    w.local_get(4);
     w.local_get(LO);
     w.i32_const(1);
     w.op(0x71);
@@ -7121,10 +7910,12 @@ fn emit_chunk_function(
 ) -> Vec<u8> {
     let n = blocks.len();
     let pin = analyze_pinned_gprs(blocks);
+    let any_kuseg_page = pages.iter().any(|p| p.is_kuseg);
     let mut w = WasmBuf::new(
         n * 110 + 384,
         plan.fpu_fr,
         plan.has_rdp_guard,
+        any_kuseg_page,
         plan.oob_mask,
         pin,
         chunk_start,
@@ -7132,11 +7923,11 @@ fn emit_chunk_function(
         multi_chunk,
     );
 
-    // Extra locals: 12 i32 (10..=21) + 15 i64 (22..=36)
+    // Extra locals: 12 i32 (10..=21) + (5 + pin_regs.len()) i64 (22..27+pin)
     w.uleb(2);
     w.uleb(12);
     w.op(0x7F);
-    w.uleb(15);
+    w.uleb((5 + w.pin_regs.len()) as u32);
     w.op(0x7E);
 
     // Prologue: load handoff state, optional RDP guard bounds, and this chunk's top-10 pinned GPRs!
@@ -7683,13 +8474,13 @@ fn emit_module_for_plan(
 
     let num_chunks = blocks.len().div_ceil(CHUNK_BLOCKS);
     let multi_chunk = num_chunks > 1;
-    let defined_fns = if multi_chunk { 17 + num_chunks } else { 17 };
-    // Functions: bswap32, mul_s, add_s, cmp_s, div_s, cvt_s_w, trunc_w_s,
+    let defined_fns = if multi_chunk { 19 + num_chunks } else { 19 };
+    // Functions: bswap32, mul_s, add_s, cmp_s, div_s, cvt_s_w, to_w_s,
     //            mul_d, add_d, cmp_d, div_d, cvt_s_d, cvt_d_s, cvt_d_w, trunc_w_d,
-    //            tlb_resolve, run[, chunk_0..chunk_{K-1}]
+    //            sqrt_s, tlb_resolve, tlb_slow, run[, chunk_0..chunk_{K-1}]
     let mut fn_sec = Vec::with_capacity(24 + num_chunks);
     push_uleb(&mut fn_sec, defined_fns as u32);
-    fn_sec.extend_from_slice(&[4, 5, 6, 5, 5, 9, 9, 5, 6, 5, 5, 9, 9, 9, 9, 10, 7]);
+    fn_sec.extend_from_slice(&[4, 5, 6, 5, 5, 9, 5, 5, 6, 5, 5, 9, 9, 9, 9, 9, 10, 9, 7]);
     if multi_chunk {
         for _ in 0..num_chunks {
             fn_sec.push(7);
@@ -7718,14 +8509,14 @@ fn emit_module_for_plan(
     // Code
     let has_tiny_back = blocks.iter().any(is_block_idle_foldable)
         || blocks.iter().any(|blk| {
-            blk.body.iter().any(|i| matches!(i.tag, 76))
-                || matches!(blk.term, BlockTerm::Branch { delay, .. } if delay.tag == 76)
+            blk.body.iter().any(|i| i.tag == 76 && i.c == 0 && i.b == 9)
+                || matches!(blk.term, BlockTerm::Branch { delay, .. } if delay.tag == 76 && delay.c == 0 && delay.b == 9)
         });
 
     // Only emit in-module FPU helper bodies that are actually called by `blocks`;
     // unused helpers emit a 4-byte stub (`0 locals; i32.const 0; end`) to keep
     // integer-only JIT modules tiny and fast for V8 to compile.
-    let mut used_fpu = [false; 14];
+    let mut used_fpu = [false; 15];
     let mut scan_fpu = |ins: DecodedInsn| {
         if ins.tag == 31 {
             let fmt = (ins.imm >> 21) & 31;
@@ -7742,7 +8533,7 @@ fn emit_module_for_plan(
                 used_fpu[3] = true;
             } else if fmt == 20 && funct == 32 && ft == 0 {
                 used_fpu[4] = true;
-            } else if fmt == 16 && funct == 13 && ft == 0 {
+            } else if fmt == 16 && matches!(funct, 12..=15 | 36) && ft == 0 {
                 used_fpu[5] = true;
             } else if fmt == 17 && funct == 2 {
                 used_fpu[6] = true;
@@ -7760,6 +8551,8 @@ fn emit_module_for_plan(
                 used_fpu[12] = true;
             } else if fmt == 17 && funct == 13 && ft == 0 {
                 used_fpu[13] = true;
+            } else if fmt == 16 && funct == 4 && ft == 0 {
+                used_fpu[14] = true;
             }
         }
     };
@@ -7772,14 +8565,14 @@ fn emit_module_for_plan(
         }
     }
     let stub = || vec![0x00u8, 0x41, 0x00, 0x0B];
-    let helpers: [Vec<u8>; 16] = [
+    let helpers: [Vec<u8>; 18] = [
         emit_fn_bswap32(),
         if used_fpu[0] { emit_fn_fpu_mul_s() } else { stub() },
         if used_fpu[1] { emit_fn_fpu_add_s() } else { stub() },
         if used_fpu[2] { emit_fn_fpu_cmp_s() } else { stub() },
         if used_fpu[3] { emit_fn_fpu_div_s() } else { stub() },
         if used_fpu[4] { emit_fn_fpu_cvt_s_w() } else { stub() },
-        if used_fpu[5] { emit_fn_fpu_trunc_w_s() } else { stub() },
+        if used_fpu[5] { emit_fn_fpu_to_w_s() } else { stub() },
         if used_fpu[6] { emit_fn_fpu_mul_d() } else { stub() },
         if used_fpu[7] { emit_fn_fpu_add_d() } else { stub() },
         if used_fpu[8] { emit_fn_fpu_cmp_d() } else { stub() },
@@ -7788,7 +8581,9 @@ fn emit_module_for_plan(
         if used_fpu[11] { emit_fn_fpu_cvt_d_s() } else { stub() },
         if used_fpu[12] { emit_fn_fpu_cvt_d_w() } else { stub() },
         if used_fpu[13] { emit_fn_fpu_trunc_w_d() } else { stub() },
-        emit_fn_tlb_resolve(plan.oob_mask as u32),
+        if used_fpu[14] { emit_fn_fpu_sqrt_s() } else { stub() },
+        emit_fn_tlb_resolve(),
+        emit_fn_tlb_slow(plan.oob_mask as u32),
     ];
     let helpers_bytes: usize = helpers.iter().map(|b| b.len() + 5).sum();
     if !multi_chunk {
@@ -8349,5 +9144,182 @@ mod tests {
         assert_eq!(jit.lookup_vpc(0xFFFF_FFFF_8000_0002), None);
         assert!(!jit.is_loop_header(u64::MAX));
         assert!(!jit.is_loop_header(0xFFFF_FFFF_FFFF_FFFD));
+    }
+
+    #[test]
+    fn sync_safe_store_map_quantizes_pages_and_clears_hazards_surgically() {
+        let mut jit = Vr4300Jit::new();
+        // Initial sync with safe_gen=1, AI DMA on page 10 (0x0A000..0x0A100).
+        jit.sync_safe_store_map(1, 0, 0, 0, 0, 0x0A000, 0x100);
+        jit.safe_store_map[5] = 1;
+        jit.safe_store_map[11] = 1;
+        jit.safe_store_map[20] = 1;
+
+        // Advancing AI DMA by 4 bytes within page 10 must NOT clear safe_store_map.
+        jit.sync_safe_store_map(1, 0, 0, 0, 0, 0x0A004, 0xFC);
+        assert_eq!(jit.safe_store_map[5], 1);
+        assert_eq!(jit.safe_store_map[11], 1);
+        assert_eq!(jit.safe_store_map[20], 1);
+
+        // New RDP color buffer overlapping page 11 clears ONLY page 11 when safe_gen is unchanged.
+        jit.sync_safe_store_map(1, 0x0B000, 0x800, 0, 0, 0x0A004, 0xFC);
+        assert_eq!(jit.safe_store_map[5], 1);
+        assert_eq!(jit.safe_store_map[11], 0);
+        assert_eq!(jit.safe_store_map[20], 1);
+
+        // Bumping safe_gen wipes the entire map.
+        jit.sync_safe_store_map(2, 0x0B000, 0x800, 0, 0, 0x0A004, 0xFC);
+        assert_eq!(jit.safe_store_map[5], 0);
+        assert_eq!(jit.safe_store_map[20], 0);
+    }
+
+    #[test]
+    fn boot_escape_reprofile_is_deterministic_and_merges_surviving_plan() {
+        let mut ram = vec![0u8; 8192];
+        // Page 0 (0x8000_0000): loop A + indirect callee (hot_extra, direct_entry=false)
+        // Page 1 (0x8000_1000): loop B (second phase)
+        let loop_a: [u32; 4] = [
+            (9 << 26) | (8 << 21) | (8 << 16) | 1,   // ADDIU t0, t0, 1
+            (5 << 26) | (8 << 21) | 0xFFFE,          // BNE t0, zero, 0x8000_0000
+            0,                                       // NOP
+            0,
+        ];
+        for (i, w) in loop_a.iter().enumerate() {
+            ram[i * 4..i * 4 + 4].copy_from_slice(&w.to_be_bytes());
+            ram[4096 + i * 4..4096 + i * 4 + 4].copy_from_slice(&w.to_be_bytes());
+        }
+
+        // Verify `merge_surviving_plan` preserves unmodified blocks from `prev` without duplicates
+        // and skips pages whose physical mapping changed.
+        let plan_a = plan_for_test(
+            &ram,
+            true,
+            false,
+            !0x1FFF,
+            vec![JitPageMeta { vpage: 0xFFFF_FFFF_8000_0000, ppage: 0, is_kuseg: false }],
+            vec![0xFFFF_FFFF_8000_0000],
+        );
+        let mut plan_b = plan_for_test(
+            &ram,
+            true,
+            false,
+            !0x1FFF,
+            vec![JitPageMeta { vpage: 0xFFFF_FFFF_8000_1000, ppage: 4096, is_kuseg: false }],
+            vec![0xFFFF_FFFF_8000_1000],
+        );
+        merge_surviving_plan(&mut plan_b, &plan_a);
+        assert_eq!(plan_b.pages.len(), 2);
+        assert_eq!(plan_b.block_vpcs, vec![0xFFFF_FFFF_8000_0000, 0xFFFF_FFFF_8000_1000]);
+
+        // Verify direct_entry gating in lookup_vpc + deterministic miss accumulation + boot grace.
+        let mut jit = Vr4300Jit::new();
+        let dirty = crate::pages::DirtyPages::new(ram.len());
+        let mut icache = crate::pages::ICache::new();
+        let mut gated_plan = plan_a.clone();
+        gated_plan.blocks[0].direct_entry = false;
+        jit.pending_hash = hash_plan(&ram, &gated_plan);
+        jit.pending_plan = Some(gated_plan);
+        assert!(jit.attach(1, &ram, &dirty, &mut icache));
+        // Indirect-only block is in `lut.lut` for Wasm JALR/JR, but rejected by Rust `lookup_vpc`.
+        assert_eq!(jit.lookup_vpc(0xFFFF_FFFF_8000_0000), None);
+        assert_eq!(jit.lookup_misses.get(), 1);
+
+        // First 48 frames are boot grace (even with >= DEAD_REPROFILE_MISSES, no re-profile yet).
+        for _ in 0..48 {
+            for _ in 0..100 {
+                let _ = jit.lookup_vpc(0xFFFF_FFFF_8000_1000);
+            }
+            assert!(!jit.on_frame_begin(&ram, true, false));
+        }
+        // Next 25 frames with zero hits and >= DEAD_REPROFILE_MISSES trigger 1-frame re-profile.
+        let mut triggered = false;
+        for _ in 0..25 {
+            for _ in 0..200 {
+                let _ = jit.lookup_vpc(0xFFFF_FFFF_8000_1000);
+            }
+            if jit.on_frame_begin(&ram, true, false) {
+                triggered = true;
+                break;
+            }
+        }
+        assert!(triggered, "dead boot module must deterministically trigger re-profiling");
+    }
+
+    #[test]
+    fn emits_single_fpu_sqrt_cvt_to_w_and_ctc1_on_demand() {
+        let mut ram = vec![0u8; 4096];
+        let prog: [u32; 12] = [
+            (17 << 26) | (16 << 21) | (2 << 11) | (4 << 6) | 4,  // SQRT.S f4, f2
+            (17 << 26) | (16 << 21) | (4 << 16) | (2 << 11) | (6 << 6) | 3, // DIV.S f6, f2, f4
+            (17 << 26) | (20 << 21) | (6 << 11) | (8 << 6) | 32, // CVT.S.W f8, f6
+            (17 << 26) | (16 << 21) | (8 << 11) | (10 << 6) | 12, // ROUND.W.S f10, f8
+            (17 << 26) | (16 << 21) | (8 << 11) | (10 << 6) | 13, // TRUNC.W.S f10, f8
+            (17 << 26) | (16 << 21) | (8 << 11) | (10 << 6) | 14, // CEIL.W.S f10, f8
+            (17 << 26) | (16 << 21) | (8 << 11) | (10 << 6) | 15, // FLOOR.W.S f10, f8
+            (17 << 26) | (16 << 21) | (8 << 11) | (10 << 6) | 36, // CVT.W.S f10, f8
+            (17 << 26) | (6 << 21) | (8 << 16) | (31 << 11),      // CTC1 t0, $31
+            (9 << 26) | (8 << 21) | (8 << 16) | 0xFFFF,           // ADDIU t0, t0, -1
+            (5 << 26) | (8 << 21) | 0xFFF5,                       // BNE t0, zero, 0x8000_0000
+            0,
+        ];
+        for (i, w) in prog.iter().enumerate() {
+            ram[i * 4..i * 4 + 4].copy_from_slice(&w.to_be_bytes());
+        }
+        let plan = plan_for_test(
+            &ram,
+            true,
+            false,
+            !0xFFF,
+            vec![JitPageMeta { vpage: 0xFFFF_FFFF_8000_0000, ppage: 0, is_kuseg: false }],
+            vec![0xFFFF_FFFF_8000_0000],
+        );
+        let mut lut = [0xFFFF_FFFFu64; LUT_SIZE];
+        let mut out = Vec::new();
+        assert!(emit_module_for_plan(&ram, &plan, &mut lut, &mut out));
+        assert_eq!(&out[0..8], &[0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00]);
+        assert!(out.len() > 1400, "expected SQRT.S/DIV.S/CVT.S.W/TO_W_S helpers to be emitted");
+    }
+
+    #[test]
+    fn pure_integer_newton_isqrt_matches_exact_sqrt_s_mantissas() {
+        // Mirrors the exact 5-step Newton `isqrt` + 1-step correction emitted in `emit_fn_fpu_sqrt_s`.
+        let newton_isqrt = |n: u64| -> u64 {
+            let mut r = 1u64 << ((64 - n.leading_zeros()) >> 1);
+            for _ in 0..5 {
+                r = (r + n / r) >> 1;
+            }
+            if r * r > n {
+                r -= 1;
+            }
+            if (r + 1) * (r + 1) <= n {
+                r += 1;
+            }
+            r
+        };
+        // Check all edge mantissas + strided coverage across the full 24-bit mantissa space
+        // for both even (n = m << 25) and odd (n = m << 26) exponents.
+        let mut samples: Vec<u64> = vec![
+            0x80_0000,
+            0x80_0001,
+            0x80_0002,
+            0x90_0000,
+            0xB5_04F3,
+            0xB5_04F4,
+            0xC0_0000,
+            0xFF_FFFE,
+            0xFF_FFFF,
+        ];
+        for k in 0..=4096u64 {
+            samples.push(0x80_0000 + (k * 0x7F_FFFF) / 4096);
+        }
+        for &m in &samples {
+            for sh in [25u32, 26u32] {
+                let n = m << sh;
+                let got = newton_isqrt(n);
+                let exact = n.isqrt();
+                assert_eq!(got, exact, "isqrt mismatch for m={m:#x} sh={sh}");
+                assert!(got * got <= n && (got + 1) * (got + 1) > n);
+            }
+        }
     }
 }

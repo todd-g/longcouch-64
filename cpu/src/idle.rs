@@ -19,10 +19,10 @@ pub(crate) const MAX_LOOP_LEN: usize = 8;
 pub(crate) const MAX_BACK_BYTES: u64 = 4 * (MAX_LOOP_LEN as u64 - 1);
 
 /// Returns true if `word` is in the pure, non-trapping, non-branch, side-effect-free
-/// instruction subset (ALU ops that cannot trap or write HI/LO, MFHI/MFLO, and
-/// aligned integer loads).
+/// instruction subset (ALU ops that cannot trap or write HI/LO, MFHI/MFLO, aligned
+/// integer loads, and on cartridge machines coherent `CACHE` no-ops).
 #[inline(always)]
-fn is_pure_body_op(word: u32) -> bool {
+fn is_pure_body_op(word: u32, is_cartridge: bool) -> bool {
     let op = word >> 26;
     match op {
         0 => matches!(
@@ -55,6 +55,7 @@ fn is_pure_body_op(word: u32) -> bool {
                 | 63
         ),
         9..=15 | 25 | 32 | 33 | 35 | 36 | 37 | 39 | 55 => true,
+        47 => is_cartridge,
         _ => false,
     }
 }
@@ -110,50 +111,196 @@ fn inv_odd_u32(a: u32) -> u32 {
     x
 }
 
-/// Recognize a pure linear-counter delay loop (at most 4 instructions: one
-/// `ADDIU r, r, imm` with `r != 0, imm != 0`, optional `NOP`s, and a supported
-/// loop-closing branch on `r`), given that dry-run already verified iteration 0
-/// takes the branch. Returns `(counter_reg, delta, max_taken_iters)` where
-/// `max_taken_iters >= 1` is the exact number of consecutive whole iterations
-/// guaranteed to take the branch before exiting (or `u64::MAX` if never).
+struct LinearCounter {
+    reg: usize,
+    delta: i32,
+    cmp_write: Option<(usize, u64)>,
+    max_iters: u64,
+}
+
+/// Recognize a pure linear-counter delay or `libultra` cache-maintenance loop
+/// (at most 6 instructions: one `ADDIU r, r, imm` with `r != 0, imm != 0`,
+/// optional `NOP`/`CACHE` no-ops, an optional `SLT`/`SLTU`/`SLTI`/`SLTIU`
+/// comparison against `r`, and a supported loop-closing branch), given that
+/// dry-run already verified iteration 0 takes the branch.
+/// Returns `LinearCounter` where `max_iters >= 1` is the exact number of
+/// consecutive whole iterations guaranteed to take the branch before exiting
+/// (or `u64::MAX` if never).
 #[inline(never)]
-fn detect_linear_counter(words: &[u32], gpr: &[u64; 32]) -> Option<(usize, i32, u64)> {
+fn detect_linear_counter(
+    words: &[u32],
+    gpr: &[u64; 32],
+    is_cartridge: bool,
+) -> Option<LinearCounter> {
     let len = words.len();
-    if len > 4 {
+    if len > 6 {
         return None;
     }
     let branch_idx = len - 2;
     let mut inc: Option<(usize, usize, i32)> = None;
+    let mut cmp: Option<(usize, u32)> = None;
     for (i, &w) in words.iter().enumerate() {
         if i == branch_idx || w == 0 {
             continue;
         }
         let op = w >> 26;
+        if op == 47 && is_cartridge {
+            continue;
+        }
         let rs = ((w >> 21) & 31) as usize;
         let rt = ((w >> 16) & 31) as usize;
-        let delta = (w as u16) as i16 as i32;
-        if op == 9 && rs == rt && rt != 0 && delta != 0 && inc.is_none() {
-            inc = Some((i, rt, delta));
-        } else {
+        if op == 9 {
+            let delta = (w as u16) as i16 as i32;
+            if rs == rt && rt != 0 && delta != 0 && inc.is_none() {
+                inc = Some((i, rt, delta));
+                continue;
+            }
             return None;
         }
+        let is_cmp = (op == 0 && matches!(w & 0x7FF, 42 | 43) && ((w >> 11) & 31) != 0)
+            || ((op == 10 || op == 11) && rt != 0);
+        if is_cmp && i < branch_idx && cmp.is_none() {
+            cmp = Some((i, w));
+            continue;
+        }
+        return None;
     }
     let (inc_idx, reg, delta) = inc?;
     if sext32(gpr[reg]) != gpr[reg] {
         return None;
     }
     let x0 = gpr[reg] as u32;
-    let v0 = if inc_idx < branch_idx {
-        x0.wrapping_add(delta as u32)
-    } else {
-        x0
-    };
-
     let bw = words[branch_idx];
     let bop = bw >> 26;
     let brs = ((bw >> 21) & 31) as usize;
     let brt = ((bw >> 16) & 31) as usize;
 
+    if let Some((cmp_idx, cw)) = cmp {
+        let cop = cw >> 26;
+        let (cmp_reg, is_unsigned, reg_on_left, limit_val) = if cop == 0 {
+            let crs = ((cw >> 21) & 31) as usize;
+            let crt = ((cw >> 16) & 31) as usize;
+            let crd = ((cw >> 11) & 31) as usize;
+            if crd == reg {
+                return None;
+            }
+            let uns = (cw & 63) == 43;
+            if crs == reg && crt != reg && crt != crd {
+                (crd, uns, true, gpr[crt])
+            } else if crt == reg && crs != reg && crs != crd {
+                (crd, uns, false, gpr[crs])
+            } else {
+                return None;
+            }
+        } else {
+            let crs = ((cw >> 21) & 31) as usize;
+            let crt = ((cw >> 16) & 31) as usize;
+            if crt == reg || crs != reg {
+                return None;
+            }
+            let simm = (cw as u16) as i16 as i64 as u64;
+            (crt, cop == 11, true, simm)
+        };
+        let want_true = match bop {
+            5 | 21 if (brs == cmp_reg && brt == 0) || (brt == cmp_reg && brs == 0) => true,
+            4 | 20 if (brs == cmp_reg && brt == 0) || (brt == cmp_reg && brs == 0) => false,
+            _ => return None,
+        };
+        let v0 = if inc_idx < cmp_idx {
+            x0.wrapping_add(delta as u32)
+        } else {
+            x0
+        };
+        let max_iters = if !is_unsigned {
+            let s0 = (v0 as i32) as i64;
+            let lim = limit_val as i64;
+            if delta > 0 && reg_on_left && want_true {
+                // v < lim
+                debug_assert!(s0 < lim);
+                let hi = lim.min(i32::MAX as i64 + 1);
+                let dist = (hi - s0) as u64;
+                let step = delta as u64;
+                (dist + step - 1) / step
+            } else if delta > 0 && !reg_on_left && !want_true {
+                // v <= lim
+                debug_assert!(s0 <= lim);
+                let hi = lim.saturating_add(1).min(i32::MAX as i64 + 1);
+                let dist = (hi - s0) as u64;
+                let step = delta as u64;
+                (dist + step - 1) / step
+            } else if delta < 0 && !reg_on_left && want_true {
+                // v > lim
+                debug_assert!(s0 > lim);
+                let lo = lim.max(i32::MIN as i64 - 1);
+                let dist = (s0 - lo) as u64;
+                let step = (-delta) as u64;
+                (dist + step - 1) / step
+            } else if delta < 0 && reg_on_left && !want_true {
+                // v >= lim
+                debug_assert!(s0 >= lim);
+                let lo = lim.saturating_sub(1).max(i32::MIN as i64 - 1);
+                let dist = (s0 - lo) as u64;
+                let step = (-delta) as u64;
+                (dist + step - 1) / step
+            } else {
+                return None;
+            }
+        } else {
+            let u0 = u128::from(sext32(u64::from(v0)));
+            let lim = u128::from(limit_val);
+            let (hmin, hmax): (u128, u128) = if (v0 as i32) >= 0 {
+                (0, 0x7FFF_FFFF)
+            } else {
+                (u128::from(0xFFFF_FFFF_8000_0000u64), u128::from(u64::MAX))
+            };
+            if delta > 0 && reg_on_left && want_true {
+                // u < lim
+                debug_assert!(u0 < lim);
+                let hi = lim.min(hmax + 1);
+                let dist = (hi - u0) as u64;
+                let step = delta as u64;
+                (dist + step - 1) / step
+            } else if delta > 0 && !reg_on_left && !want_true {
+                // u <= lim
+                debug_assert!(u0 <= lim);
+                let hi = (lim + 1).min(hmax + 1);
+                let dist = (hi - u0) as u64;
+                let step = delta as u64;
+                (dist + step - 1) / step
+            } else if delta < 0 && !reg_on_left && want_true {
+                // u > lim
+                debug_assert!(u0 > lim);
+                let lo_inc = (lim + 1).max(hmin);
+                let dist = (u0 - lo_inc) as u64 + 1;
+                let step = (-delta) as u64;
+                (dist + step - 1) / step
+            } else if delta < 0 && reg_on_left && !want_true {
+                // u >= lim
+                debug_assert!(u0 >= lim);
+                let lo_inc = lim.max(hmin);
+                let dist = (u0 - lo_inc) as u64 + 1;
+                let step = (-delta) as u64;
+                (dist + step - 1) / step
+            } else {
+                return None;
+            }
+        };
+        if max_iters == 0 {
+            return None;
+        }
+        return Some(LinearCounter {
+            reg,
+            delta,
+            cmp_write: Some((cmp_reg, u64::from(want_true))),
+            max_iters,
+        });
+    }
+
+    let v0 = if inc_idx < branch_idx {
+        x0.wrapping_add(delta as u32)
+    } else {
+        x0
+    };
     let max_iters = match bop {
         // BNE / BNEL
         5 | 21 => {
@@ -200,7 +347,12 @@ fn detect_linear_counter(words: &[u32], gpr: &[u64; 32]) -> Option<(usize, i32, 
     if max_iters == 0 {
         return None;
     }
-    Some((reg, delta, max_iters))
+    Some(LinearCounter {
+        reg,
+        delta,
+        cmp_write: None,
+        max_iters,
+    })
 }
 
 /// Device reads one loop iteration makes that decide what can run beside it.
@@ -829,6 +981,7 @@ impl Machine {
         // hot loops reject on the first word.
         let mut words = [0u32; MAX_LOOP_LEN];
         let branch_idx = len - 2;
+        let is_cartridge = self.cartridge.is_some();
         let tlb_gen = self.cartridge.as_deref().map_or(0, |c| c.tlb.cache_gen());
         let cached_trivial = len == 2
             && pc_0 == self.trivial_spin_pc
@@ -864,13 +1017,13 @@ impl Machine {
                 };
                 for i in 0..branch_idx {
                     let w = read_word(i);
-                    if !is_pure_body_op(w) {
+                    if !is_pure_body_op(w, is_cartridge) {
                         return Ok(0);
                     }
                     words[i] = w;
                 }
                 let delay_word = read_word(len - 1);
-                if !is_pure_body_op(delay_word) {
+                if !is_pure_body_op(delay_word, is_cartridge) {
                     return Ok(0);
                 }
                 words[len - 1] = delay_word;
@@ -907,7 +1060,7 @@ impl Machine {
                     let Some(w) = read_word_at(i) else {
                         return Ok(0);
                     };
-                    if !is_pure_body_op(w) {
+                    if !is_pure_body_op(w, is_cartridge) {
                         return Ok(0);
                     }
                     words[i] = w;
@@ -915,7 +1068,7 @@ impl Machine {
                 let Some(delay_word) = read_word_at(len - 1) else {
                     return Ok(0);
                 };
-                if !is_pure_body_op(delay_word) {
+                if !is_pure_body_op(delay_word, is_cartridge) {
                     return Ok(0);
                 }
                 words[len - 1] = delay_word;
@@ -961,7 +1114,8 @@ impl Machine {
             if gpr.is_unchanged() {
                 None
             } else {
-                let Some(c) = detect_linear_counter(&words[..len], &self.cpu.gpr) else {
+                let Some(c) = detect_linear_counter(&words[..len], &self.cpu.gpr, is_cartridge)
+                else {
                     return Ok(0);
                 };
                 Some(c)
@@ -1087,9 +1241,9 @@ impl Machine {
             // they saw in the dry run. For linear counter loops, cap strictly
             // before iteration `max_iters` so any faulting step still runs inside
             // a guaranteed-taken iteration.
-            let rsp_cap = match counter {
-                Some((_, _, max_iters)) => {
-                    let cap = max_iters.saturating_mul(len as u64).saturating_sub(1);
+            let rsp_cap = match &counter {
+                Some(c) => {
+                    let cap = c.max_iters.saturating_mul(len as u64).saturating_sub(1);
                     safe_steps.min(cap)
                 }
                 None => safe_steps,
@@ -1104,8 +1258,8 @@ impl Machine {
             (batch.ticks, batch.fault)
         } else {
             let mut iters = safe_steps / (len as u64);
-            if let Some((_, _, max_iters)) = counter {
-                iters = iters.min(max_iters);
+            if let Some(c) = &counter {
+                iters = iters.min(c.max_iters);
             }
             if iters == 0 {
                 return Ok(0);
@@ -1113,12 +1267,15 @@ impl Machine {
             (iters * (len as u64), None)
         };
 
-        if let Some((reg, delta, _)) = counter {
+        if let Some(c) = &counter {
             let full_iters = folded / (len as u64);
             if full_iters > 0 {
-                let next_val = (self.cpu.gpr[reg] as u32)
-                    .wrapping_add((full_iters as u32).wrapping_mul(delta as u32));
-                self.cpu.gpr[reg] = sext32(next_val as u64);
+                let next_val = (self.cpu.gpr[c.reg] as u32)
+                    .wrapping_add((full_iters as u32).wrapping_mul(c.delta as u32));
+                self.cpu.gpr[c.reg] = sext32(next_val as u64);
+                if let Some((cmp_reg, cmp_val)) = c.cmp_write {
+                    self.cpu.gpr[cmp_reg] = cmp_val;
+                }
             }
         }
 
@@ -1342,6 +1499,9 @@ impl Machine {
                     _ => unreachable!(),
                 };
                 (rt, v)
+            }
+            47 => {
+                return self.cartridge.is_some();
             }
             _ => return false,
         };

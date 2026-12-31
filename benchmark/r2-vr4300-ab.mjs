@@ -222,6 +222,14 @@ const mips = {
   mtc1: (rt, fs) => ((17 << 26) | (4 << 21) | (rt << 16) | (fs << 11)) >>> 0,
   dmtc1: (rt, fs) => ((17 << 26) | (5 << 21) | (rt << 16) | (fs << 11)) >>> 0,
   ctc1: (rt, fs) => ((17 << 26) | (6 << 21) | (rt << 16) | (fs << 11)) >>> 0,
+  div_s: (fd, fs, ft) => ((17 << 26) | (16 << 21) | (ft << 16) | (fs << 11) | (fd << 6) | 3) >>> 0,
+  sqrt_s: (fd, fs) => ((17 << 26) | (16 << 21) | (fs << 11) | (fd << 6) | 4) >>> 0,
+  round_w_s: (fd, fs) => ((17 << 26) | (16 << 21) | (fs << 11) | (fd << 6) | 12) >>> 0,
+  trunc_w_s: (fd, fs) => ((17 << 26) | (16 << 21) | (fs << 11) | (fd << 6) | 13) >>> 0,
+  ceil_w_s: (fd, fs) => ((17 << 26) | (16 << 21) | (fs << 11) | (fd << 6) | 14) >>> 0,
+  floor_w_s: (fd, fs) => ((17 << 26) | (16 << 21) | (fs << 11) | (fd << 6) | 15) >>> 0,
+  cvt_s_w: (fd, fs) => ((17 << 26) | (20 << 21) | (fs << 11) | (fd << 6) | 32) >>> 0,
+  cvt_w_s: (fd, fs) => ((17 << 26) | (16 << 21) | (fs << 11) | (fd << 6) | 36) >>> 0,
   add_d: (fd, fs, ft) => ((17 << 26) | (17 << 21) | (ft << 16) | (fs << 11) | (fd << 6) | 0) >>> 0,
   sub_d: (fd, fs, ft) => ((17 << 26) | (17 << 21) | (ft << 16) | (fs << 11) | (fd << 6) | 1) >>> 0,
   mul_d: (fd, fs, ft) => ((17 << 26) | (17 << 21) | (ft << 16) | (fs << 11) | (fd << 6) | 2) >>> 0,
@@ -1019,6 +1027,101 @@ function buildFpuDTrapsFr0Rom() {
   return makeCartRom(ENTRY, c, [[DATA_OFF, dataBuf]]);
 }
 
+function buildFpuSOpsParityRom() {
+  // Exercises SQRT.S, DIV.S (±0 / normal), full-range CVT.S.W (|i| >= 2^24 and i32::MIN),
+  // ROUND/TRUNC/CEIL/FLOOR/CVT.W.S across all 4 rounding modes, and inline CTC1!
+  const ENTRY = 0x8000_0400;
+  const DATA_OFF = 0x4000;
+  const DATA_ADDR = ENTRY + DATA_OFF;
+  const f32Vals = [
+    0x0000_0000, // +0.0
+    0x8000_0000, // -0.0
+    0x3F80_0000, // +1.0
+    0x4000_0000, // +2.0 (odd exp sqrt)
+    0x4049_0FDB, // pi
+    0xBF40_0000, // -0.75
+    0xC020_0000, // -2.5 (tie-to-even!)
+    0x4060_0000, // +3.5 (tie-to-even!)
+    0x4B00_0001, // 2^23 + 1
+    0x4EFF_FFFF, // near 2^31
+    0xCF00_0000, // -2^31 exact
+    0x0080_0000, // min normal
+    0x7F7F_FFFF, // max normal
+    0x3E80_0001, // 0.25 + 1 ULP
+    0x3FC0_0000, // 1.5
+    0xBF80_0000, // -1.0
+  ];
+  const i32Vals = [
+    0, 1, -1, 16777215, 16777216, 16777217, 16777218, 16777219,
+    0x7FFF_FFFF, -0x7FFF_FFFF, -0x8000_0000, 0x0100_0003,
+    -0x0100_0003, 0x4000_0040, -0x4000_0040, 0x1234_5679,
+  ];
+  const dataBuf = Buffer.alloc((f32Vals.length + i32Vals.length) * 4);
+  for (let i = 0; i < f32Vals.length; i++) dataBuf.writeUInt32BE(f32Vals[i] >>> 0, i * 4);
+  for (let i = 0; i < i32Vals.length; i++) dataBuf.writeInt32BE(i32Vals[i] | 0, (f32Vals.length + i) * 4);
+
+  const c = [];
+  emitViSetup(c);
+  c.push(mips.lui(R.T0, 0x2400)); // CU1 | FR
+  c.push(mips.mtc0(R.T0, 12));
+  c.push(mips.lui(R.S0, (DATA_ADDR >>> 16) & 0xffff));
+  c.push(mips.ori(R.S0, R.S0, DATA_ADDR & 0xffff));
+  c.push(mips.lui(R.S1, 0x8003)); // output log
+  c.push(mips.ori(R.S2, R.ZERO, 0)); // rounding mode
+
+  const outer = c.length;
+  c.push(mips.addiu(R.S2, R.S2, 1));
+  c.push(mips.andi(R.T3, R.S2, 3));
+  c.push(mips.lui(R.T4, 0x0100)); // FS = 1
+  c.push(mips.or(R.T3, R.T3, R.T4));
+  c.push(mips.ctc1(R.T3, 31));
+  c.push(mips.ori(R.T0, R.ZERO, 0));
+  c.push(mips.ori(R.T1, R.ZERO, 16));
+
+  const inner = c.length;
+  c.push(mips.sll(R.T2, R.T0, 2));
+  c.push(mips.addu(R.T5, R.S0, R.T2));
+  c.push(mips.lwc1(2, 0, R.T5));  // f2 = f32Vals[i]
+  c.push(mips.lwc1(4, 64, R.T5)); // f4 = i32Vals[i]
+  c.push(mips.lwc1(6, 12, R.S0)); // f6 = +2.0 (nonzero divisor)
+  // Full-range CVT.S.W + FCSR
+  c.push(mips.cvt_s_w(8, 4));
+  c.push(mips.cfc1(R.T6, 31));
+  c.push(mips.swc1(8, 0, R.S1));
+  c.push(mips.sw(R.T6, 4, R.S1));
+  // ROUND/TRUNC/CEIL/FLOOR/CVT.W.S
+  c.push(mips.round_w_s(10, 2));
+  c.push(mips.swc1(10, 8, R.S1));
+  c.push(mips.trunc_w_s(10, 2));
+  c.push(mips.swc1(10, 12, R.S1));
+  c.push(mips.ceil_w_s(10, 2));
+  c.push(mips.swc1(10, 16, R.S1));
+  c.push(mips.floor_w_s(10, 2));
+  c.push(mips.swc1(10, 20, R.S1));
+  c.push(mips.cvt_w_s(10, 2));
+  c.push(mips.cfc1(R.T6, 31));
+  c.push(mips.swc1(10, 24, R.S1));
+  c.push(mips.sw(R.T6, 28, R.S1));
+  // DIV.S (including ±0 / +2.0 exact zero fast path)
+  c.push(mips.div_s(12, 2, 6));
+  c.push(mips.cfc1(R.T6, 31));
+  c.push(mips.swc1(12, 32, R.S1));
+  c.push(mips.sw(R.T6, 36, R.S1));
+  // SQRT.S on |f2| (use ABS.S = funct 5 via mask or only non-negative via f8 = |f2|)
+  c.push(((17 << 26) | (16 << 21) | (2 << 11) | (14 << 6) | 5) >>> 0); // ABS.S f14, f2
+  c.push(mips.sqrt_s(16, 14));
+  c.push(mips.cfc1(R.T6, 31));
+  c.push(mips.swc1(16, 40, R.S1));
+  c.push(mips.sw(R.T6, 44, R.S1));
+  c.push(mips.addiu(R.T0, R.T0, 1));
+  c.push(mips.bne(R.T0, R.T1, inner - c.length - 1));
+  c.push(mips.addiu(R.S1, R.S1, 48));
+  c.push(mips.lui(R.S1, 0x8003));
+  c.push(mips.j(ENTRY + outer * 4));
+  c.push(mips.nop());
+  return makeCartRom(ENTRY, c, [[DATA_OFF, dataBuf]]);
+}
+
 const ROMS = {
   fpu_d: buildVr4300FpuDoubleRom(),
   fpu_edge: buildVr4300FpuEdgeRom(),
@@ -1030,6 +1133,7 @@ const ROMS = {
   jalr_misaligned_m3: buildJalrMisalignedRom(-3),
   tlb_mod_asid: buildTlbModAsidRom(),
   fpu_d_traps: buildFpuDTrapsFr0Rom(),
+  fpu_s_ops: buildFpuSOpsParityRom(),
 };
 
 function runVr4300(which, name, { enableCpuJit = true, warmup = 14, frames = 30, captureRam = false } = {}) {
@@ -1238,6 +1342,7 @@ const paritySpecs = [
   ['jalr_selfmod', 'JALR delay-slot self-modifying code', 12, 8],
   ['tlb_mod_asid', 'TLB D=0 EXC_MOD trap + ASID switch', 12, 8],
   ['fpu_d_traps', 'FPU.D FR=0 + subnorm/sNaN/inexact/TRUNC traps', 12, 8],
+  ['fpu_s_ops', 'FPU.S SQRT/DIV/CVT.S.W/ROUND..CVT.W.S + inline CTC1', 12, 8],
 ];
 
 if (want('parity')) {

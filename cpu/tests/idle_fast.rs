@@ -1342,3 +1342,137 @@ fn rsp_delay_slot_guaranteed_quiet_steps_matches_single_stepping() {
     assert_eq!(rsp_fast, rsp_slow);
     assert_eq!(mi_f, mi_s);
 }
+
+#[test]
+fn libultra_cache_and_compare_counter_loops_fold_bit_exact() {
+    use longcouch_64::cartridge;
+
+    let cache_op = |base: u32, op_code: u32, off: i16| -> u32 {
+        (47 << 26) | (base << 21) | (op_code << 16) | (off as u16 as u32)
+    };
+    let sltu_op = |rd: u32, rs: u32, rt: u32| -> u32 { (rs << 21) | (rt << 16) | (rd << 11) | 43 };
+    let slt_op = |rd: u32, rs: u32, rt: u32| -> u32 { (rs << 21) | (rt << 16) | (rd << 11) | 42 };
+    let slti_op = |rt: u32, rs: u32, imm: i16| -> u32 {
+        (10 << 26) | (rs << 21) | (rt << 16) | (imm as u16 as u32)
+    };
+    let beql_op = |rs: u32, rt: u32, off: i16| -> u32 {
+        (20 << 26) | (rs << 21) | (rt << 16) | (off as u16 as u32)
+    };
+
+    let make_cart = |body: &[u32]| -> Vec<u8> {
+        let mut c = vec![
+            lui(T0, 0xA440),
+            ori(T1, ZERO, 0x0302),
+            sw(T1, 0x00, T0),
+            lui(T1, 0x0010),
+            sw(T1, 0x04, T0),
+            ori(T1, ZERO, 320),
+            sw(T1, 0x08, T0),
+            ori(T1, ZERO, 0x0200),
+            sw(T1, 0x0C, T0),
+            ori(T1, ZERO, 0x020D),
+            sw(T1, 0x18, T0),
+            ori(T1, ZERO, 60),
+            sw(T1, 0x1C, T0),
+            ori(T1, ZERO, 320),
+            sw(T1, 0x24, T0),
+            ori(T1, ZERO, 0x01E0),
+            sw(T1, 0x28, T0),
+            ori(T1, ZERO, 0x0400),
+            sw(T1, 0x30, T0),
+            sw(T1, 0x34, T0),
+        ];
+        c.extend_from_slice(body);
+        c.extend([addiu(S7, S7, 1), beq(ZERO, ZERO, -1), 0]);
+        let mut rom = vec![0u8; 0x1000 + (1 << 20)];
+        rom[..4].copy_from_slice(&0x8037_1240u32.to_be_bytes());
+        rom[8..12].copy_from_slice(&0x8000_1000u32.to_be_bytes());
+        for (i, w) in c.iter().enumerate() {
+            rom[0x1000 + i * 4..0x1000 + i * 4 + 4].copy_from_slice(&w.to_be_bytes());
+        }
+        rom
+    };
+
+    // 1. Exact libultra osWritebackDCacheAll pattern in KSEG0 (0x8000_0000..0x8000_2000, +16)
+    let kseg0_cache = [
+        lui(T0, 0x8000),
+        lui(T1, 0x8000),
+        ori(T1, T1, 0x2000),
+        cache_op(T0, 1, 0),
+        sltu_op(AT, T0, T1),
+        bne(AT, ZERO, -3),
+        addiu(T0, T0, 16),
+    ];
+    // 2. KUSEG unsigned wrap boundary: 0x7FFF_F800 -> crosses 0x8000_0000!
+    let kuseg_wrap = [
+        lui(T0, 0x7FFF),
+        ori(T0, T0, 0xF800),
+        lui(T1, 0x8000),
+        ori(T1, T1, 0x0400),
+        cache_op(T0, 0x19, 0),
+        sltu_op(AT, T0, T1),
+        bne(AT, ZERO, -3),
+        addiu(T0, T0, 16),
+    ];
+    // 3. KSEG1 wrap past 0xFFFF_FFFF -> 0x0000_0000 with SLTU + BNEL!
+    let kseg1_wrap = [
+        lui(T0, 0xFFFF),
+        ori(T0, T0, 0xF800),
+        lui(T1, 0xFFFF),
+        ori(T1, T1, 0xFFF0),
+        cache_op(T0, 1, 0),
+        sltu_op(AT, T0, T1),
+        bne_likely(AT, ZERO, -3),
+        addiu(T0, T0, 16),
+    ];
+    // 4. Signed countdown: ADDIU before SLT, BEQL (v >= lim, negative delta)
+    let signed_down = [
+        ori(T0, ZERO, 400),
+        ori(T1, ZERO, 12),
+        addiu(T0, T0, -7),
+        slt_op(AT, T0, T1),
+        beql_op(AT, ZERO, -3),
+        0,
+    ];
+    // 5. SLTI immediate upper bound with positive delta (+3)
+    let slti_up = [
+        addiu(T0, ZERO, -300),
+        slti_op(AT, T0, 300),
+        bne(AT, ZERO, -2),
+        addiu(T0, T0, 3),
+    ];
+    // 6. Unsigned <= (SLTU lim, r + BEQ) in KSEG0 with positive delta (+32, osInvalICache)
+    let icache_le = [
+        lui(T0, 0x8001),
+        lui(T1, 0x8001),
+        ori(T1, T1, 0x3FE0),
+        cache_op(T0, 0x10, 0),
+        sltu_op(AT, T1, T0),
+        beq(AT, ZERO, -3),
+        addiu(T0, T0, 32),
+    ];
+
+    for (name, prog) in [
+        ("kseg0_cache", &kseg0_cache[..]),
+        ("kuseg_wrap", &kuseg_wrap[..]),
+        ("kseg1_wrap", &kseg1_wrap[..]),
+        ("signed_down", &signed_down[..]),
+        ("slti_up", &slti_up[..]),
+        ("icache_le", &icache_le[..]),
+    ] {
+        let rom = make_cart(prog);
+        let mut fast = cartridge::load(&rom, 4).unwrap();
+        let mut slow = cartridge::load(&rom, 4).unwrap();
+        // Run frame 0 with tight partial steps AND full frame to test boundary exactness.
+        let rf = fast.step_frame_fast(Pad::default(), 200_000).unwrap();
+        let rs = slow.step_frame(Pad::default(), 200_000).unwrap();
+        assert_eq!(rf, rs, "{name} frame 0 steps");
+        assert_identical(&slow, &fast, &format!("{name} frame 0"));
+        assert_eq!(fast.cpu().gpr[S7 as usize], 1, "{name} did not exit loop");
+        assert!(
+            fast.frame_profile().idle_steps > 200,
+            "{name} expected idle folding, got {}",
+            fast.frame_profile().idle_steps
+        );
+    }
+}
