@@ -286,15 +286,19 @@ impl Audio {
         }
     }
 
-    /// Guest read of AI_LEN or AI_STATUS. Supports 1-, 2-, or 4-byte aligned
-    /// big-endian accesses (bare-metal N64 code commonly reads `AI_STATUS` via `lb`).
+    /// Guest read of AI registers. On N64 hardware (N64brew Audio Interface),
+    /// `AI_STATUS` returns the status word and every other AI register in
+    /// `AI_BASE..AI_END` returns `AI_LEN` (remaining bytes of the front FIFO
+    /// entry, or 0 when idle). Supports 1-, 2-, or 4-byte aligned big-endian
+    /// accesses (bare-metal N64 code commonly reads `AI_STATUS` via `lb`).
+    /// @ref LLP 0005#d3
     pub fn read(&self, phys: u32, size: u32) -> Option<u64> {
         if !matches!(size, 1 | 2 | 4) || phys % size != 0 {
             return None;
         }
         let aligned = phys & !3;
         let word = match aligned {
-            AI_LEN => {
+            AI_DRAM_ADDR | AI_LEN | AI_CONTROL | AI_DACRATE | AI_BITRATE => {
                 if self.state.fifo_count > 0 {
                     self.state.fifo[0].len
                 } else {
@@ -556,5 +560,41 @@ mod tests {
         // PAL VI frame: 313 lines * 3178 = 994,714 VI clocks (~50 Hz) -> 640 stereo pairs.
         pal.advance(994_714, &ram, &mut mi);
         assert_eq!(pal.pcm.len() / 2, 994_714 / 1552);
+    }
+
+    #[test]
+    fn non_status_reads_mirror_ai_len_and_midstream_dacrate_change_clamps_phase() {
+        let ram = vec![0u8; 4096];
+        let mut ai = Audio::default();
+        let mut mi = 0u32;
+        // Idle: every non-status AI register reads back 0 (AI_LEN == 0).
+        for reg in [AI_DRAM_ADDR, AI_LEN, AI_CONTROL, AI_DACRATE, AI_BITRATE] {
+            assert_eq!(ai.read(reg, 4), Some(0));
+        }
+        ai.write(AI_CONTROL, 1, ram.len(), &mut mi).unwrap();
+        ai.write(AI_DACRATE, 2000, ram.len(), &mut mi).unwrap();
+        ai.write(AI_DRAM_ADDR, 0x100, ram.len(), &mut mi).unwrap();
+        // Zero-length write is a no-op.
+        ai.write(AI_LEN, 0, ram.len(), &mut mi).unwrap();
+        assert_eq!(ai.state.fifo_count, 0);
+        // Enqueue 2 buffers (32 bytes and 16 bytes); a 3rd write while FULL is ignored.
+        ai.write(AI_LEN, 32, ram.len(), &mut mi).unwrap();
+        ai.write(AI_LEN, 16, ram.len(), &mut mi).unwrap();
+        ai.write(AI_LEN, 64, ram.len(), &mut mi).unwrap();
+        assert_eq!(ai.state.fifo_count, 2);
+        assert_eq!(ai.state.fifo[1].len, 16);
+        // Active: all non-status registers mirror front FIFO AI_LEN (32).
+        for reg in [AI_DRAM_ADDR, AI_LEN, AI_CONTROL, AI_DACRATE, AI_BITRATE] {
+            assert_eq!(ai.read(reg, 4), Some(32));
+            assert_eq!(ai.read(reg + 2, 2), Some(32));
+            assert_eq!(ai.read(reg + 3, 1), Some(32));
+        }
+        // Advance phase to 1500, then shrink dacrate to 999 (period 1000 <= phase): phase clamps to 0.
+        assert!(!ai.advance(1500, &ram, &mut mi));
+        assert_eq!(ai.state.phase, 1500);
+        ai.write(AI_DACRATE, 999, ram.len(), &mut mi).unwrap();
+        assert_eq!(ai.state.phase, 0);
+        assert!(ai.state.valid(ram.len()));
+        assert_eq!(ai.pcm_rate, NTSC_VI_CLOCK / 1000);
     }
 }

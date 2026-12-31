@@ -335,3 +335,69 @@ fn pal_and_mpal_cartridges_use_region_vi_clock_for_ai_rate() {
         assert_eq!(resumed.digest(), m.digest());
     }
 }
+
+#[test]
+fn ai_non_status_reads_mirror_len_and_back_to_back_fifo_rate_change_checkpoints() {
+    // Guest reads of AI_DRAM_ADDR / AI_CONTROL / AI_DACRATE / AI_BITRATE return AI_LEN,
+    // two back-to-back FIFO entries drain across a mid-stream AI_DACRATE change, and V14
+    // checkpoint round-trips mid-FIFO identically. @ref LLP 0005#d3
+    let code = vec![
+        lui(T0, 0xA450),
+        ori(T1, ZERO, 1),
+        sw(T1, 0x08, T0), // AI_CONTROL = 1
+        ori(T1, ZERO, 31),
+        sw(T1, 0x10, T0), // AI_DACRATE = 31 (period 32)
+        ori(T1, ZERO, 0x2000),
+        sw(T1, 0x00, T0), // AI_DRAM_ADDR = 0x2000
+        ori(T1, ZERO, 16),
+        sw(T1, 0x04, T0), // FIFO[0]: 16 bytes (4 stereo samples)
+        ori(T1, ZERO, 0x2010),
+        sw(T1, 0x00, T0),
+        ori(T1, ZERO, 16),
+        sw(T1, 0x04, T0), // FIFO[1]: 16 bytes (4 stereo samples)
+        // Read AI_DRAM_ADDR, AI_CONTROL, AI_DACRATE, AI_BITRATE -> all mirror active AI_LEN (16).
+        lw(S0, 0x00, T0),
+        lw(S1, 0x08, T0),
+        lw(S2, 0x10, T0),
+        lw(S3, 0x14, T0),
+        // Change AI_DACRATE mid-stream to 15 (period 16).
+        ori(T1, ZERO, 15),
+        sw(T1, 0x10, T0),
+        // Short synthetic VI frame so step_frame finishes after both buffers drain.
+        lui(T2, 0xA440),
+        ori(T1, ZERO, 16),
+        sw(T1, 0x18, T2),
+        ori(T1, ZERO, 63),
+        sw(T1, 0x1C, T2),
+        lui(T1, 0x0002),
+        ori(T1, T1, 0x000C),
+        sw(T1, 0x28, T2),
+        beq(ZERO, ZERO, -1),
+        0,
+    ];
+    let mut bytes = cart_image(&code);
+    let expected_pcm: [i16; 16] = [
+        11, -11, 22, -22, 33, -33, 44, -44, 55, -55, 66, -66, 77, -77, 88, -88,
+    ];
+    for (i, &s) in expected_pcm.iter().enumerate() {
+        bytes[0x2000 + i * 2..0x2000 + i * 2 + 2].copy_from_slice(&s.to_be_bytes());
+    }
+    let mut m = cartridge::load(&bytes, 4).unwrap();
+    // Run through the 4 mirrored register reads + mid-stream rate change (19 steps), checkpoint mid-FIFO.
+    for _ in 0..19 {
+        m.step().unwrap();
+    }
+    assert_eq!(m.cpu().gpr[S0 as usize], 16);
+    assert_eq!(m.cpu().gpr[S1 as usize], 16);
+    assert_eq!(m.cpu().gpr[S2 as usize], 16);
+    assert_eq!(m.cpu().gpr[S3 as usize], 16);
+    let mut cp = vec![0u8; m.checkpoint_size()];
+    m.write_checkpoint(&mut cp).unwrap();
+    let mut resumed = cartridge::load(&bytes, 4).unwrap();
+    resumed.restore_checkpoint(&cp).unwrap();
+    m.step_frame_fast(Pad::default(), 50_000).unwrap();
+    resumed.step_frame_fast(Pad::default(), 50_000).unwrap();
+    assert_eq!(m.digest(), resumed.digest());
+    assert_eq!(m.audio_pcm(), &expected_pcm);
+    assert_eq!(m.audio_rate(), ai::NTSC_VI_CLOCK / 16);
+}

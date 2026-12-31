@@ -368,9 +368,10 @@ impl Serial {
             if control & CONTROL_CHALLENGE != 0 {
                 answer_challenge(&mut self.packet);
             }
-            if control & CONTROL_JOYBUS != 0 {
-                self.raw_read = false;
-            }
+            // Match PIF_WR64B (`finish`): non-Joybus control writes arm a raw read so a
+            // subsequent PIF_RD64B returns PIF RAM (e.g. a CIC-6105 challenge answer)
+            // unchanged instead of clobbering it with `run_joybus`. @ref LLP 0005#d2
+            self.raw_read = control & CONTROL_JOYBUS == 0;
             self.packet[63] = control & CONTROL_JOYBUS;
         }
         Some(Ok(()))
@@ -826,6 +827,25 @@ mod tests {
         assert_eq!(s.pif_write(PIF_RAM + 0x800, 4, 0xDEAD_BEEF), Some(Ok(())));
         assert_eq!(s.pif_read(PIF_RAM, 4), Some(0xDEAD_BEEF));
         assert_eq!(s.pif_read(PIF_RAM + 0x800, 4), Some(0xDEAD_BEEF));
+
+        // Direct CPU write of CONTROL_CHALLENGE (0x02) sets raw_read so a subsequent PIF_RD64B
+        // returns the challenge answer untouched (using raw DMA_STEPS) instead of running Joybus.
+        let mut s2 = Serial::default();
+        let challenge = VECTORS[3].0;
+        let expected = VECTORS[3].1;
+        s2.packet[0x30..0x3F].copy_from_slice(&challenge);
+        let ctrl_word = u32::from_be_bytes([challenge[12], challenge[13], challenge[14], 0x02]);
+        assert_eq!(s2.pif_write(PIF_RAM + 60, 4, u64::from(ctrl_word)), Some(Ok(())));
+        assert!(s2.raw_read);
+        let mut ram = vec![0u8; 4096];
+        let dirty = crate::pages::DirtyPages::new(ram.len());
+        let mut mi = ViState::default();
+        assert!(s2.write(DRAM_ADDR, 0x100, &ram, 0, &mut mi, true).is_ok());
+        assert!(s2.write(PIF_RD64B, PIF_RAM, &ram, 0, &mut mi, true).is_ok());
+        assert_eq!(s2.remaining, DMA_STEPS + 1);
+        assert!(!s2.raw_read);
+        s2.finish(&mut ram, &dirty, &mut mi);
+        assert_eq!(&ram[0x130..0x13F], &expected);
     }
 
     #[test]

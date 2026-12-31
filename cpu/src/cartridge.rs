@@ -222,22 +222,27 @@ pub fn tv_type(rom: &[u8]) -> u32 {
 }
 
 /// Commercial cartridges known to use the 16 Kbit EEPROM, by 3-byte header
-/// game ID (`rom[0x3B..0x3E]`, verified against N64brew / retail cart PCBs).
-const EEPROM_16K: [[u8; 3]; 15] = [
-    *b"NB7", // Banjo-Tooie
-    *b"NFU", // Conker's Bad Fur Day
-    *b"NCW", // Cruis'n World
-    *b"NDO", // Donkey Kong 64
-    *b"NMX", // Excitebike 64
-    *b"NPG", // Hey You, Pikachu! / Pikachu Genki Dechu
-    *b"NNB", // Kobe Bryant in NBA Courtside
-    *b"NMV", // Mario Party 3
-    *b"NM8", // Mario Tennis
-    *b"NEV", // Neon Genesis Evangelion
-    *b"NPD", // Perfect Dark
+/// game ID (`rom[0x3B..0x3E]`, verified against N64brew / Micro-64 / retail cart PCBs).
+const EEPROM_16K: [[u8; 3]; 20] = [
     *b"CPS", // Pocket Monsters Stadium (Japan)
-    *b"NNA", // Star Wars Episode I: Battle for Naboo
+    *b"N3H", // Doraemon 3: Nobita no Machi SOS! (Japan)
+    *b"NB7", // Banjo-Tooie
+    *b"NCW", // Cruis'n World
+    *b"NCZ", // Custom Robo V2 (Japan)
+    *b"NDO", // Donkey Kong 64
     *b"NEP", // Star Wars Episode I: Racer
+    *b"NEV", // Neon Genesis Evangelion (Japan)
+    *b"NFU", // Conker's Bad Fur Day
+    *b"NM8", // Mario Tennis
+    *b"NMV", // Mario Party 3
+    *b"NMX", // Excitebike 64
+    *b"NNA", // Star Wars Episode I: Battle for Naboo
+    *b"NNB", // Kobe Bryant in NBA Courtside
+    *b"NP6", // PD Ultraman Battle Collection 64 (Japan)
+    *b"NPD", // Perfect Dark
+    *b"NPG", // Hey You, Pikachu! / Pikachu Genki Dechu
+    *b"NRZ", // Ridge Racer 64
+    *b"NYK", // Yakouchuu II: Satsujin Kouro (Japan)
     *b"NYS", // Yoshi's Story
 ];
 
@@ -1197,7 +1202,9 @@ impl Cartridge {
             return Some(self.flash.write_cpu(p, size, value));
         }
         if !self.flash.is_present() && (SRAM..SRAM_END).contains(&p) {
-            if !matches!(size, 1 | 2 | 4) || p + size > SRAM_END {
+            if !matches!(size, 1 | 2 | 4 | 8)
+                || p.checked_add(size).is_none_or(|end| end > SRAM_END)
+            {
                 return Some(Err(()));
             }
             let at = (p - SRAM) as usize;
@@ -1322,9 +1329,11 @@ impl Cartridge {
                 }
                 self.state.cart = cart;
             }
-            PI_READ | PI_WRITE if value < 0x100_0000 => {
+            PI_READ | PI_WRITE => {
+                // Hardware PI_RD_LEN / PI_WR_LEN are 24-bit registers (`(value & 0x00FF_FFFF) + 1`).
+                // @ref LLP 0005#d1
                 let (old_len, old_dir) = (self.state.len, self.state.to_cart);
-                self.state.len = value + 1;
+                self.state.len = (value & 0x00FF_FFFF) + 1;
                 self.state.to_cart = p == PI_READ;
                 if !self.state.in_range(ram, self.flash.is_present()) {
                     self.state.len = old_len;
@@ -1815,6 +1824,12 @@ mod tests {
         assert_eq!(eeprom_kind(&real_rom(b"NPGE")), EepromKind::Eeprom16K);
         assert_eq!(eeprom_kind(&real_rom(b"NEVJ")), EepromKind::Eeprom16K);
         assert_eq!(eeprom_kind(&real_rom(b"CPSJ")), EepromKind::Eeprom16K);
+        assert_eq!(eeprom_kind(&real_rom(b"NRZE")), EepromKind::Eeprom16K);
+        assert_eq!(eeprom_kind(&real_rom(b"NRZP")), EepromKind::Eeprom16K);
+        assert_eq!(eeprom_kind(&real_rom(b"NCZJ")), EepromKind::Eeprom16K);
+        assert_eq!(eeprom_kind(&real_rom(b"N3HJ")), EepromKind::Eeprom16K);
+        assert_eq!(eeprom_kind(&real_rom(b"NP6J")), EepromKind::Eeprom16K);
+        assert_eq!(eeprom_kind(&real_rom(b"NYKJ")), EepromKind::Eeprom16K);
         // N64brew Advanced Homebrew ROM Header ("ED" + save nibble at 0x3F).
         for (cfg, want) in [
             (0x00u8, EepromKind::None),
@@ -1839,7 +1854,10 @@ mod tests {
         assert_eq!(cart.write_mem(SRAM + 2, 2, 0xBEEF), Some(Ok(())));
         assert_eq!(cart.read(SRAM, 4, &mi), Some(0x0000_BEEF));
         assert_eq!(cart.read(SRAM + 3, 1, &mi), Some(0xEF));
+        assert_eq!(cart.write_mem(SRAM + 8, 8, 0x0123_4567_89AB_CDEF), Some(Ok(())));
+        assert_eq!(cart.read(SRAM + 8, 8, &mi), Some(0x0123_4567_89AB_CDEF));
         assert_eq!(cart.write_mem(SRAM_END - 2, 4, 0), Some(Err(())));
+        assert_eq!(cart.write_mem(SRAM_END - 4, 8, 0), Some(Err(())));
         let past = ROM + cart.rom.len() as u32;
         assert_eq!(
             cart.read(past, 4, &mi),
@@ -1945,6 +1963,26 @@ mod tests {
         );
         assert_eq!((cart.state.remaining, cart.state.len), (0, 0));
         assert!(cart.state.valid(ram.len(), cart.rom.len(), false));
+        // Odd PI_DRAM/PI_CART addresses mask bit 0, and PI_READ/PI_WRITE mask to 24 bits.
+        assert_eq!(
+            write(cart, &mut ram, &mut mi, &dirty, PI_DRAM, 0x0300_2001),
+            Some(Ok(()))
+        );
+        assert_eq!(cart.state.dram, 0x2000);
+        assert_eq!(
+            write(cart, &mut ram, &mut mi, &dirty, PI_CART, SRAM + 0x11),
+            Some(Ok(()))
+        );
+        assert_eq!(cart.state.cart, SRAM + 0x10);
+        assert_eq!(
+            write(cart, &mut ram, &mut mi, &dirty, PI_WRITE, 0xFF00_0003),
+            Some(Ok(()))
+        );
+        assert_eq!(cart.state.len, 4);
+        assert_eq!(
+            write(cart, &mut ram, &mut mi, &dirty, PI_STATUS, 3),
+            Some(Ok(()))
+        );
         // Unmapped cartridge addresses still fault.
         assert_eq!(
             write(cart, &mut ram, &mut mi, &dirty, PI_CART, 0x0000_1000),
