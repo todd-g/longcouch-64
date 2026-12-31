@@ -1609,3 +1609,212 @@ fn branching_polling_mfc0_count_and_status_loops_fold_bit_exact() {
         );
     }
 }
+
+#[test]
+fn os_get_count_leaf_callee_polling_folds_bit_exact() {
+    use longcouch_64::cartridge;
+
+    let sltu_op = |rd: u32, rs: u32, rt: u32| -> u32 { (rs << 21) | (rt << 16) | (rd << 11) | 43 };
+    let slt_op = |rd: u32, rs: u32, rt: u32| -> u32 { (rs << 21) | (rt << 16) | (rd << 11) | 42 };
+    const JR_RA: u32 = 0x03E0_0008;
+    const ENTRY: u32 = 0x8000_1000;
+    const CALLEE_3W: u32 = 0x8000_1400; // mfc0 $v0, COUNT; jr $ra; nop
+    const CALLEE_2W: u32 = 0x8000_1420; // jr $ra; mfc0 $v0, COUNT
+    const CALLEE_BAD: u32 = 0x8000_1440; // mfc0 $v0, COUNT; jr $ra; addiu $t7, $t7, 1 (impure!)
+    const HANDLER: u32 = 0x8000_0180;
+
+    let build_rom = |body: &[u32], install_timer_irq: bool| -> Vec<u8> {
+        let mut c = vec![
+            lui(T0, 0xA440),
+            ori(T1, ZERO, 0x0302),
+            sw(T1, 0x00, T0),
+            lui(T1, 0x0010),
+            sw(T1, 0x04, T0),
+            ori(T1, ZERO, 320),
+            sw(T1, 0x08, T0),
+            ori(T1, ZERO, 0x0200),
+            sw(T1, 0x0C, T0),
+            ori(T1, ZERO, 0x020D),
+            sw(T1, 0x18, T0),
+            ori(T1, ZERO, 120),
+            sw(T1, 0x1C, T0),
+            ori(T1, ZERO, 320),
+            sw(T1, 0x24, T0),
+            ori(T1, ZERO, 0x01E0),
+            sw(T1, 0x28, T0),
+            ori(T1, ZERO, 0x0400),
+            sw(T1, 0x30, T0),
+            sw(T1, 0x34, T0),
+        ];
+        if install_timer_irq {
+            // Install minimal timer handler at 0x8000_0180 that bumps S6 and moves COMPARE far away.
+            let handler_words = [
+                addiu(S6, S6, 1),
+                mfc0(K0, COMPARE),
+                lui(K1, 0x0010),
+                addu(K0, K0, K1),
+                mtc0(K0, COMPARE),
+                ERET,
+            ];
+            c.push(lui(T8, 0x8000));
+            for (idx, &w) in handler_words.iter().enumerate() {
+                c.push(lui(T9, (w >> 16) as u16));
+                c.push(ori(T9, T9, w as u16));
+                c.push(sw(T9, (HANDLER - 0x8000_0000) as i16 + (idx as i16) * 4, T8));
+            }
+        }
+        c.extend_from_slice(body);
+        c.extend([addiu(S7, S7, 1), beq(ZERO, ZERO, -1), NOP]);
+
+        let mut rom = vec![0u8; 0x1000 + (1 << 20)];
+        rom[..4].copy_from_slice(&0x8037_1240u32.to_be_bytes());
+        rom[8..12].copy_from_slice(&ENTRY.to_be_bytes());
+        let put = |rom: &mut [u8], addr: u32, words: &[u32]| {
+            let base = 0x1000 + (addr - ENTRY) as usize;
+            for (i, &w) in words.iter().enumerate() {
+                rom[base + i * 4..base + i * 4 + 4].copy_from_slice(&w.to_be_bytes());
+            }
+        };
+        put(&mut rom, ENTRY, &c);
+        put(&mut rom, CALLEE_3W, &[mfc0(V0, COUNT), JR_RA, NOP]);
+        put(&mut rom, CALLEE_2W, &[JR_RA, mfc0(V0, COUNT)]);
+        put(&mut rom, CALLEE_BAD, &[mfc0(V0, COUNT), JR_RA, addiu(T7, T7, 1)]);
+        rom
+    };
+
+    // 1. Canonical 3-word LibUltra `osGetCount` (`mfc0 v0, COUNT; jr ra; nop`), delta < 4000.
+    let prog_3w = [
+        ori(S2, ZERO, 4000),
+        jal(CALLEE_3W),
+        NOP,
+        or(S1, V0, ZERO),
+        // Loop (6 caller words + 3 callee steps = 9 steps/iter):
+        jal(CALLEE_3W),
+        NOP,
+        subu(V0, V0, S1), // clobbers V0 in place (common GCC/IDO output)
+        sltu_op(AT, V0, S2),
+        bne(AT, ZERO, -5),
+        NOP,
+    ];
+
+    // 2. Scheduled 2-word `osGetCount` (`jr ra; mfc0 v0, COUNT`), sltu clobbers V0 too.
+    let prog_2w = [
+        ori(S2, ZERO, 3500),
+        jal(CALLEE_2W),
+        NOP,
+        or(S1, V0, ZERO),
+        jal(CALLEE_2W),
+        NOP,
+        subu(V0, V0, S1),
+        sltu_op(V0, V0, S2),
+        bne(V0, ZERO, -5),
+        NOP,
+    ];
+
+    // 3. Direct signed `BLTZ` wait loop: `while ((s32)(osGetCount() - target) < 0) {}`
+    let prog_bltz = [
+        jal(CALLEE_3W),
+        NOP,
+        addiu(S1, V0, 2700),
+        jal(CALLEE_3W),
+        NOP,
+        subu(T0, V0, S1),
+        bltz(T0, -4),
+        NOP,
+    ];
+
+    // 4. Signed `SLT` wait loop crossing 0x7FFF_FFFF -> 0x8000_0000 and u32::MAX -> 0 wrap!
+    let prog_wrap = [
+        lui(T0, 0xFFFF),
+        ori(T0, T0, 0xF800),
+        mtc0(T0, COUNT),
+        ori(S2, ZERO, 5000),
+        jal(CALLEE_2W),
+        NOP,
+        or(S1, V0, ZERO),
+        jal(CALLEE_2W),
+        NOP,
+        subu(T1, V0, S1),
+        slt_op(AT, T1, S2),
+        bne(AT, ZERO, -5),
+        NOP,
+    ];
+
+    // 5. COP0 COMPARE interrupt fires mid-spin -> must wake up at exact cycle, run handler, finish spin!
+    let prog_timer_irq = [
+        mfc0(T0, COUNT),
+        addiu(T0, T0, 1200),
+        mtc0(T0, COMPARE),
+        ori(T0, ZERO, (IP_TIMER | IE) as u16),
+        mtc0(T0, STATUS),
+        ori(S2, ZERO, 4500),
+        jal(CALLEE_3W),
+        NOP,
+        or(S1, V0, ZERO),
+        jal(CALLEE_3W),
+        NOP,
+        subu(T1, V0, S1),
+        sltu_op(AT, T1, S2),
+        bne(AT, ZERO, -5),
+        NOP,
+    ];
+
+    // 6. Negative test: callee with impure delay slot (`addiu t7, t7, 1`) must NOT fold, still bit-exact!
+    let prog_bad_callee = [
+        ori(S2, ZERO, 600),
+        jal(CALLEE_3W),
+        NOP,
+        or(S1, V0, ZERO),
+        jal(CALLEE_BAD),
+        NOP,
+        subu(T1, V0, S1),
+        sltu_op(AT, T1, S2),
+        bne(AT, ZERO, -5),
+        NOP,
+    ];
+
+    for (name, prog, irq, expect_fold) in [
+        ("osGetCount_3w", &prog_3w[..], false, true),
+        ("osGetCount_2w", &prog_2w[..], false, true),
+        ("osGetCount_bltz", &prog_bltz[..], false, true),
+        ("osGetCount_wrap", &prog_wrap[..], false, true),
+        ("osGetCount_timer_irq", &prog_timer_irq[..], true, true),
+        ("osGetCount_impure_reject", &prog_bad_callee[..], false, false),
+    ] {
+        let rom = build_rom(prog, irq);
+        // Test across tight partial budgets AND full frame budgets to verify wakeup at every boundary.
+        for budget in [17u64, 53, 500, 200_000] {
+            let mut fast = cartridge::load(&rom, 4).unwrap();
+            let mut slow = cartridge::load(&rom, 4).unwrap();
+            let frames = if budget < 1000 { 1 } else { 2 };
+            for f in 0..frames {
+                let rf = fast.step_frame_fast(Pad::default(), budget);
+                let rs = slow.step_frame(Pad::default(), budget);
+                assert_eq!(rf, rs, "{name} budget={budget} frame {f} result");
+                assert_identical(&slow, &fast, &format!("{name} budget={budget} frame {f}"));
+            }
+            if budget == 200_000 {
+                assert_eq!(fast.cpu().gpr[S7 as usize], 1, "{name} did not exit spin loop");
+                if irq {
+                    assert_eq!(fast.cpu().gpr[S6 as usize], 1, "{name} timer IRQ did not fire");
+                }
+                if !expect_fold {
+                    assert!(
+                        fast.cpu().gpr[T7 as usize] > 50,
+                        "{name} impure callee side effect missing"
+                    );
+                }
+            }
+        }
+        if expect_fold {
+            // Confirm folding actually happens DURING the spin loop (before the trailing `b .; nop`).
+            let mut fast = cartridge::load(&rom, 4).unwrap();
+            let _ = fast.step_frame_fast(Pad::default(), 2_000);
+            assert!(
+                fast.frame_profile().idle_steps > 800,
+                "{name} expected osGetCount spin to fold, got idle_steps={}",
+                fast.frame_profile().idle_steps
+            );
+        }
+    }
+}

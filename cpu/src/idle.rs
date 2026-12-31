@@ -78,6 +78,16 @@ fn is_mtc0_status(word: u32) -> bool {
     (word >> 26) == 16 && (word & 0x03E0_FFFF) == ((4 << 21) | (cop0::STATUS << 11))
 }
 
+#[inline(always)]
+fn is_jal(word: u32) -> bool {
+    (word >> 26) == 3
+}
+
+#[inline(always)]
+fn decode_jal_target(word: u32, delay_pc: u64) -> u64 {
+    (delay_pc & !0x0FFF_FFFF) | ((u64::from(word) & 0x03FF_FFFF) << 2)
+}
+
 /// Returns true if `word` is an internal non-linking branch/jump (`BEQ..BGTZL`,
 /// `BLTZ`/`BGEZ`/`BLTZL`/`BGEZL`, or `J`), returning `(target_pc, is_likely)`.
 #[inline(always)]
@@ -399,24 +409,41 @@ fn detect_linear_counter(
 }
 
 struct CountPoll {
-    cnt_idx: usize,
+    iter_steps: u64,
+    cnt_step: u64,
     cnt_reg: usize,
+    jal_link: Option<u64>,
     sub_diff: Option<(usize, u32)>,
-    cmp_reg: usize,
-    cmp_val: u64,
+    cmp_write: Option<(usize, u64)>,
     max_iters: u64,
 }
 
-/// Recognize a straight-line cartridge `MFC0 COUNT` (`osGetCount()` / `osGetTime()`)
-/// spin-wait loop:
-/// - `mfc0 cnt, COUNT`
-/// - optional `subu diff, cnt, base` (where `base` is loop-invariant)
-/// - `sltu`/`sltiu` comparison against a loop-invariant limit
+/// Optional verified `JAL osGetCount` leaf-callee info for `detect_count_poll`.
+struct CountCallee {
+    jal_idx: usize,
+    link_pc: u64,
+    cnt_reg: usize,
+    callee_steps: usize,
+    /// Dynamic step offset of `MFC0 COUNT` within the callee (`0` for `mfc0; jr ra; nop`,
+    /// `1` for `jr ra; mfc0`).
+    cnt_offset_in_callee: usize,
+}
+
+/// Recognize a straight-line cartridge `MFC0 COUNT` or `JAL osGetCount`
+/// (`mfc0 rt, COUNT; jr $ra; nop` or `jr $ra; mfc0 rt, COUNT`) spin-wait loop:
+/// - `mfc0 cnt, COUNT` or `jal osGetCount; nop/cache`
+/// - optional `subu diff, cnt, base` (where `base` is loop-invariant; `diff == cnt` allowed)
+/// - `sltu`/`sltiu`/`slt`/`slti` + `BEQ`/`BEQL`/`BNE`/`BNEL` against `$0`, OR direct
+///   signed `BLTZ`/`BLTZL`/`BLEZ`/`BLEZL` on `diff`/`cnt`
 /// - optional `NOP`/`CACHE` no-ops
-/// - closing `BEQ`/`BEQL`/`BNE`/`BNEL` testing `cmp` against `$0`
 /// Monotonic within a single 32-bit sign half-interval (`sext32`), matching `detect_linear_counter`.
 #[inline(never)]
-fn detect_count_poll(words: &[u32], gpr: &[u64; 32], count_0: u32) -> Option<CountPoll> {
+fn detect_count_poll(
+    words: &[u32],
+    gpr: &[u64; 32],
+    count_0: u32,
+    callee: Option<CountCallee>,
+) -> Option<CountPoll> {
     let len = words.len();
     if len > MAX_LOOP_LEN {
         return None;
@@ -426,8 +453,29 @@ fn detect_count_poll(words: &[u32], gpr: &[u64; 32], count_0: u32) -> Option<Cou
     let mut sub: Option<(usize, usize, usize, usize)> = None; // (idx, rd, rs, rt)
     let mut cmp: Option<(usize, u32)> = None;
 
+    let (jal_skip_idx, jal_link, callee_steps, min_after_cnt_idx, cnt_step_pre) =
+        if let Some(c) = callee {
+            if c.jal_idx + 1 >= branch_idx || c.cnt_reg == 0 || c.cnt_reg == 31 {
+                return None;
+            }
+            let dslot = words[c.jal_idx + 1];
+            if dslot != 0 && (dslot >> 26) != 47 {
+                return None;
+            }
+            cnt = Some((c.jal_idx, c.cnt_reg));
+            (
+                Some(c.jal_idx),
+                Some(c.link_pc),
+                c.callee_steps,
+                c.jal_idx + 2,
+                (c.jal_idx + 2 + c.cnt_offset_in_callee) as u64,
+            )
+        } else {
+            (None, None, 0, 0, 0)
+        };
+
     for (i, &w) in words.iter().enumerate() {
-        if i == branch_idx || w == 0 || (w >> 26) == 47 {
+        if i == branch_idx || w == 0 || (w >> 26) == 47 || jal_skip_idx == Some(i) {
             continue;
         }
         if is_mfc0_count(w) {
@@ -450,10 +498,10 @@ fn detect_count_poll(words: &[u32], gpr: &[u64; 32], count_0: u32) -> Option<Cou
             }
             return None;
         }
-        // SLTU / SLTIU
-        let is_sltu = (op == 0 && (w & 0x7FF) == 43 && ((w >> 11) & 31) != 0)
-            || (op == 11 && ((w >> 16) & 31) != 0);
-        if is_sltu && i < branch_idx && cmp.is_none() {
+        // SLT / SLTU / SLTI / SLTIU
+        let is_cmp = (op == 0 && matches!(w & 0x7FF, 42 | 43) && ((w >> 11) & 31) != 0)
+            || ((op == 10 || op == 11) && ((w >> 16) & 31) != 0);
+        if is_cmp && i < branch_idx && cmp.is_none() {
             cmp = Some((i, w));
             continue;
         }
@@ -461,101 +509,140 @@ fn detect_count_poll(words: &[u32], gpr: &[u64; 32], count_0: u32) -> Option<Cou
     }
 
     let (cnt_idx, cnt_reg) = cnt?;
-    let (cmp_idx, cw) = cmp?;
-    if cnt_idx >= cmp_idx {
-        return None;
-    }
+    let after_cnt = if jal_link.is_some() { min_after_cnt_idx } else { cnt_idx + 1 };
+    let cnt_step = if jal_link.is_some() { cnt_step_pre } else { cnt_idx as u64 };
+    let iter_steps = (len + callee_steps) as u64;
 
-    let (val_reg, sub_diff) = if let Some((sub_idx, rd, rs, rt)) = sub {
-        if sub_idx <= cnt_idx || sub_idx >= cmp_idx || rs != cnt_reg || rt == cnt_reg || rt == rd {
+    let (val_reg, sub_diff, sub_base_reg, after_val) = if let Some((sub_idx, rd, rs, rt)) = sub {
+        if sub_idx < after_cnt
+            || rs != cnt_reg
+            || rt == cnt_reg
+            || rt == rd
+            || (jal_link.is_some() && (rd == 31 || rt == 31))
+        {
             return None;
         }
-        (rd, Some((rd, gpr[rt] as u32)))
+        (rd, Some((rd, gpr[rt] as u32)), Some(rt), sub_idx + 1)
     } else {
-        (cnt_reg, None)
+        (cnt_reg, None, None, after_cnt)
     };
-
-    let cop = cw >> 26;
-    let (cmp_reg, reg_on_left, limit_val) = if cop == 0 {
-        let crs = ((cw >> 21) & 31) as usize;
-        let crt = ((cw >> 16) & 31) as usize;
-        let crd = ((cw >> 11) & 31) as usize;
-        if crd == val_reg || crd == cnt_reg {
-            return None;
-        }
-        if crs == val_reg && crt != val_reg && crt != cnt_reg && crt != crd {
-            (crd, true, gpr[crt])
-        } else if crt == val_reg && crs != val_reg && crs != cnt_reg && crs != crd {
-            (crd, false, gpr[crs])
-        } else {
-            return None;
-        }
-    } else {
-        let crs = ((cw >> 21) & 31) as usize;
-        let crt = ((cw >> 16) & 31) as usize;
-        if crt == val_reg || crt == cnt_reg || crs != val_reg {
-            return None;
-        }
-        let simm = (cw as u16) as i16 as i64 as u64;
-        (crt, true, simm)
-    };
-
-    // Ensure sub base register is not clobbered by cmp_reg.
-    if let Some((_, _, _, base_reg)) = sub {
-        if base_reg == cmp_reg {
-            return None;
-        }
-    }
 
     let bw = words[branch_idx];
     let bop = bw >> 26;
     let brs = ((bw >> 21) & 31) as usize;
     let brt = ((bw >> 16) & 31) as usize;
-    let want_true = match bop {
-        5 | 21 if (brs == cmp_reg && brt == 0) || (brt == cmp_reg && brs == 0) => true,
-        4 | 20 if (brs == cmp_reg && brt == 0) || (brt == cmp_reg && brs == 0) => false,
-        _ => return None,
-    };
 
-    let c0 = count_0.wrapping_add(cnt_idx as u32);
-    let base_u32 = sub_diff.map_or(0, |(_, b)| b);
-    let v0 = c0.wrapping_sub(base_u32);
-    let u0 = u128::from(sext32(u64::from(v0)));
-    let lim = u128::from(limit_val);
-    let hmax: u128 = if (v0 as i32) >= 0 {
-        0x7FFF_FFFF
-    } else {
-        u128::from(u64::MAX)
-    };
-    let step = len as u64;
-    let max_iters = if reg_on_left && want_true {
-        // u < lim
-        if u0 >= lim {
+    let (is_unsigned, reg_on_left, want_true, limit_val, cmp_write) = if let Some((cmp_idx, cw)) =
+        cmp
+    {
+        if cmp_idx < after_val {
             return None;
         }
-        let hi = lim.min(hmax + 1);
-        let dist = (hi - u0) as u64;
-        dist.div_ceil(step)
-    } else if !reg_on_left && !want_true {
-        // u <= lim
-        if u0 > lim {
+        let cop = cw >> 26;
+        let (cmp_reg, uns, on_left, lim_val) = if cop == 0 {
+            let crs = ((cw >> 21) & 31) as usize;
+            let crt = ((cw >> 16) & 31) as usize;
+            let crd = ((cw >> 11) & 31) as usize;
+            if jal_link.is_some() && crd == 31 {
+                return None;
+            }
+            let uns = (cw & 63) == 43;
+            let inv_reg = |r: usize| {
+                r != val_reg
+                    && r != cnt_reg
+                    && r != crd
+                    && !(jal_link.is_some() && r == 31)
+            };
+            if crs == val_reg && inv_reg(crt) {
+                (crd, uns, true, gpr[crt])
+            } else if crt == val_reg && inv_reg(crs) {
+                (crd, uns, false, gpr[crs])
+            } else {
+                return None;
+            }
+        } else {
+            let crs = ((cw >> 21) & 31) as usize;
+            let crt = ((cw >> 16) & 31) as usize;
+            if crs != val_reg || (jal_link.is_some() && crt == 31) {
+                return None;
+            }
+            let simm = (cw as u16) as i16 as i64 as u64;
+            (crt, cop == 11, true, simm)
+        };
+        if sub_base_reg == Some(cmp_reg) {
             return None;
         }
-        let hi = (lim + 1).min(hmax + 1);
-        let dist = (hi - u0) as u64;
-        dist.div_ceil(step)
+        let want_t = match bop {
+            5 | 21 if (brs == cmp_reg && brt == 0) || (brt == cmp_reg && brs == 0) => true,
+            4 | 20 if (brs == cmp_reg && brt == 0) || (brt == cmp_reg && brs == 0) => false,
+            _ => return None,
+        };
+        (uns, on_left, want_t, lim_val, Some((cmp_reg, u64::from(want_t))))
+    } else if bop == 1 && (brt == 0 || brt == 2) && brs == val_reg {
+        // BLTZ / BLTZL: (v as i32) < 0
+        (false, true, true, 0u64, None)
+    } else if (bop == 6 || bop == 22) && brt == 0 && brs == val_reg {
+        // BLEZ / BLEZL: (v as i32) <= 0
+        (false, false, false, 0u64, None)
     } else {
         return None;
+    };
+
+    let c0 = count_0.wrapping_add(cnt_step as u32);
+    let base_u32 = sub_diff.map_or(0, |(_, b)| b);
+    let v0 = c0.wrapping_sub(base_u32);
+    let max_iters = if is_unsigned {
+        let u0 = u128::from(sext32(u64::from(v0)));
+        let lim = u128::from(limit_val);
+        let hmax: u128 = if (v0 as i32) >= 0 {
+            0x7FFF_FFFF
+        } else {
+            u128::from(u64::MAX)
+        };
+        if reg_on_left && want_true {
+            if u0 >= lim {
+                return None;
+            }
+            let hi = lim.min(hmax + 1);
+            ((hi - u0) as u64).div_ceil(iter_steps)
+        } else if !reg_on_left && !want_true {
+            if u0 > lim {
+                return None;
+            }
+            let hi = (lim + 1).min(hmax + 1);
+            ((hi - u0) as u64).div_ceil(iter_steps)
+        } else {
+            return None;
+        }
+    } else {
+        let s0 = (v0 as i32) as i64;
+        let lim = limit_val as i64;
+        if reg_on_left && want_true {
+            if s0 >= lim {
+                return None;
+            }
+            let hi = lim.min(i32::MAX as i64 + 1);
+            ((hi - s0) as u64).div_ceil(iter_steps)
+        } else if !reg_on_left && !want_true {
+            if s0 > lim {
+                return None;
+            }
+            let hi = lim.saturating_add(1).min(i32::MAX as i64 + 1);
+            ((hi - s0) as u64).div_ceil(iter_steps)
+        } else {
+            return None;
+        }
     };
     if max_iters == 0 {
         return None;
     }
     Some(CountPoll {
-        cnt_idx,
+        iter_steps,
+        cnt_step,
         cnt_reg,
+        jal_link,
         sub_diff,
-        cmp_reg,
-        cmp_val: u64::from(want_true),
+        cmp_write,
         max_iters,
     })
 }
@@ -583,20 +670,20 @@ struct Reads {
     ai: bool,
 }
 
-/// Tiny overlay tracking at most `MAX_PATH_STEPS` modified GPRs during dry-run,
-/// avoiding a 256-byte GPR array copy and compare on non-idle loops.
+/// Tiny slice-backed overlay tracking modified GPRs during dry-run, avoiding
+/// both a 256-byte GPR array copy and generic monomorphization of `dry_exec_pure`.
 struct GprOverlay<'a> {
     base: &'a [u64; 32],
-    writes: [(usize, u64); MAX_PATH_STEPS],
+    writes: &'a mut [(usize, u64)],
     count: usize,
 }
 
 impl<'a> GprOverlay<'a> {
     #[inline(always)]
-    fn new(base: &'a [u64; 32]) -> Self {
+    fn new(base: &'a [u64; 32], writes: &'a mut [(usize, u64)]) -> Self {
         Self {
             base,
-            writes: [(0, 0); MAX_PATH_STEPS],
+            writes,
             count: 0,
         }
     }
@@ -1085,6 +1172,7 @@ impl Machine {
         } else {
             let delay_pc = pc_0.wrapping_add(4 * (len as u64 - 1));
             let same_page = (pc_0 & !0xFFF) == (delay_pc & !0xFFF);
+            let mut same_page_phys: Option<usize> = None;
             if same_page {
                 let Some(phys_0) = self.translate_readonly(pc_0, 4) else {
                     return Ok(0);
@@ -1095,33 +1183,61 @@ impl Machine {
                 {
                     return Ok(0);
                 }
-                let code_bytes = &self.ram[phys_start..phys_start + 4 * len];
-                let read_word = |idx: usize| -> u32 {
-                    let off = idx * 4;
-                    u32::from_be_bytes([
-                        code_bytes[off],
-                        code_bytes[off + 1],
-                        code_bytes[off + 2],
-                        code_bytes[off + 3],
-                    ])
-                };
-                let mut need_extended = false;
-                for i in 0..branch_idx {
-                    let w = read_word(i);
-                    if !is_pure_body_op(w, is_cartridge) {
-                        if is_mfc0_count(w)
-                            || is_mtc0_status(w)
-                            || decode_internal_branch(w, pc_0.wrapping_add(4 * (i as u64 + 1)))
-                                .is_some()
-                        {
-                            need_extended = true;
-                            break;
-                        }
-                        return Ok(0);
-                    }
-                    words[i] = w;
+                same_page_phys = Some(phys_start);
+            }
+            let read_word = |idx: usize| -> Option<u32> {
+                if let Some(phys_start) = same_page_phys {
+                    let off = phys_start + idx * 4;
+                    Some(u32::from_be_bytes([
+                        self.ram[off],
+                        self.ram[off + 1],
+                        self.ram[off + 2],
+                        self.ram[off + 3],
+                    ]))
+                } else {
+                    self.read_ram_word_readonly(pc_0.wrapping_add(4 * idx as u64))
                 }
-                if need_extended {
+            };
+            let mut need_extended = false;
+            for i in 0..branch_idx {
+                let Some(w) = read_word(i) else {
+                    return Ok(0);
+                };
+                if !is_pure_body_op(w, is_cartridge) {
+                    if is_mfc0_count(w)
+                        || is_mtc0_status(w)
+                        || (!rsp_active
+                            && is_cartridge
+                            && is_jal(w)
+                            && self
+                                .match_os_get_count_callee(decode_jal_target(
+                                    w,
+                                    pc_0.wrapping_add(4 * (i as u64 + 1)),
+                                ))
+                                .is_some())
+                        || decode_internal_branch(w, pc_0.wrapping_add(4 * (i as u64 + 1)))
+                            .is_some()
+                    {
+                        need_extended = true;
+                        break;
+                    }
+                    return Ok(0);
+                }
+                words[i] = w;
+            }
+            if need_extended {
+                return self.try_fold_branching_or_cop0_idle(
+                    pc_0,
+                    back_bytes,
+                    remaining_budget,
+                    rsp_active,
+                );
+            }
+            let Some(delay_word) = read_word(len - 1) else {
+                return Ok(0);
+            };
+            if !is_pure_body_op(delay_word, is_cartridge) {
+                if is_mtc0_status(delay_word) {
                     return self.try_fold_branching_or_cop0_idle(
                         pc_0,
                         back_bytes,
@@ -1129,100 +1245,28 @@ impl Machine {
                         rsp_active,
                     );
                 }
-                let delay_word = read_word(len - 1);
-                if !is_pure_body_op(delay_word, is_cartridge) {
-                    if is_mtc0_status(delay_word) {
-                        return self.try_fold_branching_or_cop0_idle(
-                            pc_0,
-                            back_bytes,
-                            remaining_budget,
-                            rsp_active,
-                        );
-                    }
-                    return Ok(0);
-                }
-                words[len - 1] = delay_word;
-                let branch_word = read_word(branch_idx);
-                if !is_loop_branch_to(branch_word, delay_pc, pc_0) {
-                    return Ok(0);
-                }
-                words[branch_idx] = branch_word;
-                let trivial = len == 2
-                    && words[1] == 0
-                    && (words[0] == 0x1000_FFFF || (words[0] >> 26) == 2);
-                if trivial {
+                return Ok(0);
+            }
+            words[len - 1] = delay_word;
+            let Some(branch_word) = read_word(branch_idx) else {
+                return Ok(0);
+            };
+            if !is_loop_branch_to(branch_word, delay_pc, pc_0) {
+                return Ok(0);
+            }
+            words[branch_idx] = branch_word;
+            let trivial = len == 2
+                && words[1] == 0
+                && (words[0] == 0x1000_FFFF || (words[0] >> 26) == 2);
+            if trivial {
+                if let Some(phys_start) = same_page_phys {
                     self.trivial_spin_pc = pc_0;
                     self.trivial_spin_phys = phys_start;
                     self.trivial_spin_epoch = self.dirty.code_epoch();
                     self.trivial_spin_tlb_gen = tlb_gen;
                 }
-                trivial
-            } else {
-                let read_word_at = |idx: usize| -> Option<u32> {
-                    let va = pc_0.wrapping_add(4 * idx as u64);
-                    let p = self.translate_readonly(va, 4)? as usize;
-                    if !crate::in_ram(p, 4, self.ram.len()) || self.rdp_guard_overlaps(p, 4) {
-                        return None;
-                    }
-                    Some(u32::from_be_bytes([
-                        self.ram[p],
-                        self.ram[p + 1],
-                        self.ram[p + 2],
-                        self.ram[p + 3],
-                    ]))
-                };
-                let mut need_extended = false;
-                for i in 0..branch_idx {
-                    let Some(w) = read_word_at(i) else {
-                        return Ok(0);
-                    };
-                    if !is_pure_body_op(w, is_cartridge) {
-                        if is_mfc0_count(w)
-                            || is_mtc0_status(w)
-                            || decode_internal_branch(w, pc_0.wrapping_add(4 * (i as u64 + 1)))
-                                .is_some()
-                        {
-                            need_extended = true;
-                            break;
-                        }
-                        return Ok(0);
-                    }
-                    words[i] = w;
-                }
-                if need_extended {
-                    return self.try_fold_branching_or_cop0_idle(
-                        pc_0,
-                        back_bytes,
-                        remaining_budget,
-                        rsp_active,
-                    );
-                }
-                let Some(delay_word) = read_word_at(len - 1) else {
-                    return Ok(0);
-                };
-                if !is_pure_body_op(delay_word, is_cartridge) {
-                    if is_mtc0_status(delay_word) {
-                        return self.try_fold_branching_or_cop0_idle(
-                            pc_0,
-                            back_bytes,
-                            remaining_budget,
-                            rsp_active,
-                        );
-                    }
-                    return Ok(0);
-                }
-                words[len - 1] = delay_word;
-                let Some(branch_word) = read_word_at(branch_idx) else {
-                    return Ok(0);
-                };
-                if !is_loop_branch_to(branch_word, delay_pc, pc_0) {
-                    return Ok(0);
-                }
-                words[branch_idx] = branch_word;
-                len == 2
-                    && words[1] == 0
-                    && (words[0] == 0x1000_FFFF || (words[0] >> 26) == 2)
             }
+            trivial
         };
 
         // Pure dry-run of one full iteration to verify:
@@ -1237,7 +1281,8 @@ impl Machine {
         let counter = if is_trivial_spin {
             None
         } else {
-            let mut gpr = GprOverlay::new(&self.cpu.gpr);
+            let mut gpr_buf = [(0usize, 0u64); MAX_LOOP_LEN];
+            let mut gpr = GprOverlay::new(&self.cpu.gpr, &mut gpr_buf);
             for (i, &word) in words[..len].iter().enumerate() {
                 if i == branch_idx {
                     let rs = ((word >> 21) & 31) as usize;
@@ -1355,8 +1400,35 @@ impl Machine {
         ]))
     }
 
+    /// Recognize an exact LibUltra `osGetCount` leaf callee at `callee_pc`:
+    /// - 2-word scheduled form: `jr $ra; mfc0 rt, COUNT` -> `(rt, 2, 1)`
+    /// - 3-word canonical form: `mfc0 rt, COUNT; jr $ra; nop` -> `(rt, 3, 0)`
+    #[inline]
+    fn match_os_get_count_callee(&self, callee_pc: u64) -> Option<(usize, usize, usize)> {
+        const JR_RA: u32 = 0x03E0_0008;
+        let w0 = self.read_ram_word_readonly(callee_pc)?;
+        if w0 == JR_RA {
+            let w1 = self.read_ram_word_readonly(callee_pc.wrapping_add(4))?;
+            if is_mfc0_count(w1) {
+                let rt = ((w1 >> 16) & 31) as usize;
+                if rt != 0 && rt != 31 {
+                    return Some((rt, 2, 1));
+                }
+            }
+        } else if is_mfc0_count(w0) {
+            let rt = ((w0 >> 16) & 31) as usize;
+            if rt != 0 && rt != 31 {
+                let w1 = self.read_ram_word_readonly(callee_pc.wrapping_add(4))?;
+                if w1 == JR_RA && self.read_ram_word_readonly(callee_pc.wrapping_add(8))? == 0 {
+                    return Some((rt, 3, 0));
+                }
+            }
+        }
+        None
+    }
+
     /// Extended exact idle folding for:
-    /// 1. Cartridge `MFC0 COUNT` (`osGetCount()` / `osGetTime()`) polling loops (<= 8 words).
+    /// 1. Cartridge `MFC0 COUNT` / `JAL osGetCount` (`osGetCount()` / `osGetTime()`) polling loops.
     /// 2. Forward-branching pure fixed-point polling loops (up to 17 words / 20 dynamic steps,
     ///    such as multi-flag wait loops skipping cold `JAL`s) and balanced `MTC0 STATUS`
     ///    (`osSetIntMask()`) save/restore spin-wait loops.
@@ -1373,7 +1445,7 @@ impl Machine {
         let delay_pc = pc_0.wrapping_add(back_bytes);
         let branch_pc = delay_pc.wrapping_sub(4);
 
-        // 1. Cartridge `MFC0 COUNT` polling loop (`<= 8` words, `!rsp_active`).
+        // 1. Cartridge `MFC0 COUNT` or `JAL osGetCount` polling loop (`<= 8` words, `!rsp_active`).
         if !rsp_active && is_cartridge && back_bytes <= MAX_STRAIGHT_BACK_BYTES {
             let len = (back_bytes as usize >> 2) + 1;
             if remaining_budget >= len as u64 {
@@ -1381,6 +1453,7 @@ impl Machine {
                     let mut words = [0u32; MAX_LOOP_LEN];
                     let mut ok = true;
                     let mut has_count = false;
+                    let mut jal_callee: Option<CountCallee> = None;
                     for i in 0..len {
                         let Some(w) = self.read_ram_word_readonly(pc_0.wrapping_add(4 * i as u64))
                         else {
@@ -1389,27 +1462,59 @@ impl Machine {
                         };
                         if is_mfc0_count(w) {
                             has_count = true;
+                        } else if is_jal(w) {
+                            if jal_callee.is_some() || i + 1 >= len - 2 {
+                                ok = false;
+                                break;
+                            }
+                            let d_pc = pc_0.wrapping_add(4 * (i as u64 + 1));
+                            let tgt = decode_jal_target(w, d_pc);
+                            let Some((cnt_reg, callee_steps, cnt_offset_in_callee)) =
+                                self.match_os_get_count_callee(tgt)
+                            else {
+                                ok = false;
+                                break;
+                            };
+                            jal_callee = Some(CountCallee {
+                                jal_idx: i,
+                                link_pc: d_pc.wrapping_add(4),
+                                cnt_reg,
+                                callee_steps,
+                                cnt_offset_in_callee,
+                            });
                         }
                         words[i] = w;
                     }
-                    if ok && has_count && is_loop_branch_to(words[len - 2], delay_pc, pc_0) {
-                        if let Some(poll) = detect_count_poll(&words[..len], &self.cpu.gpr, sys.count)
+                    if ok
+                        && (has_count ^ jal_callee.is_some())
+                        && is_loop_branch_to(words[len - 2], delay_pc, pc_0)
+                    {
+                        if let Some(poll) =
+                            detect_count_poll(&words[..len], &self.cpu.gpr, sys.count, jal_callee)
                         {
                             let reads = Reads::default();
-                            let safe_steps =
-                                self.compute_idle_safe_steps(remaining_budget, len as u64, &reads);
-                            let iters = (safe_steps / len as u64).min(poll.max_iters);
+                            let safe_steps = self.compute_idle_safe_steps(
+                                remaining_budget,
+                                poll.iter_steps,
+                                &reads,
+                            );
+                            let iters = (safe_steps / poll.iter_steps).min(poll.max_iters);
                             if iters > 0 {
-                                let folded = iters * (len as u64);
+                                let folded = iters * poll.iter_steps;
                                 let c_last = sys.count.wrapping_add(
-                                    ((iters - 1) * (len as u64) + poll.cnt_idx as u64) as u32,
+                                    ((iters - 1) * poll.iter_steps + poll.cnt_step) as u32,
                                 );
+                                if let Some(ra) = poll.jal_link {
+                                    self.cpu.gpr[31] = ra;
+                                }
                                 self.cpu.gpr[poll.cnt_reg] = sext32(u64::from(c_last));
                                 if let Some((diff_reg, base_u32)) = poll.sub_diff {
                                     self.cpu.gpr[diff_reg] =
                                         sext32(u64::from(c_last.wrapping_sub(base_u32)));
                                 }
-                                self.cpu.gpr[poll.cmp_reg] = poll.cmp_val;
+                                if let Some((cmp_reg, cmp_val)) = poll.cmp_write {
+                                    self.cpu.gpr[cmp_reg] = cmp_val;
+                                }
                                 self.commit_idle_clocks(folded);
                                 return Ok(folded);
                             }
@@ -1421,6 +1526,20 @@ impl Machine {
         }
 
         // 2. Forward-branching pure fixed-point polling loop (and/or balanced `MTC0 STATUS`).
+        // Quick pre-screen the closing branch and its delay slot before zeroing stack buffers,
+        // rejecting store/non-loop back-branches cheaply.
+        let Some(closing_word) = self.read_ram_word_readonly(branch_pc) else {
+            return Ok(0);
+        };
+        if !is_loop_branch_to(closing_word, delay_pc, pc_0) {
+            return Ok(0);
+        }
+        let Some(closing_delay_word) = self.read_ram_word_readonly(delay_pc) else {
+            return Ok(0);
+        };
+        if !is_pure_body_op(closing_delay_word, is_cartridge) && !is_mtc0_status(closing_delay_word) {
+            return Ok(0);
+        }
         let mut path = [PathStep::default(); MAX_PATH_STEPS];
         let mut path_len = 0usize;
         let mut reads = Reads::default();
@@ -1430,7 +1549,8 @@ impl Machine {
         let mut touched_status = false;
 
         let ok = {
-            let mut gpr = GprOverlay::new(&self.cpu.gpr);
+            let mut gpr_buf = [(0usize, 0u64); MAX_PATH_STEPS];
+            let mut gpr = GprOverlay::new(&self.cpu.gpr, &mut gpr_buf);
             let mut cur = pc_0;
             let mut closed = false;
             loop {
@@ -1797,7 +1917,7 @@ impl Machine {
         }
         let mut writes = [(0usize, 0u64); MAX_PATH_STEPS];
         let count = {
-            let mut gpr = GprOverlay::new(&self.cpu.gpr);
+            let mut gpr = GprOverlay::new(&self.cpu.gpr, &mut writes);
             let mut reads = Reads::default();
             for step in &path[from..to] {
                 if !step.is_branch {
@@ -1805,7 +1925,6 @@ impl Machine {
                     debug_assert!(ok, "verified path step failed");
                 }
             }
-            writes[..gpr.count].copy_from_slice(&gpr.writes[..gpr.count]);
             gpr.count
         };
         for &(r, v) in &writes[..count] {
@@ -1828,7 +1947,7 @@ impl Machine {
         let branch_idx = len - 2;
         let mut writes = [(0usize, 0u64); MAX_LOOP_LEN];
         let count = {
-            let mut gpr = GprOverlay::new(&self.cpu.gpr);
+            let mut gpr = GprOverlay::new(&self.cpu.gpr, &mut writes);
             let mut reads = Reads::default();
             for (i, &word) in words.iter().enumerate().take(to).skip(from) {
                 if i != branch_idx {
@@ -1836,7 +1955,6 @@ impl Machine {
                     debug_assert!(ok, "verified loop instruction failed");
                 }
             }
-            writes[..gpr.count].copy_from_slice(&gpr.writes[..gpr.count]);
             gpr.count
         };
         for &(r, v) in &writes[..count] {

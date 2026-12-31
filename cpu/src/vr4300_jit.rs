@@ -124,8 +124,8 @@ const PROFILE_FRAMES: u32 = 6;
 /// (extends automatically if the frame is quiet and collects fewer than 200 samples).
 const REPROFILE_FRAMES: u32 = 1;
 /// Maximum deterministic phase-change re-profile attempts per session (allows boot ->
-/// logo -> gameplay transitions while bounding compile churn).
-const MAX_REPROFILE_ATTEMPTS: u32 = 2;
+/// logo -> title -> gameplay transitions while bounding compile churn via backoff).
+const MAX_REPROFILE_ATTEMPTS: u32 = 3;
 /// Initial cooldown in emulated frames between dead-module phase-change re-profiles.
 const INIT_REPROFILE_COOLDOWN: u32 = 24;
 /// Initial cooldown in emulated frames after detaching an unprofitable early-phase module.
@@ -321,6 +321,10 @@ pub struct Vr4300Jit {
     /// Most recently attached plan + hash, preserved across restore-driven invalidations
     /// so rollback replay re-offers it from host cache if live RAM still matches.
     last_plan: Option<(PendingPlan, u64)>,
+    /// Most recent module that passed the `hits == 512` profitability check, so a
+    /// speculative phase-change re-profile that fails profitability rolls back instantly
+    /// from the host's Wasm cache instead of detaching JIT for a long cooldown.
+    prev_profitable: Option<(PendingPlan, u64)>,
     /// Active attached Wasm `__indirect_function_table` index (`0` = none).
     pub fn_idx: u32,
     pub active_hash: u64,
@@ -341,6 +345,15 @@ pub struct Vr4300Jit {
     /// no overlapping RDP/AI hazard).
     pub safe_store_map: Box<[u8; SAFE_MAP_LEN]>,
     pub safe_map_key: (u32, usize, usize, usize, usize, usize, usize),
+    /// Fast-path generation: equals `safe_gen` whenever `c_len == 0 && z_len == 0` and
+    /// `safe_map_ai_lo..=safe_map_ai_hi` bounds the cleared AI hazard range (`0..0` when
+    /// no AI hazard is active). Keeps `sync_safe_store_map` inline check to 4 ops.
+    safe_map_fast_gen: u32,
+    safe_map_ai_lo: usize,
+    safe_map_ai_hi: usize,
+    /// True if `safe_store_map` may contain any non-zero byte (avoids redundant wipes across
+    /// back-to-back invalidations/restores).
+    safe_map_nonempty: bool,
     /// Cached bitmask of active pages NOT overlapping active RDP_GUARD buffers.
     pub rdp_page_mask: u64,
     pub rdp_mask_key: (usize, usize, usize, usize),
@@ -397,6 +410,7 @@ impl Vr4300Jit {
             pending_hash: 0,
             pending_plan: None,
             last_plan: None,
+            prev_profitable: None,
             fn_idx: 0,
             active_hash: 0,
             active_fpu_fr: true,
@@ -408,6 +422,10 @@ impl Vr4300Jit {
             jit_check_epoch: 0,
             safe_store_map: Box::new([0u8; SAFE_MAP_LEN]),
             safe_map_key: (u32::MAX, usize::MAX, 0, usize::MAX, 0, usize::MAX, 0),
+            safe_map_fast_gen: 0,
+            safe_map_ai_lo: 0,
+            safe_map_ai_hi: 0,
+            safe_map_nonempty: false,
             rdp_page_mask: u64::MAX,
             rdp_mask_key: (usize::MAX, 0, 0, 0),
             tlb_mask: 0,
@@ -450,12 +468,20 @@ impl Vr4300Jit {
         self.pending_hash = 0;
         self.pending_plan = None;
         self.lut.lut.fill(0xFFFF_FFFFu64);
-        self.lut.data_tlb_cache.fill(0xFFFF_FFFFu64);
-        self.lut.data_tlb_count = 0;
+        if self.lut.data_tlb_count != 0 {
+            self.lut.data_tlb_cache.fill(0xFFFF_FFFFu64);
+            self.lut.data_tlb_count = 0;
+        }
         self.tlb_mask = 0;
         self.tlb_mask_gen = 0;
-        self.safe_store_map.fill(0);
+        if self.safe_map_nonempty {
+            self.safe_store_map.fill(0);
+            self.safe_map_nonempty = false;
+        }
         self.safe_map_key = (u32::MAX, usize::MAX, 0, usize::MAX, 0, usize::MAX, 0);
+        self.safe_map_fast_gen = 0;
+        self.safe_map_ai_lo = 0;
+        self.safe_map_ai_hi = 0;
         self.rdp_page_mask = u64::MAX;
         self.rdp_mask_key = (usize::MAX, 0, 0, 0);
         self.hits = 0;
@@ -473,6 +499,7 @@ impl Vr4300Jit {
 
     pub(crate) fn invalidate(&mut self, dirty: &crate::pages::DirtyPages) {
         self.last_plan = None;
+        self.prev_profitable = None;
         self.no_plan_wait = 0;
         self.no_plan_cooldown = 0;
         self.pause_cooldown = 0;
@@ -510,15 +537,27 @@ impl Vr4300Jit {
             true
         } else {
             self.pause_cooldown = 0;
+            if self.last_plan.is_some() {
+                self.prev_profitable = self.last_plan.clone();
+            }
             false
         }
     }
 
     /// Detach an unprofitable early-phase module and schedule a deterministic frame-counted
     /// cooldown + re-profile cycle (never permanently disabling JIT for the session and never
-    /// consulting wall-clock time, per `LLP 0001#d2` and `LLP 0002#d1`).
+    /// consulting wall-clock time, per `LLP 0001#d2` and `LLP 0002#d1`). If this module
+    /// replaced an earlier proven-profitable module, restore that module from host cache
+    /// instead of blacking out JIT for a cooldown window.
     #[cfg(any(test, target_arch = "wasm32"))]
     pub(crate) fn pause_for_cooldown(&mut self, dirty: &crate::pages::DirtyPages) {
+        if let Some(prev) = self.prev_profitable.take() {
+            self.detach_active(dirty);
+            self.last_plan = Some(prev);
+            self.collecting = false;
+            self.reprofile_attempts = MAX_REPROFILE_ATTEMPTS;
+            return;
+        }
         self.last_plan = None;
         self.detach_active(dirty);
         self.collecting = false;
@@ -600,10 +639,17 @@ impl Vr4300Jit {
         // only unrelated data. Only check_pages_clean can acknowledge that epoch.
         self.tlb_mask = 0;
         self.tlb_mask_gen = 0;
-        self.lut.data_tlb_cache.fill(0xFFFF_FFFFu64);
-        self.lut.data_tlb_count = 0;
-        self.safe_store_map.fill(0);
+        if self.lut.data_tlb_count != 0 {
+            self.lut.data_tlb_cache.fill(0xFFFF_FFFFu64);
+            self.lut.data_tlb_count = 0;
+        }
+        // Defer the `safe_store_map` clear to the next `sync_safe_store_map`, which
+        // clears only the active `ram_len >> SAFE_MAP_SHIFT` prefix once (avoiding an
+        // eager 8 KiB wipe followed immediately by another 4 KiB wipe).
         self.safe_map_key = (u32::MAX, usize::MAX, 0, usize::MAX, 0, usize::MAX, 0);
+        self.safe_map_fast_gen = 0;
+        self.safe_map_ai_lo = 0;
+        self.safe_map_ai_hi = 0;
         self.rdp_page_mask = u64::MAX;
         self.rdp_mask_key = (usize::MAX, 0, 0, 0);
     }
@@ -628,8 +674,32 @@ impl Vr4300Jit {
     /// and the active AI DMA buffer. Quantizes hazard bounds to 4 KiB page ranges and clears
     /// only newly overlapping hazard pages when `safe_gen` is unchanged, avoiding full-map
     /// wipes as AI DMA advances by 4 bytes per audio sample.
-    #[inline]
+    #[inline(always)]
     pub fn sync_safe_store_map(
+        &mut self,
+        safe_gen: u32,
+        ram_len: usize,
+        c_lo: usize,
+        c_len: usize,
+        z_lo: usize,
+        z_len: usize,
+        ai_lo: usize,
+        ai_len: usize,
+    ) {
+        if safe_gen != 0
+            && safe_gen == self.safe_map_fast_gen
+            && (c_len | z_len) == 0
+            && (ai_lo & !7) >= self.safe_map_ai_lo
+            && (ai_lo.saturating_add(ai_len).saturating_add(7) & !7) <= self.safe_map_ai_hi
+        {
+            return;
+        }
+        self.sync_safe_store_map_slow(safe_gen, ram_len, c_lo, c_len, z_lo, z_len, ai_lo, ai_len);
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn sync_safe_store_map_slow(
         &mut self,
         safe_gen: u32,
         ram_len: usize,
@@ -665,9 +735,11 @@ impl Vr4300Jit {
             return;
         }
         if safe_gen != self.safe_map_key.0 {
-            let active_subs = (ram_len >> SAFE_MAP_SHIFT).min(SAFE_MAP_LEN);
-            self.safe_store_map[..active_subs].fill(0);
-        } else {
+            if self.safe_map_nonempty {
+                let active_subs = (ram_len >> SAFE_MAP_SHIFT).min(SAFE_MAP_LEN);
+                self.safe_store_map[..active_subs].fill(0);
+            }
+        } else if self.safe_map_nonempty {
             // `safe_gen` is unchanged, so every `1` entry already satisfies
             // `!code_clean && non_compiled_subblock && dirty`; only clear pages overlapping
             // the newly active RDP/AI hazard ranges.
@@ -679,7 +751,23 @@ impl Vr4300Jit {
                 }
             }
         }
+        // Any subsequent burst may populate entries via `safe_map_ptr` directly.
+        self.safe_map_nonempty = true;
         self.safe_map_key = key;
+        if (c_len | z_len) == 0 && (ai_len == 0 || (a0 <= a1 && a1 < SAFE_MAP_PAGES)) {
+            self.safe_map_fast_gen = safe_gen;
+            if ai_len == 0 {
+                self.safe_map_ai_lo = 0;
+                self.safe_map_ai_hi = 0;
+            } else {
+                self.safe_map_ai_lo = a0 << 12;
+                self.safe_map_ai_hi = (a1 + 1) << 12;
+            }
+        } else {
+            self.safe_map_fast_gen = 0;
+            self.safe_map_ai_lo = 0;
+            self.safe_map_ai_hi = 0;
+        }
     }
 
     /// Uniformly sample PC `(vpc, ppage)` across all `PROFILE_FRAMES`.
@@ -797,15 +885,16 @@ impl Vr4300Jit {
                 return false;
             }
         }
-        // Fast zero-hit boot escape: if the freshly attached module has NEVER been entered
-        // (`self.hits == 0`) after 4 emulated frames while accumulating >= 8,000 burst lookup
-        // misses (e.g. IPL3/boot stub finished and cold-boot decompression started), re-profile
-        // immediately instead of waiting 72 frames.
-        if !self.collecting
-            && self.pending_hash == 0
-            && self.fn_idx != 0
-            && self.jit_steps < 50_000
-        {
+        // Deterministic multi-phase re-profiling (strictly driven by emulated frame, hit,
+        // step, and burst-miss counters — never wall-clock time):
+        // 1. Fast zero-hit boot escape: if a freshly attached module has NEVER been entered
+        //    (`self.hits == 0`) after 4 emulated frames with >= 8,000 misses, re-profile immediately.
+        // 2. Dead-module phase-change detection: even after early boot (`jit_steps >= 50_000`),
+        //    if the active module goes completely cold over a full cooldown window (`win_hits == 0`
+        //    with >= `DEAD_REPROFILE_MISSES`, or `>= 24_000` misses over a >= 120-frame
+        //    confirmation window once `jit_steps >= 50_000` so 1-second logo/title transitions
+        //    never evict a proven module), re-profile and merge surviving loops.
+        if !self.collecting && self.pending_hash == 0 && self.fn_idx != 0 {
             self.frames_since_reprofile = self.frames_since_reprofile.saturating_add(1);
             if self.reprofile_attempts < MAX_REPROFILE_ATTEMPTS {
                 if self.hits == 0
@@ -820,9 +909,13 @@ impl Vr4300Jit {
                     self.reset_profiler_with(REPROFILE_FRAMES);
                     return self.collecting;
                 }
-                // Allow a short settle window after initial compile before measuring deadness.
+                // Allow a short settle window after initial compile, and require a sustained
+                // confirmation window (>= 120 frames, >= 24k misses) once a module has already
+                // done >= 50k steps so 1-second logo/title transitions never evict a proven module.
                 let wait = if self.recompiles == 1 && self.reprofile_cooldown == INIT_REPROFILE_COOLDOWN {
                     48
+                } else if self.jit_steps >= 50_000 {
+                    self.reprofile_cooldown.max(120)
                 } else {
                     self.reprofile_cooldown
                 };
@@ -830,9 +923,14 @@ impl Vr4300Jit {
                     let win_hits = self.hits.saturating_sub(self.win_hits_base);
                     let is_grace_end = self.recompiles == 1
                         && self.reprofile_cooldown == INIT_REPROFILE_COOLDOWN;
+                    let min_misses = if self.jit_steps >= 50_000 {
+                        DEAD_REPROFILE_MISSES * 6
+                    } else {
+                        DEAD_REPROFILE_MISSES
+                    };
                     let is_dead = !is_grace_end
                         && win_hits == 0
-                        && self.win_misses >= DEAD_REPROFILE_MISSES;
+                        && self.win_misses >= min_misses;
                     self.win_misses = 0;
                     self.win_hits_base = self.hits;
                     self.win_steps_base = self.jit_steps;
@@ -881,12 +979,87 @@ impl Vr4300Jit {
             }
             return false;
         };
+        // Check BEFORE merging whether the newly profiled phase's blocks are already mostly
+        // covered by the currently active plan (avoiding false similarity after merging `cur`
+        // into `plan` when `cur` has many blocks from an earlier boot/intro phase!).
+        // Also, when replacing an already-proven (`jit_steps >= 50_000`) module, require a
+        // compact (`<= 64` blocks before merge) high-concentration phase (`>= 50%` of sampled
+        // PCs inside compiled instruction words) so flat RSP-bound 3D profiles never churn
+        // Wasm compilation or watch transient overlay pages.
+        if self.fn_idx != 0 {
+            let already_covered = self.last_plan.as_ref().is_some_and(|(cur, _)| {
+                let mut shared = 0usize;
+                let mut i = 0usize;
+                let mut j = 0usize;
+                let a = &cur.block_vpcs;
+                let b = &plan.block_vpcs;
+                while i < a.len() && j < b.len() {
+                    if a[i] == b[j] {
+                        shared += 1;
+                        i += 1;
+                        j += 1;
+                    } else if a[i] < b[j] {
+                        i += 1;
+                    } else {
+                        j += 1;
+                    }
+                }
+                let denom = b.len().max(1);
+                shared * 10 >= denom * 7
+            });
+            let low_phase_coverage = if !already_covered && self.jit_steps >= 50_000 {
+                if plan.blocks.len() > 64 {
+                    true
+                } else {
+                    let mut covered_hits = 0u64;
+                    for slot in self.prof_slots.iter() {
+                        if slot.hits == 0 {
+                            continue;
+                        }
+                        let vpage = slot.vpc & !0xFFF;
+                        if let Some(pi) = plan
+                            .pages
+                            .iter()
+                            .position(|p| p.vpage == vpage && p.ppage == slot.ppage)
+                        {
+                            let wi = ((slot.vpc as usize) >> 2) & 1023;
+                            if (plan.page_word_masks[pi][wi >> 6] & (1u64 << (wi & 63))) != 0 {
+                                covered_hits += u64::from(slot.hits);
+                            }
+                        }
+                    }
+                    covered_hits * 2 < u64::from(self.prof_total)
+                }
+            } else {
+                false
+            };
+            if already_covered || low_phase_coverage {
+                let base_cd = if self.jit_steps >= 50_000 {
+                    self.reprofile_cooldown.max(120)
+                } else {
+                    self.reprofile_cooldown
+                };
+                self.reprofile_cooldown =
+                    base_cd.saturating_mul(2).min(MAX_REPROFILE_COOLDOWN);
+                self.win_misses = 0;
+                self.win_hits_base = self.hits;
+                self.win_steps_base = self.jit_steps;
+                self.frames_since_reprofile = 0;
+                return false;
+            }
+        }
         // If the active module's instruction words are still unchanged in live RAM and it
         // wasn't a low-trip-count dud, preserve its compiled loops alongside the newly
         // discovered phase loops (so intermittent decompression/audio/render loops are never lost).
         let cur_steps = self.jit_steps.saturating_sub(self.attach_steps_base);
         let cur_worth_keeping = self.hits < 64 || cur_steps >= u64::from(self.hits) * 128;
         if self.fn_idx != 0 && cur_worth_keeping {
+            if cur_steps >= 50_000
+                && cur_steps >= u64::from(self.hits) * 128
+                && self.last_plan.is_some()
+            {
+                self.prev_profitable = self.last_plan.clone();
+            }
             if let Some((ref cur, cur_hash)) = self.last_plan {
                 if cur.fpu_fr == plan.fpu_fr
                     && cur.oob_mask == plan.oob_mask
@@ -897,37 +1070,14 @@ impl Vr4300Jit {
             }
         }
         let hash = hash_plan(ram, &plan);
-        if self.fn_idx != 0 {
-            let same_or_similar = hash == self.active_hash
-                || self.last_plan.as_ref().is_some_and(|(cur, _)| {
-                    let mut shared = 0usize;
-                    let mut i = 0usize;
-                    let mut j = 0usize;
-                    let a = &cur.block_vpcs;
-                    let b = &plan.block_vpcs;
-                    while i < a.len() && j < b.len() {
-                        if a[i] == b[j] {
-                            shared += 1;
-                            i += 1;
-                            j += 1;
-                        } else if a[i] < b[j] {
-                            i += 1;
-                        } else {
-                            j += 1;
-                        }
-                    }
-                    let denom = a.len().max(b.len()).max(1);
-                    shared * 10 >= denom * 7
-                });
-            if same_or_similar {
-                self.reprofile_cooldown =
-                    self.reprofile_cooldown.saturating_mul(2).min(MAX_REPROFILE_COOLDOWN);
-                self.win_misses = 0;
-                self.win_hits_base = self.hits;
-                self.win_steps_base = self.jit_steps;
-                self.frames_since_reprofile = 0;
-                return false;
-            }
+        if self.fn_idx != 0 && hash == self.active_hash {
+            self.reprofile_cooldown =
+                self.reprofile_cooldown.saturating_mul(2).min(MAX_REPROFILE_COOLDOWN);
+            self.win_misses = 0;
+            self.win_hits_base = self.hits;
+            self.win_steps_base = self.jit_steps;
+            self.frames_since_reprofile = 0;
+            return false;
         }
         self.pending_plan = Some(plan);
         self.pending_hash = hash;
@@ -1011,8 +1161,10 @@ impl Vr4300Jit {
         let saved_hash = self.pending_hash;
         self.last_plan = Some((plan.clone(), saved_hash));
         self.lut.lut = lut;
-        self.lut.data_tlb_cache.fill(0xFFFF_FFFFu64);
-        self.lut.data_tlb_count = 0;
+        if self.lut.data_tlb_count != 0 {
+            self.lut.data_tlb_cache.fill(0xFFFF_FFFFu64);
+            self.lut.data_tlb_count = 0;
+        }
         self.active_pages = plan.pages;
         self.active_blocks = blocks.len() as u32;
         self.active_fpu_fr = plan.fpu_fr;
@@ -1022,8 +1174,14 @@ impl Vr4300Jit {
         self.collecting = false;
         self.fn_idx = table_idx;
         self.jit_check_epoch = dirty.jit_epoch();
-        self.safe_store_map.fill(0);
+        if self.safe_map_nonempty {
+            self.safe_store_map.fill(0);
+            self.safe_map_nonempty = false;
+        }
         self.safe_map_key = (u32::MAX, usize::MAX, 0, usize::MAX, 0, usize::MAX, 0);
+        self.safe_map_fast_gen = 0;
+        self.safe_map_ai_lo = 0;
+        self.safe_map_ai_hi = 0;
         self.rdp_mask_key = (usize::MAX, 0, 0, 0);
         self.tlb_mask_gen = 0;
         self.hits = 0;
@@ -2716,6 +2874,33 @@ impl WasmBuf {
         self.end();
     }
 
+    /// Emit a call to an in-module pure-integer FPU helper `(ctx, fpu, word, args...) -> i32`,
+    /// side-exiting on non-zero return when `check_trap` is true.
+    #[inline(never)]
+    fn emit_fpu_call(
+        &mut self,
+        imm: u32,
+        fn_idx: u32,
+        args: &[i32],
+        check_trap: bool,
+        side_exit: &SideExitInfo,
+    ) {
+        self.local_get(L_CTX);
+        self.local_get(L_FPU);
+        self.i32_const(imm as i32);
+        for &arg in args {
+            self.i32_const(arg);
+        }
+        self.call(fn_idx);
+        if check_trap {
+            self.if_();
+            side_exit.emit(self, 6);
+            self.end();
+        } else {
+            self.op(0x1A); // drop
+        }
+    }
+
     fn emit_insn(
         &mut self,
         ins: DecodedInsn,
@@ -3492,89 +3677,67 @@ impl WasmBuf {
                     self.end();
                     self.end();
                 } else if fmt == 16 && funct == 2 {
-                    // MUL.S in-module pure-integer helper!
-                    self.local_get(L_CTX);
-                    self.local_get(L_FPU);
-                    self.i32_const(imm as i32);
-                    self.i32_const(self.fpr32_off(fs) as i32);
-                    self.i32_const(self.fpr32_off(ft) as i32);
-                    self.i32_const(self.fpr32_off(fd) as i32);
-                    self.call(FN_FPU_MUL_S);
-                    self.if_();
-                    side_exit.emit(self, 6);
-                    self.end();
+                    self.emit_fpu_call(
+                        imm,
+                        FN_FPU_MUL_S,
+                        &[self.fpr32_off(fs) as i32, self.fpr32_off(ft) as i32, self.fpr32_off(fd) as i32],
+                        true,
+                        side_exit,
+                    );
                 } else if fmt == 16 && (funct == 0 || funct == 1) {
-                    // ADD.S (0) / SUB.S (1) in-module pure-integer helper!
-                    self.local_get(L_CTX);
-                    self.local_get(L_FPU);
-                    self.i32_const(imm as i32);
-                    self.i32_const(self.fpr32_off(fs) as i32);
-                    self.i32_const(self.fpr32_off(ft) as i32);
-                    self.i32_const(self.fpr32_off(fd) as i32);
-                    self.i32_const(if funct == 1 { 0x8000_0000u32 as i32 } else { 0 });
-                    self.call(FN_FPU_ADD_S);
-                    self.if_();
-                    side_exit.emit(self, 6);
-                    self.end();
+                    self.emit_fpu_call(
+                        imm,
+                        FN_FPU_ADD_S,
+                        &[
+                            self.fpr32_off(fs) as i32,
+                            self.fpr32_off(ft) as i32,
+                            self.fpr32_off(fd) as i32,
+                            if funct == 1 { 0x8000_0000u32 as i32 } else { 0 },
+                        ],
+                        true,
+                        side_exit,
+                    );
                 } else if fmt == 16 && funct == 3 {
-                    // DIV.S in-module pure-integer helper!
-                    self.local_get(L_CTX);
-                    self.local_get(L_FPU);
-                    self.i32_const(imm as i32);
-                    self.i32_const(self.fpr32_off(fs) as i32);
-                    self.i32_const(self.fpr32_off(ft) as i32);
-                    self.i32_const(self.fpr32_off(fd) as i32);
-                    self.call(FN_FPU_DIV_S);
-                    self.if_();
-                    side_exit.emit(self, 6);
-                    self.end();
+                    self.emit_fpu_call(
+                        imm,
+                        FN_FPU_DIV_S,
+                        &[self.fpr32_off(fs) as i32, self.fpr32_off(ft) as i32, self.fpr32_off(fd) as i32],
+                        true,
+                        side_exit,
+                    );
                 } else if fmt == 16 && funct == 4 && ft == 0 {
-                    // SQRT.S in-module pure-integer helper!
-                    self.local_get(L_CTX);
-                    self.local_get(L_FPU);
-                    self.i32_const(imm as i32);
-                    self.i32_const(self.fpr32_off(fs) as i32);
-                    self.i32_const(self.fpr32_off(fd) as i32);
-                    self.call(FN_FPU_SQRT_S);
-                    self.if_();
-                    side_exit.emit(self, 6);
-                    self.end();
+                    self.emit_fpu_call(
+                        imm,
+                        FN_FPU_SQRT_S,
+                        &[self.fpr32_off(fs) as i32, self.fpr32_off(fd) as i32],
+                        true,
+                        side_exit,
+                    );
                 } else if fmt == 20 && funct == 32 && ft == 0 {
-                    // CVT.S.W in-module pure-integer helper!
-                    self.local_get(L_CTX);
-                    self.local_get(L_FPU);
-                    self.i32_const(imm as i32);
-                    self.i32_const(self.fpr32_off(fs) as i32);
-                    self.i32_const(self.fpr32_off(fd) as i32);
-                    self.call(FN_FPU_CVT_S_W);
-                    self.if_();
-                    side_exit.emit(self, 6);
-                    self.end();
+                    self.emit_fpu_call(
+                        imm,
+                        FN_FPU_CVT_S_W,
+                        &[self.fpr32_off(fs) as i32, self.fpr32_off(fd) as i32],
+                        true,
+                        side_exit,
+                    );
                 } else if fmt == 16 && matches!(funct, 12..=15 | 36) && ft == 0 {
-                    // ROUND/TRUNC/CEIL/FLOOR/CVT.W.S in-module pure-integer helper!
                     let rm_arg = if funct == 36 { 4 } else { (funct & 3) as i32 };
-                    self.local_get(L_CTX);
-                    self.local_get(L_FPU);
-                    self.i32_const(imm as i32);
-                    self.i32_const(self.fpr32_off(fs) as i32);
-                    self.i32_const(self.fpr32_off(fd) as i32);
-                    self.i32_const(rm_arg);
-                    self.call(FN_FPU_TO_W_S);
-                    self.if_();
-                    side_exit.emit(self, 6);
-                    self.end();
+                    self.emit_fpu_call(
+                        imm,
+                        FN_FPU_TO_W_S,
+                        &[self.fpr32_off(fs) as i32, self.fpr32_off(fd) as i32, rm_arg],
+                        true,
+                        side_exit,
+                    );
                 } else if fmt == 16 && funct >= 48 && fd == 0 {
-                    // C.cond.S in-module pure-integer helper!
-                    self.local_get(L_CTX);
-                    self.local_get(L_FPU);
-                    self.i32_const(imm as i32);
-                    self.i32_const(self.fpr32_off(fs) as i32);
-                    self.i32_const(self.fpr32_off(ft) as i32);
-                    self.i32_const((funct & 15) as i32);
-                    self.call(FN_FPU_CMP_S);
-                    self.if_();
-                    side_exit.emit(self, 6);
-                    self.end();
+                    self.emit_fpu_call(
+                        imm,
+                        FN_FPU_CMP_S,
+                        &[self.fpr32_off(fs) as i32, self.fpr32_off(ft) as i32, (funct & 15) as i32],
+                        true,
+                        side_exit,
+                    );
                 } else if fmt == 17 && (funct == 5 || funct == 7) && ft == 0 {
                     // ABS.D (5) / NEG.D (7) pure-integer fast path
                     self.local_get(L_FPU);
@@ -3620,96 +3783,74 @@ impl WasmBuf {
                     self.end();
                     self.end();
                 } else if fmt == 17 && funct == 2 {
-                    // MUL.D in-module pure-integer helper!
-                    self.local_get(L_CTX);
-                    self.local_get(L_FPU);
-                    self.i32_const(imm as i32);
-                    self.i32_const(self.fpr64_off(fs) as i32);
-                    self.i32_const(self.fpr64_off(ft) as i32);
-                    self.i32_const(self.fpr64_off(fd) as i32);
-                    self.call(FN_FPU_MUL_D);
-                    self.if_();
-                    side_exit.emit(self, 6);
-                    self.end();
+                    self.emit_fpu_call(
+                        imm,
+                        FN_FPU_MUL_D,
+                        &[self.fpr64_off(fs) as i32, self.fpr64_off(ft) as i32, self.fpr64_off(fd) as i32],
+                        true,
+                        side_exit,
+                    );
                 } else if fmt == 17 && (funct == 0 || funct == 1) {
-                    // ADD.D (0) / SUB.D (1) in-module pure-integer helper!
-                    self.local_get(L_CTX);
-                    self.local_get(L_FPU);
-                    self.i32_const(imm as i32);
-                    self.i32_const(self.fpr64_off(fs) as i32);
-                    self.i32_const(self.fpr64_off(ft) as i32);
-                    self.i32_const(self.fpr64_off(fd) as i32);
-                    self.i32_const(if funct == 1 { 1 } else { 0 });
-                    self.call(FN_FPU_ADD_D);
-                    self.if_();
-                    side_exit.emit(self, 6);
-                    self.end();
+                    self.emit_fpu_call(
+                        imm,
+                        FN_FPU_ADD_D,
+                        &[
+                            self.fpr64_off(fs) as i32,
+                            self.fpr64_off(ft) as i32,
+                            self.fpr64_off(fd) as i32,
+                            if funct == 1 { 1 } else { 0 },
+                        ],
+                        true,
+                        side_exit,
+                    );
                 } else if fmt == 17 && funct == 3 {
-                    // DIV.D in-module pure-integer helper!
-                    self.local_get(L_CTX);
-                    self.local_get(L_FPU);
-                    self.i32_const(imm as i32);
-                    self.i32_const(self.fpr64_off(fs) as i32);
-                    self.i32_const(self.fpr64_off(ft) as i32);
-                    self.i32_const(self.fpr64_off(fd) as i32);
-                    self.call(FN_FPU_DIV_D);
-                    self.if_();
-                    side_exit.emit(self, 6);
-                    self.end();
+                    self.emit_fpu_call(
+                        imm,
+                        FN_FPU_DIV_D,
+                        &[self.fpr64_off(fs) as i32, self.fpr64_off(ft) as i32, self.fpr64_off(fd) as i32],
+                        true,
+                        side_exit,
+                    );
                 } else if fmt == 17 && funct == 32 && ft == 0 {
-                    // CVT.S.D in-module pure-integer helper!
-                    self.local_get(L_CTX);
-                    self.local_get(L_FPU);
-                    self.i32_const(imm as i32);
-                    self.i32_const(self.fpr64_off(fs) as i32);
-                    self.i32_const(self.fpr32_off(fd) as i32);
-                    self.call(FN_FPU_CVT_S_D);
-                    self.if_();
-                    side_exit.emit(self, 6);
-                    self.end();
+                    self.emit_fpu_call(
+                        imm,
+                        FN_FPU_CVT_S_D,
+                        &[self.fpr64_off(fs) as i32, self.fpr32_off(fd) as i32],
+                        true,
+                        side_exit,
+                    );
                 } else if fmt == 16 && funct == 33 && ft == 0 {
-                    // CVT.D.S in-module pure-integer helper!
-                    self.local_get(L_CTX);
-                    self.local_get(L_FPU);
-                    self.i32_const(imm as i32);
-                    self.i32_const(self.fpr32_off(fs) as i32);
-                    self.i32_const(self.fpr64_off(fd) as i32);
-                    self.call(FN_FPU_CVT_D_S);
-                    self.if_();
-                    side_exit.emit(self, 6);
-                    self.end();
+                    self.emit_fpu_call(
+                        imm,
+                        FN_FPU_CVT_D_S,
+                        &[self.fpr32_off(fs) as i32, self.fpr64_off(fd) as i32],
+                        true,
+                        side_exit,
+                    );
                 } else if fmt == 20 && funct == 33 && ft == 0 {
-                    // CVT.D.W in-module pure-integer helper (always exact, never traps)!
-                    self.local_get(L_CTX);
-                    self.local_get(L_FPU);
-                    self.i32_const(imm as i32);
-                    self.i32_const(self.fpr32_off(fs) as i32);
-                    self.i32_const(self.fpr64_off(fd) as i32);
-                    self.call(FN_FPU_CVT_D_W);
-                    self.op(0x1A); // drop (always 0)
+                    self.emit_fpu_call(
+                        imm,
+                        FN_FPU_CVT_D_W,
+                        &[self.fpr32_off(fs) as i32, self.fpr64_off(fd) as i32],
+                        false,
+                        side_exit,
+                    );
                 } else if fmt == 17 && funct == 13 && ft == 0 {
-                    // TRUNC.W.D in-module pure-integer helper!
-                    self.local_get(L_CTX);
-                    self.local_get(L_FPU);
-                    self.i32_const(imm as i32);
-                    self.i32_const(self.fpr64_off(fs) as i32);
-                    self.i32_const(self.fpr32_off(fd) as i32);
-                    self.call(FN_FPU_TRUNC_W_D);
-                    self.if_();
-                    side_exit.emit(self, 6);
-                    self.end();
+                    self.emit_fpu_call(
+                        imm,
+                        FN_FPU_TRUNC_W_D,
+                        &[self.fpr64_off(fs) as i32, self.fpr32_off(fd) as i32],
+                        true,
+                        side_exit,
+                    );
                 } else if fmt == 17 && funct >= 48 && fd == 0 {
-                    // C.cond.D in-module pure-integer helper!
-                    self.local_get(L_CTX);
-                    self.local_get(L_FPU);
-                    self.i32_const(imm as i32);
-                    self.i32_const(self.fpr64_off(fs) as i32);
-                    self.i32_const(self.fpr64_off(ft) as i32);
-                    self.i32_const((funct & 15) as i32);
-                    self.call(FN_FPU_CMP_D);
-                    self.if_();
-                    side_exit.emit(self, 6);
-                    self.end();
+                    self.emit_fpu_call(
+                        imm,
+                        FN_FPU_CMP_D,
+                        &[self.fpr64_off(fs) as i32, self.fpr64_off(ft) as i32, (funct & 15) as i32],
+                        true,
+                        side_exit,
+                    );
                 } else {
                     self.local_get(L_CTX);
                     self.i32_const(imm as i32);
@@ -4275,9 +4416,168 @@ fn is_likely_branch(br: DecodedInsn) -> bool {
     }
 }
 
+/// Compile-time Wasm bytecode buffer for static in-module FPU/TLB helpers.
+/// Evaluates entirely at Rust compile time so the 17 static helper functions occupy
+/// ~3.5 KiB of `.rodata` instead of ~50 KiB of runtime builder code in `longcouch_64.wasm`.
+struct ConstWasmBuf<const N: usize> {
+    b: [u8; N],
+    len: usize,
+}
+
+impl<const N: usize> ConstWasmBuf<N> {
+    const fn new() -> Self {
+        Self { b: [0u8; N], len: 0 }
+    }
+
+    const fn op(&mut self, opcode: u8) {
+        self.b[self.len] = opcode;
+        self.len += 1;
+    }
+
+    const fn block(&mut self) {
+        self.op(0x02);
+        self.op(0x40);
+    }
+
+    const fn if_(&mut self) {
+        self.op(0x04);
+        self.op(0x40);
+    }
+
+    const fn else_(&mut self) {
+        self.op(0x05);
+    }
+
+    const fn end(&mut self) {
+        self.op(0x0B);
+    }
+
+    const fn uleb(&mut self, mut v: u32) {
+        loop {
+            let mut byte = (v & 0x7F) as u8;
+            v >>= 7;
+            if v != 0 {
+                byte |= 0x80;
+            }
+            self.op(byte);
+            if v == 0 {
+                break;
+            }
+        }
+    }
+
+    const fn sleb32(&mut self, mut v: i32) {
+        loop {
+            let mut byte = (v & 0x7F) as u8;
+            v >>= 7;
+            let done = (v == 0 && (byte & 0x40) == 0) || (v == -1 && (byte & 0x40) != 0);
+            if !done {
+                byte |= 0x80;
+            }
+            self.op(byte);
+            if done {
+                break;
+            }
+        }
+    }
+
+    const fn sleb64(&mut self, mut v: i64) {
+        loop {
+            let mut byte = (v & 0x7F) as u8;
+            v >>= 7;
+            let done = (v == 0 && (byte & 0x40) == 0) || (v == -1 && (byte & 0x40) != 0);
+            if !done {
+                byte |= 0x80;
+            }
+            self.op(byte);
+            if done {
+                break;
+            }
+        }
+    }
+
+    const fn local_get(&mut self, idx: u32) {
+        self.op(0x20);
+        self.uleb(idx);
+    }
+
+    const fn local_set(&mut self, idx: u32) {
+        self.op(0x21);
+        self.uleb(idx);
+    }
+
+    const fn local_tee(&mut self, idx: u32) {
+        self.op(0x22);
+        self.uleb(idx);
+    }
+
+    const fn i32_const(&mut self, v: i32) {
+        self.op(0x41);
+        self.sleb32(v);
+    }
+
+    const fn i64_const(&mut self, v: i64) {
+        self.op(0x42);
+        self.sleb64(v);
+    }
+
+    const fn i32_load(&mut self, align: u32, offset: u32) {
+        self.op(0x28);
+        self.uleb(align);
+        self.uleb(offset);
+    }
+
+    const fn i64_load(&mut self, align: u32, offset: u32) {
+        self.op(0x29);
+        self.uleb(align);
+        self.uleb(offset);
+    }
+
+    const fn i32_store(&mut self, align: u32, offset: u32) {
+        self.op(0x36);
+        self.uleb(align);
+        self.uleb(offset);
+    }
+
+    const fn i64_store(&mut self, align: u32, offset: u32) {
+        self.op(0x37);
+        self.uleb(align);
+        self.uleb(offset);
+    }
+
+    const fn call(&mut self, fn_idx: u32) {
+        self.op(0x10);
+        self.uleb(fn_idx);
+    }
+
+    const fn br(&mut self, rel_depth: u32) {
+        self.op(0x0C);
+        self.uleb(rel_depth);
+    }
+}
+
+macro_rules! const_wasm_fn {
+    ($name:ident, $builder:expr) => {
+        const $name: &[u8] = {
+            const RAW: ConstWasmBuf<768> = $builder;
+            const LEN: usize = RAW.len;
+            const TRIMMED: [u8; LEN] = {
+                let mut out = [0u8; LEN];
+                let mut i = 0;
+                while i < LEN {
+                    out[i] = RAW.b[i];
+                    i += 1;
+                }
+                out
+            };
+            &TRIMMED
+        };
+    };
+}
+
 /// Tiny internal `bswap32(x: i32) -> i32`.
-fn emit_fn_bswap32() -> Vec<u8> {
-    let mut w = WasmBuf::new_helper(32);
+const fn emit_fn_bswap32() -> ConstWasmBuf<768> {
+    let mut w = ConstWasmBuf::new();
     w.uleb(0);
     w.local_get(0);
     w.i32_const(0x00FF_00FF);
@@ -4291,14 +4591,14 @@ fn emit_fn_bswap32() -> Vec<u8> {
     w.op(0x77);
     w.op(0x72);
     w.op(0x0B);
-    w.b
+    w
 }
 
 /// Pure-integer single-precision `MUL.S` fast path (ZERO host FP per `LLP 0001#d1`,
 /// 100% bit-exact with `fpu.rs::mul_s_fast` + exact-zero fast path).
 /// Params: `(0: ctx, 1: fpu, 2: word, 3: fs_off, 4: ft_off, 5: fd_off) -> i32`.
-fn emit_fn_fpu_mul_s() -> Vec<u8> {
-    let mut w = WasmBuf::new_helper(320);
+const fn emit_fn_fpu_mul_s() -> ConstWasmBuf<768> {
+    let mut w = ConstWasmBuf::new();
     // Extra locals: 10 i32 (6..=15) + 1 i64 (16)
     const X: u32 = 6;
     const Y: u32 = 7;
@@ -4558,14 +4858,14 @@ fn emit_fn_fpu_mul_s() -> Vec<u8> {
     w.local_get(2);
     w.call(FN_IMP_FPU);
     w.op(0x0B);
-    w.b
+    w
 }
 
 /// Pure-integer single-precision `ADD.S` / `SUB.S` fast path (ZERO host FP per `LLP 0001#d1`,
 /// 100% bit-exact with `fpu.rs::add_s_fast` + exact-zero fast path).
 /// Params: `(0: ctx, 1: fpu, 2: word, 3: fs_off, 4: ft_off, 5: fd_off, 6: xor_y) -> i32`.
-fn emit_fn_fpu_add_s() -> Vec<u8> {
-    let mut w = WasmBuf::new_helper(512);
+const fn emit_fn_fpu_add_s() -> ConstWasmBuf<768> {
+    let mut w = ConstWasmBuf::new();
     // Extra i32 locals (7..=20): 14 i32
     const X: u32 = 7;
     const Y: u32 = 8;
@@ -4993,14 +5293,14 @@ fn emit_fn_fpu_add_s() -> Vec<u8> {
     w.local_get(2);
     w.call(FN_IMP_FPU);
     w.op(0x0B);
-    w.b
+    w
 }
 
 /// Pure-integer single-precision `C.cond.S` fast path (ZERO host FP per `LLP 0001#d1`,
 /// 100% bit-exact with `fpu.rs:389-401`).
 /// Params: `(0: ctx, 1: fpu, 2: word, 3: fs_off, 4: ft_off, 5: cond) -> i32`.
-fn emit_fn_fpu_cmp_s() -> Vec<u8> {
-    let mut w = WasmBuf::new_helper(160);
+const fn emit_fn_fpu_cmp_s() -> ConstWasmBuf<768> {
+    let mut w = ConstWasmBuf::new();
     // Extra i32 locals: X=6, Y=7, OX=8, OY=9
     const X: u32 = 6;
     const Y: u32 = 7;
@@ -5101,14 +5401,14 @@ fn emit_fn_fpu_cmp_s() -> Vec<u8> {
     w.local_get(2);
     w.call(FN_IMP_FPU);
     w.op(0x0B);
-    w.b
+    w
 }
 
 /// Pure-integer single-precision `DIV.S` fast path (ZERO host FP per `LLP 0001#d1`,
 /// 100% bit-exact with `fpu.rs::div_s_fast`).
 /// Params: `(0: ctx, 1: fpu, 2: word, 3: fs_off, 4: ft_off, 5: fd_off) -> i32`.
-fn emit_fn_fpu_div_s() -> Vec<u8> {
-    let mut w = WasmBuf::new_helper(384);
+const fn emit_fn_fpu_div_s() -> ConstWasmBuf<768> {
+    let mut w = ConstWasmBuf::new();
     // Extra locals: 11 i32 (6..=16) + 3 i64 (17..=19)
     const X: u32 = 6;
     const Y: u32 = 7;
@@ -5366,14 +5666,14 @@ fn emit_fn_fpu_div_s() -> Vec<u8> {
     w.local_get(2);
     w.call(FN_IMP_FPU);
     w.op(0x0B);
-    w.b
+    w
 }
 
 /// Pure-integer `CVT.S.W` fast path (ZERO host FP per `LLP 0001#d1`, full 32-bit `i32`
 /// range, 100% bit-exact with `fpu.rs:455-486`).
 /// Params: `(0: ctx, 1: fpu, 2: word, 3: fs_off, 4: fd_off) -> i32`.
-fn emit_fn_fpu_cvt_s_w() -> Vec<u8> {
-    let mut w = WasmBuf::new_helper(256);
+const fn emit_fn_fpu_cvt_s_w() -> ConstWasmBuf<768> {
+    let mut w = ConstWasmBuf::new();
     // Extra i32 locals: V=5, MAG=6, WIDTH=7, SH=8, KEPT=9, REM=10, FCSR=11, UP=12
     const V: u32 = 5;
     const MAG: u32 = 6;
@@ -5583,15 +5883,15 @@ fn emit_fn_fpu_cvt_s_w() -> Vec<u8> {
     w.local_get(2);
     w.call(FN_IMP_FPU);
     w.op(0x0B);
-    w.b
+    w
 }
 
 /// Pure-integer `ROUND.W.S`/`TRUNC.W.S`/`CEIL.W.S`/`FLOOR.W.S`/`CVT.W.S` fast path
 /// (ZERO host FP per `LLP 0001#d1`, 100% bit-exact with `fpu.rs`).
 /// Params: `(0: ctx, 1: fpu, 2: word, 3: fs_off, 4: fd_off, 5: rm_arg) -> i32`.
 /// `rm_arg`: 0=RN, 1=RZ, 2=RP, 3=RM, 4=use `fcsr & 3`.
-fn emit_fn_fpu_to_w_s() -> Vec<u8> {
-    let mut w = WasmBuf::new_helper(320);
+const fn emit_fn_fpu_to_w_s() -> ConstWasmBuf<768> {
+    let mut w = ConstWasmBuf::new();
     // Extra i32 locals: X=6, EX=7, VAL=8, INEXACT=9, M=10, E=11, FCSR=12, RM=13, REM=14
     const X: u32 = 6;
     const EX: u32 = 7;
@@ -5836,14 +6136,14 @@ fn emit_fn_fpu_to_w_s() -> Vec<u8> {
     w.local_get(2);
     w.call(FN_IMP_FPU);
     w.op(0x0B);
-    w.b
+    w
 }
 
 /// Pure-integer single-precision `SQRT.S` fast path (ZERO host FP per `LLP 0001#d1`,
 /// 100% bit-exact with `fpu.rs::sqrt_s_fast` using 5 exact integer Newton steps).
 /// Params: `(0: ctx, 1: fpu, 2: word, 3: fs_off, 4: fd_off) -> i32`.
-fn emit_fn_fpu_sqrt_s() -> Vec<u8> {
-    let mut w = WasmBuf::new_helper(288);
+const fn emit_fn_fpu_sqrt_s() -> ConstWasmBuf<768> {
+    let mut w = ConstWasmBuf::new();
     // Extra locals: 7 i32 (5..=11) + 2 i64 (12..=13)
     const X: u32 = 5;
     const EX: u32 = 6;
@@ -5927,7 +6227,8 @@ fn emit_fn_fpu_sqrt_s() -> Vec<u8> {
     // Exact integer isqrt(n) for n in [2^48, 2^50) via 5 Newton steps from r = 1 << 25
     w.i64_const(1i64 << 25);
     w.local_set(R);
-    for _ in 0..5 {
+    let mut newton_i = 0;
+    while newton_i < 5 {
         w.local_get(R);
         w.local_get(N);
         w.local_get(R);
@@ -5936,6 +6237,7 @@ fn emit_fn_fpu_sqrt_s() -> Vec<u8> {
         w.i64_const(1);
         w.op(0x88);
         w.local_set(R);
+        newton_i += 1;
     }
     w.local_get(R);
     w.local_get(R);
@@ -6035,14 +6337,14 @@ fn emit_fn_fpu_sqrt_s() -> Vec<u8> {
     w.local_get(2);
     w.call(FN_IMP_FPU);
     w.op(0x0B);
-    w.b
+    w
 }
 
 /// Pure-integer double-precision `MUL.D` fast path (ZERO host FP per `LLP 0001#d1`,
 /// 100% bit-exact with `fpu.rs::mul_d_fast` + exact-zero fast path).
 /// Params: `(0: ctx, 1: fpu, 2: word, 3: fs_off, 4: ft_off, 5: fd_off) -> i32`.
-fn emit_fn_fpu_mul_d() -> Vec<u8> {
-    let mut w = WasmBuf::new_helper(512);
+const fn emit_fn_fpu_mul_d() -> ConstWasmBuf<768> {
+    let mut w = ConstWasmBuf::new();
     // Extra locals: 7 i32 (6..=12) + 14 i64 (13..=26)
     const EX: u32 = 6;
     const EY: u32 = 7;
@@ -6395,14 +6697,14 @@ fn emit_fn_fpu_mul_d() -> Vec<u8> {
     w.local_get(2);
     w.call(FN_IMP_FPU);
     w.op(0x0B);
-    w.b
+    w
 }
 
 /// Pure-integer double-precision `ADD.D` / `SUB.D` fast path (ZERO host FP per `LLP 0001#d1`,
 /// 100% bit-exact with `fpu.rs::add_d_fast` + exact-zero fast path).
 /// Params: `(0: ctx, 1: fpu, 2: word, 3: fs_off, 4: ft_off, 5: fd_off, 6: is_sub) -> i32`.
-fn emit_fn_fpu_add_d() -> Vec<u8> {
-    let mut w = WasmBuf::new_helper(640);
+const fn emit_fn_fpu_add_d() -> ConstWasmBuf<768> {
+    let mut w = ConstWasmBuf::new();
     // Extra locals: 8 i32 (7..=14) + 8 i64 (15..=22)
     const EX: u32 = 7;
     const EY: u32 = 8;
@@ -6847,13 +7149,13 @@ fn emit_fn_fpu_add_d() -> Vec<u8> {
     w.local_get(2);
     w.call(FN_IMP_FPU);
     w.op(0x0B);
-    w.b
+    w
 }
 
 /// Pure-integer double-precision `C.cond.D` fast path (ZERO host FP per `LLP 0001#d1`).
 /// Params: `(0: ctx, 1: fpu, 2: word, 3: fs_off, 4: ft_off, 5: cond) -> i32`.
-fn emit_fn_fpu_cmp_d() -> Vec<u8> {
-    let mut w = WasmBuf::new_helper(192);
+const fn emit_fn_fpu_cmp_d() -> ConstWasmBuf<768> {
+    let mut w = ConstWasmBuf::new();
     const X: u32 = 6;
     const Y: u32 = 7;
     const OX: u32 = 8;
@@ -6947,14 +7249,14 @@ fn emit_fn_fpu_cmp_d() -> Vec<u8> {
     w.local_get(2);
     w.call(FN_IMP_FPU);
     w.op(0x0B);
-    w.b
+    w
 }
 
 /// Pure-integer double-precision `DIV.D` fast path (ZERO host FP per `LLP 0001#d1`,
 /// 100% bit-exact with `fpu.rs::div_d_fast` — two 64-bit divisions, zero u128 libcalls).
 /// Params: `(0: ctx, 1: fpu, 2: word, 3: fs_off, 4: ft_off, 5: fd_off) -> i32`.
-fn emit_fn_fpu_div_d() -> Vec<u8> {
-    let mut w = WasmBuf::new_helper(512);
+const fn emit_fn_fpu_div_d() -> ConstWasmBuf<768> {
+    let mut w = ConstWasmBuf::new();
     // Extra locals: 8 i32 (6..=13) + 9 i64 (14..=22)
     const EX: u32 = 6;
     const EY: u32 = 7;
@@ -7278,13 +7580,13 @@ fn emit_fn_fpu_div_d() -> Vec<u8> {
     w.local_get(2);
     w.call(FN_IMP_FPU);
     w.op(0x0B);
-    w.b
+    w
 }
 
 /// Pure-integer `CVT.S.D` fast path (ZERO host FP per `LLP 0001#d1`).
 /// Params: `(0: ctx, 1: fpu, 2: word, 3: fs_off, 4: fd_off) -> i32`.
-fn emit_fn_fpu_cvt_s_d() -> Vec<u8> {
-    let mut w = WasmBuf::new_helper(288);
+const fn emit_fn_fpu_cvt_s_d() -> ConstWasmBuf<768> {
+    let mut w = ConstWasmBuf::new();
     // Extra locals: 7 i32 (5..=11) + 2 i64 (12..=13)
     const EX: u32 = 5;
     const K: u32 = 6;
@@ -7459,13 +7761,13 @@ fn emit_fn_fpu_cvt_s_d() -> Vec<u8> {
     w.local_get(2);
     w.call(FN_IMP_FPU);
     w.op(0x0B);
-    w.b
+    w
 }
 
 /// Pure-integer `CVT.D.S` fast path (ZERO host FP per `LLP 0001#d1`, always exact for normal/±0).
 /// Params: `(0: ctx, 1: fpu, 2: word, 3: fs_off, 4: fd_off) -> i32`.
-fn emit_fn_fpu_cvt_d_s() -> Vec<u8> {
-    let mut w = WasmBuf::new_helper(128);
+const fn emit_fn_fpu_cvt_d_s() -> ConstWasmBuf<768> {
+    let mut w = ConstWasmBuf::new();
     const X: u32 = 5;
     const EX: u32 = 6;
     w.uleb(1);
@@ -7551,13 +7853,13 @@ fn emit_fn_fpu_cvt_d_s() -> Vec<u8> {
     w.local_get(2);
     w.call(FN_IMP_FPU);
     w.op(0x0B);
-    w.b
+    w
 }
 
 /// Pure-integer `CVT.D.W` (ZERO host FP per `LLP 0001#d1`, always exact for all `i32`, never traps).
 /// Params: `(0: ctx, 1: fpu, 2: word, 3: fs_off, 4: fd_off) -> i32`.
-fn emit_fn_fpu_cvt_d_w() -> Vec<u8> {
-    let mut w = WasmBuf::new_helper(128);
+const fn emit_fn_fpu_cvt_d_w() -> ConstWasmBuf<768> {
+    let mut w = ConstWasmBuf::new();
     const V: u32 = 5;
     const WIDTH: u32 = 6;
     const MAG: u32 = 7;
@@ -7642,13 +7944,13 @@ fn emit_fn_fpu_cvt_d_w() -> Vec<u8> {
 
     w.i32_const(0);
     w.op(0x0B);
-    w.b
+    w
 }
 
 /// Pure-integer `TRUNC.W.D` fast path (ZERO host FP per `LLP 0001#d1`).
 /// Params: `(0: ctx, 1: fpu, 2: word, 3: fs_off, 4: fd_off) -> i32`.
-fn emit_fn_fpu_trunc_w_d() -> Vec<u8> {
-    let mut w = WasmBuf::new_helper(224);
+const fn emit_fn_fpu_trunc_w_d() -> ConstWasmBuf<768> {
+    let mut w = ConstWasmBuf::new();
     const EX: u32 = 5;
     const VAL: u32 = 6;
     const INEXACT: u32 = 7;
@@ -7782,7 +8084,7 @@ fn emit_fn_fpu_trunc_w_d() -> Vec<u8> {
     w.local_get(2);
     w.call(FN_IMP_FPU);
     w.op(0x0B);
-    w.b
+    w
 }
 
 /// In-module KUSEG/KSSEG/KSEG3 data-TLB translator (L1 512-slot 4 KiB direct-mapped cache +
@@ -7793,8 +8095,8 @@ fn emit_fn_fpu_trunc_w_d() -> Vec<u8> {
 /// constant-folds `align_mask` and `is_write` at every KUSEG load/store site and delegates
 /// only L1 misses to the cold L2 walker (`FN_TLB_SLOW`).
 /// Params: `(0: lut, 1: va64, 2: align_mask, 3: is_write) -> i32` (phys or -1).
-fn emit_fn_tlb_resolve() -> Vec<u8> {
-    let mut w = WasmBuf::new_helper(128);
+const fn emit_fn_tlb_resolve() -> ConstWasmBuf<768> {
+    let mut w = ConstWasmBuf::new();
     // Extra locals: 4 i32 (4..=7) + 1 i64 (8)
     const VA32: u32 = 4;
     const VPN: u32 = 5;
@@ -7883,8 +8185,26 @@ fn emit_fn_tlb_resolve() -> Vec<u8> {
     w.local_get(3);
     w.call(FN_TLB_SLOW);
     w.op(0x0B);
-    w.b
+    w
 }
+
+const_wasm_fn!(WASM_FN_BSWAP32, emit_fn_bswap32());
+const_wasm_fn!(WASM_FN_FPU_MUL_S, emit_fn_fpu_mul_s());
+const_wasm_fn!(WASM_FN_FPU_ADD_S, emit_fn_fpu_add_s());
+const_wasm_fn!(WASM_FN_FPU_CMP_S, emit_fn_fpu_cmp_s());
+const_wasm_fn!(WASM_FN_FPU_DIV_S, emit_fn_fpu_div_s());
+const_wasm_fn!(WASM_FN_FPU_CVT_S_W, emit_fn_fpu_cvt_s_w());
+const_wasm_fn!(WASM_FN_FPU_TO_W_S, emit_fn_fpu_to_w_s());
+const_wasm_fn!(WASM_FN_FPU_SQRT_S, emit_fn_fpu_sqrt_s());
+const_wasm_fn!(WASM_FN_FPU_MUL_D, emit_fn_fpu_mul_d());
+const_wasm_fn!(WASM_FN_FPU_ADD_D, emit_fn_fpu_add_d());
+const_wasm_fn!(WASM_FN_FPU_CMP_D, emit_fn_fpu_cmp_d());
+const_wasm_fn!(WASM_FN_FPU_DIV_D, emit_fn_fpu_div_d());
+const_wasm_fn!(WASM_FN_FPU_CVT_S_D, emit_fn_fpu_cvt_s_d());
+const_wasm_fn!(WASM_FN_FPU_CVT_D_S, emit_fn_fpu_cvt_d_s());
+const_wasm_fn!(WASM_FN_FPU_CVT_D_W, emit_fn_fpu_cvt_d_w());
+const_wasm_fn!(WASM_FN_FPU_TRUNC_W_D, emit_fn_fpu_trunc_w_d());
+const_wasm_fn!(WASM_FN_TLB_RESOLVE, emit_fn_tlb_resolve());
 
 /// Cold L2 data-TLB active-ASID entry walker + L1 cache fill (`FN_TLB_SLOW`).
 /// Params: `(0: lut, 1: va32, 2: vpn, 3: slot_addr, 4: is_write) -> i32` (phys or -1).
@@ -8761,26 +9081,27 @@ fn emit_module_for_plan(
             scan_fpu(delay);
         }
     }
-    let stub = || vec![0x00u8, 0x41, 0x00, 0x0B];
-    let helpers: [Vec<u8>; 18] = [
-        emit_fn_bswap32(),
-        if used_fpu[0] { emit_fn_fpu_mul_s() } else { stub() },
-        if used_fpu[1] { emit_fn_fpu_add_s() } else { stub() },
-        if used_fpu[2] { emit_fn_fpu_cmp_s() } else { stub() },
-        if used_fpu[3] { emit_fn_fpu_div_s() } else { stub() },
-        if used_fpu[4] { emit_fn_fpu_cvt_s_w() } else { stub() },
-        if used_fpu[5] { emit_fn_fpu_to_w_s() } else { stub() },
-        if used_fpu[6] { emit_fn_fpu_mul_d() } else { stub() },
-        if used_fpu[7] { emit_fn_fpu_add_d() } else { stub() },
-        if used_fpu[8] { emit_fn_fpu_cmp_d() } else { stub() },
-        if used_fpu[9] { emit_fn_fpu_div_d() } else { stub() },
-        if used_fpu[10] { emit_fn_fpu_cvt_s_d() } else { stub() },
-        if used_fpu[11] { emit_fn_fpu_cvt_d_s() } else { stub() },
-        if used_fpu[12] { emit_fn_fpu_cvt_d_w() } else { stub() },
-        if used_fpu[13] { emit_fn_fpu_trunc_w_d() } else { stub() },
-        if used_fpu[14] { emit_fn_fpu_sqrt_s() } else { stub() },
-        emit_fn_tlb_resolve(),
-        emit_fn_tlb_slow(plan.oob_mask as u32),
+    const STUB: &[u8] = &[0x00u8, 0x41, 0x00, 0x0B];
+    let tlb_slow = emit_fn_tlb_slow(plan.oob_mask as u32);
+    let helpers: [&[u8]; 18] = [
+        WASM_FN_BSWAP32,
+        if used_fpu[0] { WASM_FN_FPU_MUL_S } else { STUB },
+        if used_fpu[1] { WASM_FN_FPU_ADD_S } else { STUB },
+        if used_fpu[2] { WASM_FN_FPU_CMP_S } else { STUB },
+        if used_fpu[3] { WASM_FN_FPU_DIV_S } else { STUB },
+        if used_fpu[4] { WASM_FN_FPU_CVT_S_W } else { STUB },
+        if used_fpu[5] { WASM_FN_FPU_TO_W_S } else { STUB },
+        if used_fpu[6] { WASM_FN_FPU_MUL_D } else { STUB },
+        if used_fpu[7] { WASM_FN_FPU_ADD_D } else { STUB },
+        if used_fpu[8] { WASM_FN_FPU_CMP_D } else { STUB },
+        if used_fpu[9] { WASM_FN_FPU_DIV_D } else { STUB },
+        if used_fpu[10] { WASM_FN_FPU_CVT_S_D } else { STUB },
+        if used_fpu[11] { WASM_FN_FPU_CVT_D_S } else { STUB },
+        if used_fpu[12] { WASM_FN_FPU_CVT_D_W } else { STUB },
+        if used_fpu[13] { WASM_FN_FPU_TRUNC_W_D } else { STUB },
+        if used_fpu[14] { WASM_FN_FPU_SQRT_S } else { STUB },
+        WASM_FN_TLB_RESOLVE,
+        &tlb_slow,
     ];
     let helpers_bytes: usize = helpers.iter().map(|b| b.len() + 5).sum();
     if !multi_chunk {
@@ -9370,6 +9691,138 @@ mod tests {
         jit.sync_safe_store_map(2, ram_len, 0x0B000, 0x800, 0, 0, 0x0A004, 0xFC);
         assert_eq!(jit.safe_store_map[sub(5, 0)], 0);
         assert_eq!(jit.safe_store_map[sub(20, 3)], 0);
+
+        // Delta restore defers clearing to the next sync_safe_store_map (single wipe)
+        // and re-enables the inline AI-window fast path afterward.
+        jit.sync_safe_store_map(2, ram_len, 0, 0, 0, 0, 0x0A000, 0x100);
+        jit.safe_store_map[sub(7, 2)] = 1;
+        jit.on_delta_restore();
+        assert_eq!(jit.safe_map_fast_gen, 0);
+        jit.sync_safe_store_map(2, ram_len, 0, 0, 0, 0, 0x0A000, 0x100);
+        assert_eq!(jit.safe_store_map[sub(7, 2)], 0);
+        assert_eq!(jit.safe_map_fast_gen, 2);
+        assert_eq!(jit.safe_map_ai_lo, 0x0A000);
+        assert_eq!(jit.safe_map_ai_hi, 0x0B000);
+        // Inline fast path keeps populated entries intact while AI stays in page 10.
+        jit.safe_store_map[sub(7, 2)] = 1;
+        jit.sync_safe_store_map(2, ram_len, 0, 0, 0, 0, 0x0A080, 0x80);
+        assert_eq!(jit.safe_store_map[sub(7, 2)], 1);
+
+        // When AI DMA finishes (`ai_len == 0`) with a non-zero `ai_lo`, the inline fast path
+        // must still hit on subsequent bursts and miss safely if `ai_len` becomes non-zero again.
+        jit.sync_safe_store_map(2, ram_len, 0, 0, 0, 0, 0x0A100, 0);
+        assert_eq!(jit.safe_map_fast_gen, 2);
+        assert_eq!(jit.safe_map_ai_hi, 0);
+        jit.safe_store_map[sub(12, 0)] = 1;
+        jit.sync_safe_store_map(2, ram_len, 0, 0, 0, 0, 0x0A100, 0);
+        assert_eq!(jit.safe_store_map[sub(12, 0)], 1);
+        jit.sync_safe_store_map(2, ram_len, 0, 0, 0, 0, 0x0C000, 0x80);
+        assert_eq!(jit.safe_store_map[sub(12, 0)], 0);
+    }
+
+    #[test]
+    fn multiphase_reprofile_escapes_post_50k_dead_module_and_rolls_back_on_unprofitable_plan() {
+        let mut ram = vec![0u8; 8192];
+        let loop_words: [u32; 4] = [
+            (9 << 26) | (8 << 21) | (8 << 16) | 1,   // ADDIU t0, t0, 1
+            (5 << 26) | (8 << 21) | 0xFFFE,          // BNE t0, zero, loop_start
+            0,                                       // NOP
+            0,
+        ];
+        for (i, w) in loop_words.iter().enumerate() {
+            ram[i * 4..i * 4 + 4].copy_from_slice(&w.to_be_bytes());
+            ram[4096 + i * 4..4096 + i * 4 + 4].copy_from_slice(&w.to_be_bytes());
+        }
+        let dirty = crate::pages::DirtyPages::new(ram.len());
+        let mut icache = crate::pages::ICache::new();
+        let mut jit = Vr4300Jit::new();
+
+        // Attach a proven Phase-1 module with >= 50k steps even though `hits < 512`.
+        let plan_a = plan_for_test(
+            &ram,
+            true,
+            false,
+            !0x1FFF,
+            vec![JitPageMeta { vpage: 0xFFFF_FFFF_8000_0000, ppage: 0, is_kuseg: false }],
+            vec![0xFFFF_FFFF_8000_0000],
+        );
+        let hash_a = hash_plan(&ram, &plan_a);
+        jit.pending_hash = hash_a;
+        jit.pending_plan = Some(plan_a.clone());
+        assert!(jit.attach(1, &ram, &dirty, &mut icache));
+        jit.hits = 300;
+        jit.win_hits_base = 300;
+        jit.jit_steps = 600_000;
+        jit.reprofile_cooldown = INIT_REPROFILE_COOLDOWN + 1;
+
+        // Module goes completely cold (`win_hits == 0`, high misses): requires 120-frame
+        // sustained confirmation once `jit_steps >= 50_000`.
+        for _ in 0..119 {
+            for _ in 0..250 {
+                let _ = jit.lookup_vpc(0xFFFF_FFFF_8000_1000);
+            }
+            assert!(!jit.on_frame_begin(&ram, true, false));
+        }
+        for _ in 0..250 {
+            let _ = jit.lookup_vpc(0xFFFF_FFFF_8000_1000);
+        }
+        assert!(
+            jit.on_frame_begin(&ram, true, false),
+            "post-50k dead module must trigger re-profile after 120-frame confirmation"
+        );
+
+        // First verify a low-coverage post-50k sample (< 50% of sampled PCs inside the new
+        // plan's compiled words) is rejected cleanly without replacing Phase-1.
+        for _ in 0..100 {
+            jit.sample_pc(0xFFFF_FFFF_8000_1000, 4096);
+        }
+        for k in 0..200u64 {
+            // Uncompiled cold PCs elsewhere on page 1 -> plan covers only 100/300 = 33.3% < 50%.
+            jit.sample_pc(0xFFFF_FFFF_8000_1800 + (k & 63) * 4, 4096);
+        }
+        assert!(!jit.on_frame_begin(&ram, true, false));
+        assert!(
+            jit.pending_plan.is_none(),
+            "low-coverage (<50%) post-50k reprofile must not replace a proven module"
+        );
+
+        // Now trigger a second post-50k reprofile with high Phase-2 coverage (100% >= 50%):
+        // pre-merge `already_covered` accepts it, saves Phase-1 into `prev_profitable`,
+        // and merges surviving Phase-1 into the new plan.
+        jit.reprofile_cooldown = 120;
+        for _ in 0..120 {
+            for _ in 0..250 {
+                let _ = jit.lookup_vpc(0xFFFF_FFFF_8000_1000);
+            }
+            let _ = jit.on_frame_begin(&ram, true, false);
+        }
+        assert!(jit.collecting);
+        for _ in 0..300 {
+            jit.sample_pc(0xFFFF_FFFF_8000_1000, 4096);
+        }
+        assert!(!jit.on_frame_begin(&ram, true, false));
+        assert!(jit.pending_plan.is_some());
+        assert_eq!(
+            jit.prev_profitable.as_ref().map(|(_, h)| *h),
+            Some(hash_a),
+            "proven Phase-1 module must be saved in prev_profitable before replacement"
+        );
+        let merged = jit.pending_plan.as_ref().unwrap();
+        assert_eq!(merged.block_vpcs, vec![0xFFFF_FFFF_8000_0000, 0xFFFF_FFFF_8000_1000]);
+
+        // Attach the speculative Phase-2 plan and simulate an unprofitable 512-hit run:
+        // `pause_for_cooldown` must roll back immediately to Phase-1 instead of blacking out JIT.
+        assert!(jit.attach(2, &ram, &dirty, &mut icache));
+        jit.hits = 512;
+        jit.jit_steps = jit.attach_steps_base + 512 * 24;
+        assert!(jit.check_profitability());
+        jit.pause_for_cooldown(&dirty);
+        assert_eq!(jit.fn_idx, 0);
+        assert!(!jit.collecting);
+        assert_eq!(jit.last_plan.as_ref().map(|(_, h)| *h), Some(hash_a));
+        // Next frame immediately re-offers Phase-1 from host cache.
+        assert!(!jit.on_frame_begin(&ram, true, false));
+        assert_eq!(jit.pending_hash, hash_a);
     }
 
     #[test]

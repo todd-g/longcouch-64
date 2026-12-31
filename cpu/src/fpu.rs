@@ -599,38 +599,7 @@ impl Fpu {
                 }
             }
         } else if fmt_bits == 20 {
-            if funct == 32 {
-                let fs = ((word >> 11) & 31) as usize;
-                let fd = ((word >> 6) & 31) as usize;
-                let v = self.read_f32(fs, fr) as i32;
-                if v == 0 {
-                    self.fcsr &= !CAUSE_MASK;
-                    self.write_f32(fd, 0, fr);
-                    return true;
-                }
-                let neg = v < 0;
-                let mag = v.unsigned_abs();
-                if mag < (1u32 << 24) {
-                    let width = 32 - mag.leading_zeros();
-                    let exp = 126 + width;
-                    let frac = (mag << (24 - width)) & 0x7F_FFFF;
-                    let bits = (u32::from(neg) << 31) | (exp << 23) | frac;
-                    self.fcsr &= !CAUSE_MASK;
-                    self.write_f32(fd, bits, fr);
-                    return true;
-                }
-                let width = 32 - mag.leading_zeros();
-                let shift = width - 24;
-                let (mut kept, inexact) =
-                    shift_round_u64_inner(u64::from(mag), shift, false, neg, self.fcsr & FCSR_RM);
-                let mut biased = 126 + width;
-                if (kept >> 24) != 0 {
-                    kept >>= 1;
-                    biased += 1;
-                }
-                let bits = (u32::from(neg) << 31) | (biased << 23) | ((kept as u32) & 0x7F_FFFF);
-                return self.commit_fast_s_burst(fd, fr, u64::from(bits) | (u64::from(inexact) << 32));
-            } else if funct == 33 {
+            if funct == 33 {
                 let fs = ((word >> 11) & 31) as usize;
                 let fd = ((word >> 6) & 31) as usize;
                 let v = self.read_f32(fs, fr) as i32;
