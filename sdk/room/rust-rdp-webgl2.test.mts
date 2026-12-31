@@ -2314,3 +2314,177 @@ test('WebGL2 replay compares full geometry, vertex offsets and clipping before r
   assert.deepEqual(draw(original, 0x10000000n, 320, true), control);
   r.close();
 });
+
+test('WebGL2 TMEM chunk interning and multi-tile compare detect exact single-bit diffs at every byte position and NaN bit patterns', () => {
+  const mock = makeMockCanvas();
+  const r = createWebGl2RdpRenderer(mock.canvas, { qualityTier: 1 })!;
+  mock.clearOps();
+
+  const makePatch = (tile: number, start: number, vals: number[]): bigint[] => {
+    const dataWords = (vals.length + 3) >>> 2;
+    const hdr = (1n << 62n) | (BigInt(tile & 7) << 56n) | (BigInt(start) << 16n) | BigInt(vals.length);
+    const sz = (BigInt(tile) << 40n) | BigInt((vals.length << 2) & 0xfff);
+    const out: bigint[] = [hdr, sz];
+    for (let w = 0; w < dataWords; w++) {
+      let v = 0n;
+      for (let k = 0; k < 4; k++) {
+        const idx = w * 4 + k;
+        if (idx < vals.length) v |= BigInt(vals[idx] & 0xffff) << BigInt(k * 16);
+      }
+      out.push(v);
+    }
+    return out;
+  };
+  const setTile = (tile: number, line: number, tmem: number, maskS = 4, maskT = 4): bigint => {
+    const hi = (0x35 << 24) | (2 << 19) | ((line & 0x1ff) << 9) | (tmem & 0x1ff);
+    const lo = ((tile & 7) << 24) | ((maskT & 15) << 14) | ((maskS & 15) << 4);
+    return (BigInt(hi >>> 0) << 32n) | BigInt(lo >>> 0);
+  };
+  const setTileSize = (tile: number, slo: number, tlo: number, shi: number, thi: number): bigint => {
+    const hi = (0x32 << 24) | ((slo & 0xfff) << 12) | (tlo & 0xfff);
+    const lo = ((tile & 7) << 24) | ((shi & 0xfff) << 12) | (thi & 0xfff);
+    return (BigInt(hi >>> 0) << 32n) | BigInt(lo >>> 0);
+  };
+
+  // 1) Exact bit-level mismatch across EVERY byte position (0..127) of a 128-byte chunk,
+  //    including NaN-like IEEE-754 float64 patterns (`0x7ff80000` / `0xffffffff`) and last word `w0+31`.
+  const combTex1c = 1n << 37n; // 1-cycle TEXEL0 on tile 0
+  // Base 64-u16 (128-byte) chunk filled with IEEE-754 quiet-NaN bit patterns (`0x7ff80000` / `0xffffffff` pairs)
+  const baseChunk = new Array<number>(64);
+  for (let i = 0; i < 64; i += 4) {
+    baseChunk[i] = 0x0000;
+    baseChunk[i + 1] = 0x7ff8; // 0x7ff80000
+    baseChunk[i + 2] = 0xffff;
+    baseChunk[i + 3] = 0xffff; // 0xffffffff
+  }
+
+  const words: bigint[] = [
+    ...pktInitState({ cycleMode: 0, combine: combTex1c, includeTmem: true }),
+    setTile(0, 2, 0, 3, 3), // 16-byte stride x 8 rows = exact 128-byte chunk 0
+    setTileSize(0, 0, 0, 7 << 2, 7 << 2),
+    ...makePatch(7, 0, baseChunk),
+    ...nonShadedTriangleWords(10, 30, 10, 30),
+  ];
+
+  // Toggle 1 bit in EVERY single byte 0..127 (including byte 126 & 127 = last word w0+31 and NaN payloads).
+  for (let bytePos = 0; bytePos < 128; bytePos++) {
+    const mutated = [...baseChunk];
+    const u16Idx = bytePos >>> 1;
+    const bit = (bytePos & 1) === 0 ? 0x0001 : 0x0100;
+    mutated[u16Idx] ^= bit;
+    words.push(...makePatch(7, 0, mutated), ...nonShadedTriangleWords(10, 30, 10, 30));
+  }
+  // Reload exact baseChunk (including quiet-NaN bit patterns): MUST reuse TMEM row 0!
+  words.push(...makePatch(7, 0, baseChunk), ...nonShadedTriangleWords(10, 30, 10, 30));
+  // Reload exact last-word mutation (byte 127): MUST reuse row 128 (NOT allocate row 129)!
+  const lastByteMut = [...baseChunk];
+  lastByteMut[63] ^= 0x0100;
+  words.push(...makePatch(7, 0, lastByteMut), ...nonShadedTriangleWords(10, 30, 10, 30));
+
+  r.executeBatch(makePacket(words), 0x300000, 0, false, 320, 240);
+  r.flush!();
+
+  assert.equal(mock.primUploads.length, 1);
+  assert.equal(mock.tmemUploads.length, 1);
+  // 1 base chunk + 128 unique single-byte mutations = 129 distinct TMEM rows (zero false collisions!).
+  assert.equal(mock.tmemUploads[0].h, 129, 'every single byte offset 0..127 (including NaN payloads & w0+31) must produce a distinct TMEM row');
+  const p = mock.primUploads[0].data;
+  const tmemRowOf = (i: number) => (p[i * 60 + 9] >>> 16) & 0x3ff;
+  const seenRows = new Set<number>();
+  for (let i = 0; i < 129; i++) {
+    seenRows.add(tmemRowOf(i));
+  }
+  assert.equal(seenRows.size, 129, 'all 129 chunk variants must map to 129 distinct TMEM rows');
+  assert.equal(tmemRowOf(129), tmemRowOf(0), 'reloaded identical NaN-pattern chunk must reuse row 0');
+  assert.equal(tmemRowOf(130), tmemRowOf(128), 'reloaded last-word (w0+31) mutation must reuse row 128');
+
+  // 2) Exercise large multi-chunk PKT_TMEM_PATCH (c1 - c0 >= 3) + uninterned atlas chunk fallback (`tmemSingleChunkEqual`)
+  //    when switching from tile 0 (chunk 0) to tile 1 (chunks 1..4) on the same resident row.
+  mock.clearOps();
+  const largeBase = Array.from({ length: 320 }, (_, i) => (0x3000 + i) & 0xffff); // 5 chunks (0..4)
+  const largeDiffTail = [...largeBase];
+  largeDiffTail[319] ^= 0x8000; // Last byte of chunk 4 only (chunks 0..3 unchanged!)
+  const tile1Tri = (): bigint[] => {
+    const t = nonShadedTriangleWords(10, 30, 10, 30);
+    t[0] |= 1n << 48n; // tile 1
+    return t;
+  };
+  const largeWords: bigint[] = [
+    ...pktInitState({ cycleMode: 0, combine: combTex1c, includeTmem: true }),
+    setTile(0, 2, 0, 3, 3), // chunk 0
+    setTileSize(0, 0, 0, 7 << 2, 7 << 2),
+    setTile(1, 4, 16, 4, 4), // starts at TMEM 128B (chunk 1), spans chunks 1..4
+    setTileSize(1, 0, 0, 15 << 2, 15 << 2),
+    ...makePatch(7, 0, largeBase),
+    // Draw 0 (tile 0): interns chunk 0 only, leaves chunks 1..4 uninterned in atlas row
+    ...nonShadedTriangleWords(10, 30, 10, 30),
+    // Draw 1 (tile 1, unchanged TMEM): promotes via exact Int32 `tmemSingleChunkEqual` -> MUST reuse Draw 0's row!
+    ...tile1Tri(),
+    // Draw 2 (tile 1 after large multi-chunk patch where ONLY chunk 4's last u16 changed): MUST allocate new row!
+    ...makePatch(7, 0, largeDiffTail),
+    ...tile1Tri(),
+    // Draw 3 (tile 0 after reverting largeBase): chunk 0 never changed, so `applyLargeTmemPatch`
+    // keeps chunk 0 valid on Draw 2's row (zero hash lookup / zero re-interning of unchanged chunk 0)!
+    ...makePatch(7, 0, largeBase),
+    ...nonShadedTriangleWords(10, 30, 10, 30),
+    // Draw 4 (tile 1 on reverted largeBase): chunk 4 changed, so MUST NOT reuse Draw 2's row!
+    ...tile1Tri(),
+    // Draw 5 (tile 1 after re-applying largeDiffTail): MUST reuse Draw 2's row!
+    ...makePatch(7, 0, largeDiffTail),
+    ...tile1Tri(),
+  ];
+  r.executeBatch(makePacket(largeWords), 0x300000, 0, false, 320, 240);
+  r.flush!();
+  const pLarge = mock.primUploads[0].data;
+  const lr = (i: number) => (pLarge[i * 60 + 9] >>> 16) & 0x3ff;
+  assert.equal(lr(1), lr(0), 'switching to uninterned chunks 1..4 on unchanged TMEM must promote and reuse row 0');
+  assert.notEqual(lr(2), lr(0), 'tail-chunk diff in large multi-chunk patch must not reuse row with original chunk 4');
+  assert.equal(lr(3), lr(2), 'unchanged chunk 0 inside large multi-chunk patch stays valid on current row');
+  assert.notEqual(lr(4), lr(2), 'reverted chunk 4 on tile 1 must not collide with tail-diff row');
+  assert.equal(lr(5), lr(2), 're-applying tail-chunk diff on tile 1 must reuse row from Draw 2');
+
+  // 3) Multi-tile dedup exactness (both 2-cycle T0+T1 and 8-tile LOD `0xff`):
+  //    every tile 0..7 mutation in tile raw words (Set_Tile / Set_Tile_Size) must produce a distinct tile row,
+  //    and reverting must reuse the original tile row.
+  mock.clearOps();
+  const comb2cT0T1 = (1n << 52n) | (2n << 47n) | (0n << 37n); // 2-cycle sampling TEXEL0 + TEXEL1
+  const om2c = BigInt(((0x2f << 24) | (1 << 20)) >>> 0) << 32n;
+  const om2cLod = BigInt(((0x2f << 24) | (1 << 20) | (1 << 16)) >>> 0) << 32n;
+  const mtWords: bigint[] = [
+    ...pktInitState({ cycleMode: 1, combine: comb2cT0T1, includeTmem: true }),
+    om2c,
+  ];
+  for (let t = 0; t < 8; t++) {
+    mtWords.push(setTile(t, 4 + t, t * 8, 4, 4), setTileSize(t, 0, 0, (15 + t) << 2, (15 + t) << 2));
+  }
+  // 2-cycle T0+T1: baseline, mutate T1 Set_Tile, mutate T1 Set_Tile_Size, revert both -> must reuse baseline!
+  mtWords.push(
+    ...nonShadedTriangleWords(10, 30, 10, 30),
+    setTile(1, 12, 8, 4, 4),
+    ...nonShadedTriangleWords(10, 30, 10, 30),
+    setTileSize(1, 0, 0, 20 << 2, 16 << 2),
+    ...nonShadedTriangleWords(10, 30, 10, 30),
+    setTile(1, 5, 8, 4, 4),
+    setTileSize(1, 0, 0, 16 << 2, 16 << 2),
+    ...nonShadedTriangleWords(10, 30, 10, 30),
+  );
+  // 8-tile LOD (`0xff`): baseline, mutate tile 7 (last tile word), revert tile 7 -> must reuse LOD baseline!
+  mtWords.push(
+    om2cLod,
+    ...nonShadedTriangleWords(10, 30, 10, 30),
+    setTileSize(7, 0, 0, 31 << 2, 22 << 2),
+    ...nonShadedTriangleWords(10, 30, 10, 30),
+    setTileSize(7, 0, 0, 22 << 2, 22 << 2),
+    ...nonShadedTriangleWords(10, 30, 10, 30),
+  );
+  r.executeBatch(makePacket(mtWords), 0x300000, 0, false, 320, 240);
+  r.flush!();
+  const pMt = mock.primUploads[0].data;
+  const mtTileRow = (i: number) => pMt[i * 60 + 10];
+  assert.notEqual(mtTileRow(1), mtTileRow(0), '2-cycle T1 Set_Tile change must allocate a distinct multi-tile row');
+  assert.notEqual(mtTileRow(2), mtTileRow(1), '2-cycle T1 Set_Tile_Size change must allocate a distinct multi-tile row');
+  assert.equal(mtTileRow(3), mtTileRow(0), 'reverting 2-cycle T0+T1 descriptors must reuse original multi-tile row');
+  assert.notEqual(mtTileRow(5), mtTileRow(4), '8-tile LOD tile-7 mutation must allocate a distinct full-set row');
+  assert.equal(mtTileRow(6), mtTileRow(4), 'reverting 8-tile LOD tile-7 descriptor must reuse original full-set row');
+  r.close();
+});
