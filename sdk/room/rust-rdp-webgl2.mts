@@ -758,7 +758,6 @@ void main() {
   if ((flags & 8) != 0 && ((py & 1) != 0) != ((flags & 16) != 0)) discard;
 
   bool isRect = (flags & 32) != 0;
-#ifndef RDP_1C
   // FILL-mode rectangles are pre-scissored to exact integer pixel bounds in queueRectPrimitive.
   if (isRect && ((uint(v_p12.x) >> 20u) & 3u) == 3u) {
     ivec4 p14Fill = texelFetch(u_prims, ivec2(14, v_prim), 0);
@@ -768,7 +767,6 @@ void main() {
     outColor = vec4(rgb, 1.0);
     return;
   }
-#endif
 
   bool flip = (flags & 1) != 0;
   int yhBase = yh & ~3;
@@ -807,9 +805,7 @@ void main() {
   ivec4 p12 = v_p12;
   uint om0 = uint(p12.x);
   uint om1 = uint(p12.y);
-#ifndef RDP_1C
   uint cycle = (om0 >> 20u) & 3u;
-#endif
   bool aa = ((om1 >> 3u) & 1u) != 0u;
 
   if (!hiResTri) {
@@ -852,12 +848,10 @@ void main() {
 
     covMask = 0u;
     cov = 0;
-#ifndef RDP_1C
     if (cycle >= 2u) {
       covMask = 0xffu;
       cov = 8;
     } else
-#endif
     if (!aa) {
       int x0 = (xleft0 + 7) >> 3;
       int x1 = (xright0 - 1) >> 3;
@@ -878,7 +872,6 @@ void main() {
     }
   }
 
-#ifndef RDP_1C
   // FILL mode (non-clear FillRect inside a draw batch)
   if (cycle == 3u) {
     ivec4 p14Fill = texelFetch(u_prims, ivec2(14, v_prim), 0);
@@ -888,7 +881,6 @@ void main() {
     outColor = vec4(rgb, 1.0);
     return;
   }
-#endif
 
   // Span attribute setup at scanline py
   int dy = py - (yh >> 2);
@@ -2050,7 +2042,7 @@ export function createWebGl2RdpRenderer(
   const tileSingleRawI32 = new Int32Array(TILE_HASH_SIZE * 4);
   const tileSingleRow = new Int32Array(TILE_HASH_SIZE);
 
-  const TILE_MULTI_SIZE = 1024;
+  const TILE_MULTI_SIZE = 2048;
   const TILE_MULTI_MASK = TILE_MULTI_SIZE - 1;
   const tileMultiGen = new Int32Array(TILE_MULTI_SIZE);
   const tileMultiMask = new Uint8Array(TILE_MULTI_SIZE);
@@ -4368,7 +4360,7 @@ export function createWebGl2RdpRenderer(
         const tlut = (om0 & 0x8000) !== 0;
         let opaqueRect =
           cycleMode === 3 ||
-          (cycleMode === 2 && ((om1 & 1) === 0 || tmemActiveIsAllOpaqueAlpha(tile, yBot - yTop, tlut))) ||
+          (cycleMode === 2 && ((om1 & 1) === 0 || tmemActiveIsAllOpaqueAlpha(tile, 0, tlut))) ||
           (cycleMode < 2 && hwBl === 0 && (om1 & 0x1081) === 0);
         if (!opaqueRect && cycleMode < 2 && (om1 & 0x80) === 0 && (om1 & 2) === 0) {
           // Hardware bypasses blending when hwBl===1 (SRC_ALPHA, ONE_MINUS_SRC_ALPHA with fa=0, fb=0)
@@ -4378,7 +4370,7 @@ export function createWebGl2RdpRenderer(
           if (hwBl === 0 || (hwBl === 1 && fa === 0 && fb === 0)) {
             if (
               combinerAlphaIsConst255(cycleMode) ||
-              (combinerAlphaIsTexel0(cycleMode) && tmemActiveIsAllOpaqueAlpha(tile, yBot - yTop, tlut))
+              (combinerAlphaIsTexel0(cycleMode) && tmemActiveIsAllOpaqueAlpha(tile, 0, tlut))
             ) {
               opaqueRect = true;
             }

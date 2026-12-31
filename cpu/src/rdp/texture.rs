@@ -1420,7 +1420,7 @@ pub(super) fn sample_span_rgba(
     let t_ma = t.t_mask_and;
     let offset = t.offset;
     let stride = t.stride;
-    let no_mirror = (s_mb | t_mb) == 0 && t_ma <= 255;
+    let no_mirror = (s_mb | t_mb) == 0 && (0..=255).contains(&t_ma);
 
     macro_rules! mask_s {
         ($v:expr) => {{

@@ -190,9 +190,13 @@ async function startWorker(msg, reply) {
         cmdWrite = Atomics.load(ctrl, CTRL_CMD_WRITE) >>> 0;
       }
 
-      // If Host requested a sync barrier and we drained all commands, publish dirty strips.
+      // If Host requested a sync barrier and we drained all commands for the current batch, publish dirty strips.
       const syncGen = Atomics.load(ctrl, CTRL_SYNC_GEN);
-      if (syncGen !== mySyncGen && myCmdRead >= (Atomics.load(ctrl, CTRL_CMD_WRITE) >>> 0)) {
+      if (
+        syncGen !== mySyncGen &&
+        Atomics.load(ctrl, CTRL_BATCH_ID) === myBatchId &&
+        myCmdRead >= (Atomics.load(ctrl, CTRL_CMD_WRITE) >>> 0)
+      ) {
         const dc = ex.oc_rdp_worker_take_dirty_c(wh);
         const dz = ex.oc_rdp_worker_take_dirty_z(wh);
         const rowBytes = fbW * 2;

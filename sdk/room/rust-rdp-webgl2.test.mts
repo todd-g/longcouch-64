@@ -2077,3 +2077,74 @@ test('WebGL2 renderer presents blank VI directly on GPU and proves exact hardwar
   assert.equal(r.presentFboIfFresh(vi), true, 'COPY TexRect with all-1 TMEM alpha must recover host-invalidated target');
   r.close();
 });
+
+test('WebGL2 renderer handles >1024 distinct 2-cycle tile sets without hash-table hang and preserves FILL in 1-cycle shader', () => {
+  const mock = makeMockCanvas();
+  const gl = mock.canvas.getContext('webgl2') as unknown as Record<string, unknown>;
+  const shaderSources = new Map<object, string>();
+  const programShaders = new Map<object, string[]>();
+  const usedProgramSources: string[] = [];
+  const origShaderSource = gl.shaderSource as (s: object, src: string) => void;
+  const origAttachShader = gl.attachShader as (p: object, s: object) => void;
+  const origUseProgram = gl.useProgram as (p: object | null) => void;
+  gl.shaderSource = (s: object, src: string) => {
+    shaderSources.set(s, src);
+    origShaderSource(s, src);
+  };
+  gl.attachShader = (p: object, s: object) => {
+    const arr = programShaders.get(p) ?? [];
+    arr.push(shaderSources.get(s) ?? '');
+    programShaders.set(p, arr);
+    origAttachShader(p, s);
+  };
+  gl.useProgram = (p: object | null) => {
+    if (p) usedProgramSources.push((programShaders.get(p) ?? []).join('\n'));
+    origUseProgram(p);
+  };
+
+  const r = createWebGl2RdpRenderer(mock.canvas, { qualityTier: 1 })!;
+
+  // 1) Small FILL rect next to an opaque 1-cycle textured triangle shares the 1-cycle tier;
+  // its bound shader MUST include the FILL-mode color branch.
+  const setTile = (tile: number, tmem: number): bigint =>
+    (BigInt(((0x35 << 24) | (2 << 19) | (4 << 9) | (tmem & 0x1ff)) >>> 0) << 32n) |
+    BigInt(((tile & 7) << 24) >>> 0);
+  const om1c = (BigInt((0x2f << 24) >>> 0) << 32n) | 0x0f0a_4000n;
+  const omFill = (BigInt(((0x2f << 24) | (3 << 20)) >>> 0) << 32n) | 0n;
+  const texTri = (x0: number, x1: number, y0: number, y1: number): bigint[] => {
+    const base = nonShadedTriangleWords(x0, x1, y0, y1);
+    // Set opcode to textured triangle (0x0a) and append 8 texture-attribute words (total 12 words).
+    const w0 = (base[0] & 0x00ff_ffff_ffff_ffffn) | (0x0an << 56n);
+    return [w0, base[1], base[2], base[3], 0n, 0n, 0n, 0n, 0n, 0n, 0n, 0n];
+  };
+  usedProgramSources.length = 0;
+  r.executeBatch(
+    makePacket([
+      ...pktInitState({ cycleMode: 3, fill: 0xf801f801 }),
+      omFill,
+      fillRectWord(4, 4, 20, 20),
+      om1c,
+      setTile(0, 0),
+      ...texTri(30, 60, 10, 40),
+    ]),
+    0x100000, 0, false, 320, 240,
+  );
+  r.flush!();
+  assert.ok(usedProgramSources.length > 0, 'expected at least one program use');
+  assert.ok(
+    usedProgramSources.some((src) => src.includes('p14Fill')),
+    '1-cycle shader promoted with small FillRect must retain the FILL-mode color branch',
+  );
+
+  // 2) 1,030 distinct 2-cycle tile sets must complete cleanly (TILE_MULTI_SIZE=2048 prevents probe hang).
+  const om2c = (BigInt(((0x2f << 24) | (1 << 20)) >>> 0) << 32n) | 0x0f0a_4000n;
+  const words: bigint[] = [...pktInitState({ cycleMode: 1 }), om2c];
+  for (let i = 0; i < 1030; i++) {
+    words.push(setTile(0, i & 0x1ff));
+    words.push(setTile(1, (i >>> 1) & 0x1ff));
+    words.push(...texTri(10, 30, 10, 20));
+  }
+  r.executeBatch(makePacket(words), 0x100000, 0, false, 320, 240);
+  r.flush!();
+  r.close();
+});

@@ -2193,9 +2193,8 @@ impl RdpHostQueue {
                     // and Host RDRAM already equals its exact big-endian pixel pattern.
                     bypassed_full_clear = true;
                 } else {
-                    let tmem_n = if self.has_dirty_tmem() { 2 + TMEM_PACKED_WORDS } else { 0 };
                     if self.gpu_mode
-                        && self.canonical_batch_words + tmem_n + FB_TO_TMEM_WORDS
+                        && self.canonical_batch_words + (2 + TMEM_PACKED_WORDS) + FB_TO_TMEM_WORDS
                             <= MAX_BATCH_CMD_WORDS
                     {
                         if let Some(pkt) = self.try_build_open_fb_to_tmem(rdp, op, w0, w1, lo, hi) {
