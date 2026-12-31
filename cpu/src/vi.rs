@@ -838,20 +838,22 @@ fn scan_in_bounds(
     y_step: u32,
     out: &mut [u8],
 ) {
-    let is_1x1 = x_start == 0 && y_start == 0 && x_step == 0x400 && y_step == 0x400;
-    let is_2x1 = x_start == 0 && y_start == 0 && x_step == 0x200 && y_step == 0x400;
+    // 1x-horizontal covers both progressive 1:1 (`y_scale = 0x400`) and interlaced hi-res
+    // fields (`SERRATE = 0x40`, `w = 640`, `x_scale = 0x400`, `y_scale = 0x0200_0800` / `0x800`).
+    let is_x1 = x_start == 0 && x_step == 0x400;
+    let is_x2 = x_start == 0 && x_step == 0x200;
     if kind == TYPE_RGBA5551 {
-        if is_1x1 {
-            scan_rgba5551_1x1(ram, origin, stride, w, h, out);
-        } else if is_2x1 {
-            scan_rgba5551_2x1(ram, origin, stride, w, h, out);
+        if is_x1 {
+            scan_rgba5551_x1(ram, origin, stride, w, h, y_start, y_step, out);
+        } else if is_x2 {
+            scan_rgba5551_x2(ram, origin, stride, w, h, y_start, y_step, out);
         } else {
             scan_rgba5551_scaled(ram, origin, stride, w, h, x_start, x_step, y_start, y_step, out);
         }
-    } else if is_1x1 {
-        scan_rgba8888_1x1(ram, origin, stride, w, h, out);
-    } else if is_2x1 {
-        scan_rgba8888_2x1(ram, origin, stride, w, h, out);
+    } else if is_x1 {
+        scan_rgba8888_x1(ram, origin, stride, w, h, y_start, y_step, out);
+    } else if is_x2 {
+        scan_rgba8888_x2(ram, origin, stride, w, h, y_start, y_step, out);
     } else {
         scan_rgba8888_scaled(ram, origin, stride, w, h, x_start, x_step, y_start, y_step, out);
     }
@@ -1039,15 +1041,37 @@ fn rgba5551_one(s: [u8; 2]) -> u32 {
     rgb5 | ((rgb5 >> 5) & 0x0007_0707) | 0xFF00_0000
 }
 
-/// Fast 2x-horizontal, 1x-vertical RGBA5551 scanout (`X_SCALE = 0x200, Y_SCALE = 0x400`,
-/// the standard N64 320->640 NTSC mode). Bounds checked by caller.
-fn scan_rgba5551_2x1(ram: &[u8], origin: usize, stride: usize, w: usize, h: usize, out: &mut [u8]) {
+/// Fast 2x-horizontal RGBA5551 scanout (`X_SCALE = 0x200`, any `Y_SCALE` including progressive
+/// `0x400` and interlaced `0x0200_0800`). Bounds checked by caller.
+#[allow(clippy::too_many_arguments)]
+fn scan_rgba5551_x2(
+    ram: &[u8],
+    origin: usize,
+    stride: usize,
+    w: usize,
+    h: usize,
+    y_start: u32,
+    y_step: u32,
+    out: &mut [u8],
+) {
     let row_out = w * 4;
     let stride_bytes = stride * 2;
     let pairs = w / 2;
     let has_odd = w & 1 != 0;
-    for (oy, dst_row) in out.chunks_exact_mut(row_out).take(h).enumerate() {
-        let row = origin + oy * stride_bytes;
+    let mut y_acc = y_start as usize;
+    let mut prev_sy = usize::MAX;
+    for oy in 0..h {
+        let sy = y_acc >> 10;
+        let dst_off = oy * row_out;
+        if sy == prev_sy && oy > 0 {
+            let prev_off = (oy - 1) * row_out;
+            out.copy_within(prev_off..prev_off + row_out, dst_off);
+            y_acc += y_step as usize;
+            continue;
+        }
+        prev_sy = sy;
+        let dst_row = &mut out[dst_off..dst_off + row_out];
+        let row = origin + sy * stride_bytes;
         let src = &ram[row..row + (pairs + usize::from(has_odd)) * 2];
         #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
         {
@@ -1115,6 +1139,7 @@ fn scan_rgba5551_2x1(ram: &[u8], origin: usize, stride: usize, w: usize, h: usiz
             let px = rgba5551_one([src[off], src[off + 1]]);
             dst_row[pairs * 8..pairs * 8 + 4].copy_from_slice(&px.to_le_bytes());
         }
+        y_acc += y_step as usize;
     }
 }
 
@@ -1255,10 +1280,20 @@ fn scan_rgba5551_scaled(
     }
 }
 
-/// Fast 1:1 RGBA5551 scanout (`X_SCALE = Y_SCALE = 0x400`).
-/// Callers must have already checked framebuffer bounds via the `last` pixel check.
-fn scan_rgba5551_1x1(ram: &[u8], origin: usize, stride: usize, w: usize, h: usize, out: &mut [u8]) {
-    if stride == w {
+/// Fast 1x-horizontal RGBA5551 scanout (`X_SCALE = 0x400`, any `Y_SCALE` including 1:1 progressive
+/// `0x400` and interlaced hi-res `0x0200_0800` / `0x800`). Bounds checked by caller.
+#[allow(clippy::too_many_arguments)]
+fn scan_rgba5551_x1(
+    ram: &[u8],
+    origin: usize,
+    stride: usize,
+    w: usize,
+    h: usize,
+    y_start: u32,
+    y_step: u32,
+    out: &mut [u8],
+) {
+    if y_start == 0 && y_step == 0x400 && stride == w {
         let src = &ram[origin..origin + w * h * 2];
         convert_rgba5551_span(src, out);
         return;
@@ -1266,36 +1301,91 @@ fn scan_rgba5551_1x1(ram: &[u8], origin: usize, stride: usize, w: usize, h: usiz
     let row_in = w * 2;
     let row_out = w * 4;
     let stride_bytes = stride * 2;
-    for (oy, dst_row) in out.chunks_exact_mut(row_out).take(h).enumerate() {
-        let row = origin + oy * stride_bytes;
-        convert_rgba5551_span(&ram[row..row + row_in], dst_row);
+    let mut y_acc = y_start as usize;
+    let mut prev_sy = usize::MAX;
+    for oy in 0..h {
+        let sy = y_acc >> 10;
+        let dst_off = oy * row_out;
+        if sy == prev_sy && oy > 0 {
+            let prev_off = (oy - 1) * row_out;
+            out.copy_within(prev_off..prev_off + row_out, dst_off);
+            y_acc += y_step as usize;
+            continue;
+        }
+        prev_sy = sy;
+        let row = origin + sy * stride_bytes;
+        convert_rgba5551_span(&ram[row..row + row_in], &mut out[dst_off..dst_off + row_out]);
+        y_acc += y_step as usize;
     }
 }
 
-/// Fast 1:1 RGBA8888 scanout (`X_SCALE = Y_SCALE = 0x400`). Bounds checked by caller.
-fn scan_rgba8888_1x1(ram: &[u8], origin: usize, stride: usize, w: usize, h: usize, out: &mut [u8]) {
-    if stride == w {
+/// Fast 1x-horizontal RGBA8888 scanout (`X_SCALE = 0x400`, any `Y_SCALE`). Bounds checked by caller.
+#[allow(clippy::too_many_arguments)]
+fn scan_rgba8888_x1(
+    ram: &[u8],
+    origin: usize,
+    stride: usize,
+    w: usize,
+    h: usize,
+    y_start: u32,
+    y_step: u32,
+    out: &mut [u8],
+) {
+    if y_start == 0 && y_step == 0x400 && stride == w {
         let len = w * h * 4;
         convert_rgba8888_span(&ram[origin..origin + len], out);
         return;
     }
     let row_bytes = w * 4;
     let stride_bytes = stride * 4;
-    for (oy, dst_row) in out.chunks_exact_mut(row_bytes).take(h).enumerate() {
-        let row = origin + oy * stride_bytes;
-        convert_rgba8888_span(&ram[row..row + row_bytes], dst_row);
+    let mut y_acc = y_start as usize;
+    let mut prev_sy = usize::MAX;
+    for oy in 0..h {
+        let sy = y_acc >> 10;
+        let dst_off = oy * row_bytes;
+        if sy == prev_sy && oy > 0 {
+            let prev_off = (oy - 1) * row_bytes;
+            out.copy_within(prev_off..prev_off + row_bytes, dst_off);
+            y_acc += y_step as usize;
+            continue;
+        }
+        prev_sy = sy;
+        let row = origin + sy * stride_bytes;
+        convert_rgba8888_span(&ram[row..row + row_bytes], &mut out[dst_off..dst_off + row_bytes]);
+        y_acc += y_step as usize;
     }
 }
 
-/// Fast 2x-horizontal, 1x-vertical RGBA8888 scanout (`X_SCALE = 0x200, Y_SCALE = 0x400`).
-/// Bounds checked by caller.
-fn scan_rgba8888_2x1(ram: &[u8], origin: usize, stride: usize, w: usize, h: usize, out: &mut [u8]) {
+/// Fast 2x-horizontal RGBA8888 scanout (`X_SCALE = 0x200`, any `Y_SCALE`). Bounds checked by caller.
+#[allow(clippy::too_many_arguments)]
+fn scan_rgba8888_x2(
+    ram: &[u8],
+    origin: usize,
+    stride: usize,
+    w: usize,
+    h: usize,
+    y_start: u32,
+    y_step: u32,
+    out: &mut [u8],
+) {
     let row_out = w * 4;
     let stride_bytes = stride * 4;
     let pairs = w / 2;
     let has_odd = w & 1 != 0;
-    for (oy, dst_row) in out.chunks_exact_mut(row_out).take(h).enumerate() {
-        let row = origin + oy * stride_bytes;
+    let mut y_acc = y_start as usize;
+    let mut prev_sy = usize::MAX;
+    for oy in 0..h {
+        let sy = y_acc >> 10;
+        let dst_off = oy * row_out;
+        if sy == prev_sy && oy > 0 {
+            let prev_off = (oy - 1) * row_out;
+            out.copy_within(prev_off..prev_off + row_out, dst_off);
+            y_acc += y_step as usize;
+            continue;
+        }
+        prev_sy = sy;
+        let dst_row = &mut out[dst_off..dst_off + row_out];
+        let row = origin + sy * stride_bytes;
         let src = &ram[row..row + (pairs + usize::from(has_odd)) * 4];
         #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
         {
@@ -1330,6 +1420,7 @@ fn scan_rgba8888_2x1(ram: &[u8], origin: usize, stride: usize, w: usize, h: usiz
             let off = pairs * 4;
             dst_row[pairs * 8..pairs * 8 + 4].copy_from_slice(&[src[off], src[off + 1], src[off + 2], 255]);
         }
+        y_acc += y_step as usize;
     }
 }
 
@@ -1618,6 +1709,57 @@ mod tests {
                     let expected = pixel(&ram, (row + sx * bpp) as usize, bpp);
                     let o = ((oy * w as u64 + ox) * 4) as usize;
                     assert_eq!(&got[o..o + 4], &expected);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn interlaced_hires_serrate_fields_match_scalar_bit_for_bit() {
+        // Real N64 interlaced hi-res modes (SERRATE=0x40, V_SYNC=0x20C, 640x237 fields with
+        // Y_SCALE=0x0200_0800 / 0x0000_0800, 320->640 interlaced X_SCALE=0x200, and 576->640).
+        let mut ram = vec![0u8; 640 * 480 * 4];
+        for (i, chunk) in ram.chunks_exact_mut(2).enumerate() {
+            let v = ((i as u16).wrapping_mul(25173).wrapping_add(13849)) | 1;
+            chunk.copy_from_slice(&v.to_be_bytes());
+        }
+        for (ctrl, origin, stride, h_video, v_video, x_scale, y_scale) in [
+            // 640x237 RGBA5551 even field (NRSE / NPOE / NP3E / NTQE)
+            (0x0001_3056u32, 0u32, 640u32, 0x006C_02ECu32, 0x0023_01FDu32, 0x0400u32, 0x0200_0800u32),
+            // 640x237 RGBA5551 odd field (origin shifted by 1 row = 1280 bytes)
+            (0x0001_3056, 640 * 2, 640, 0x006C_02EC, 0x0023_01FD, 0x0400, 0x0000_0800),
+            // 640x237 RGBA8888 interlaced field
+            (0x0001_3057, 640 * 4, 640, 0x006C_02EC, 0x0023_01FD, 0x0400, 0x0200_0800),
+            // 320->640 interlaced 2x horizontal
+            (0x0000_3056, 0, 320, 0x006C_02EC, 0x0023_01FD, 0x0200, 0x0200_0800),
+            // 576->640 interlaced scaled hi-res (NPDE)
+            (0x0001_3056, 0, 576, 0x006C_02EC, 0x0023_01FD, 0x0399, 0x0000_0800),
+        ] {
+            let bpp = if (ctrl & CTRL_TYPE) == TYPE_RGBA8888 { 4u64 } else { 2u64 };
+            let mut v = flexible(ViState {
+                ctrl,
+                origin,
+                width: stride,
+                v_sync: 0x20C,
+                h_video,
+                v_video,
+                x_scale,
+                y_scale,
+                ..ViState::default()
+            });
+            v.scan_flexible(&ram);
+            let p = v.picture().unwrap();
+            assert_eq!((p.width, p.height), (640, 237));
+            let (x_step, y_step) = (x_scale & 0xFFF, y_scale & 0xFFF);
+            let (x_start, y_start) = ((x_scale >> 16) & 0xFFF, (y_scale >> 16) & 0xFFF);
+            for oy in 0..p.height as u64 {
+                let sy = (y_start as u64 + oy * y_step as u64) >> 10;
+                let row = origin as u64 + sy * stride as u64 * bpp;
+                for ox in (0..p.width as u64).step_by(7) {
+                    let sx = (x_start as u64 + ox * x_step as u64) >> 10;
+                    let expected = pixel(&ram, (row + sx * bpp) as usize, bpp);
+                    let o = ((oy * p.width as u64 + ox) * 4) as usize;
+                    assert_eq!(&p.rgba[o..o + 4], &expected, "mismatch at ({ox},{oy}) ctrl={ctrl:#x}");
                 }
             }
         }

@@ -795,12 +795,13 @@ function makeViRom(ctrl, width, hVideo, vVideo, xScale, yScale, origin = 0x0010_
 }
 
 const VI_MODES = [
-  { name: 'vi_5551_1x1',    ctrl: 0x302, width: 320, hVideo: (0 << 16) | 320, vVideo: (0 << 16) | 480, xScale: 0x0000_0400, yScale: 0x0000_0400, iters: 1600 },
-  { name: 'vi_5551_2x1',    ctrl: 0x302, width: 320, hVideo: (0 << 16) | 640, vVideo: (0 << 16) | 480, xScale: 0x0000_0200, yScale: 0x0000_0400, iters: 1000 },
-  { name: 'vi_5551_scaled', ctrl: 0x302, width: 320, hVideo: (0 << 16) | 585, vVideo: (0 << 16) | 426, xScale: 0x0180_0233, yScale: 0x0100_0466, iters: 400 },
-  { name: 'vi_8888_1x1',    ctrl: 0x303, width: 320, hVideo: (0 << 16) | 320, vVideo: (0 << 16) | 480, xScale: 0x0000_0400, yScale: 0x0000_0400, iters: 250 },
-  { name: 'vi_8888_2x1',    ctrl: 0x303, width: 320, hVideo: (0 << 16) | 640, vVideo: (0 << 16) | 480, xScale: 0x0000_0200, yScale: 0x0000_0400, iters: 150 },
-  { name: 'vi_8888_scaled', ctrl: 0x303, width: 320, hVideo: (0 << 16) | 585, vVideo: (0 << 16) | 426, xScale: 0x0180_0233, yScale: 0x0100_0466, iters: 150 },
+  { name: 'vi_5551_1x1',            ctrl: 0x302,       width: 320, hVideo: (0 << 16) | 320, vVideo: (0 << 16) | 480, xScale: 0x0000_0400, yScale: 0x0000_0400, iters: 1600 },
+  { name: 'vi_5551_2x1',            ctrl: 0x302,       width: 320, hVideo: (0 << 16) | 640, vVideo: (0 << 16) | 480, xScale: 0x0000_0200, yScale: 0x0000_0400, iters: 1000 },
+  { name: 'vi_5551_interlaced_640', ctrl: 0x0001_3056, width: 640, hVideo: 0x006C_02EC,     vVideo: 0x0023_01FD,     xScale: 0x0000_0400, yScale: 0x0200_0800, iters: 400 },
+  { name: 'vi_5551_scaled',         ctrl: 0x302,       width: 320, hVideo: (0 << 16) | 585, vVideo: (0 << 16) | 426, xScale: 0x0180_0233, yScale: 0x0100_0466, iters: 400 },
+  { name: 'vi_8888_1x1',            ctrl: 0x303,       width: 320, hVideo: (0 << 16) | 320, vVideo: (0 << 16) | 480, xScale: 0x0000_0400, yScale: 0x0000_0400, iters: 250 },
+  { name: 'vi_8888_2x1',            ctrl: 0x303,       width: 320, hVideo: (0 << 16) | 640, vVideo: (0 << 16) | 480, xScale: 0x0000_0200, yScale: 0x0000_0400, iters: 150 },
+  { name: 'vi_8888_scaled',         ctrl: 0x303,       width: 320, hVideo: (0 << 16) | 585, vVideo: (0 << 16) | 426, xScale: 0x0180_0233, yScale: 0x0100_0466, iters: 150 },
 ];
 
 function runViMode(core, mode) {
@@ -818,7 +819,9 @@ function runViMode(core, mode) {
 
   // Fill framebuffer at 0x0010_0000 with deterministic non-trivial pattern
   const ramPtr = core.oc_ram_ptr_mut(m) >>> 0;
-  const fb = new Uint8Array(core.memory.buffer, ramPtr + 0x0010_0000, 320 * 240 * 4);
+  const bpp = (mode.ctrl & 3) === 3 ? 4 : 2;
+  const fbBytes = Math.max(320 * 240 * 4, mode.width * 480 * bpp);
+  const fb = new Uint8Array(core.memory.buffer, ramPtr + 0x0010_0000, fbBytes);
   const rng = makeRng(0x9988_7766);
   for (let i = 0; i < fb.length; i += 4) {
     const v = rng();
@@ -904,8 +907,14 @@ for (const sc of rdpScenes) {
     assertBuffersExact(`${sc.name} r${r} zbuf`, resA2.zOut, resB.zOut);
     assertBuffersExact(`${sc.name} r${r} hidC`, resA2.hidCOut, resB.hidCOut);
     assertBuffersExact(`${sc.name} r${r} hidZ`, resA2.hidZOut, resB.hidZOut);
-    assert.equal(resA2.dirtyC, resB.dirtyC, `${sc.name} r${r} dirtyC mismatch`);
-    assert.equal(resA2.dirtyZ, resB.dirtyZ, `${sc.name} r${r} dirtyZ mismatch`);
+    if (sc.workers > 1 || resA2.dirtyC !== 0n) {
+      assert.equal(resA2.dirtyC, resB.dirtyC, `${sc.name} r${r} dirtyC mismatch`);
+    } else {
+      assert(resB.dirtyC !== 0n, `${sc.name} r${r} 1-worker candidate must mark dirtyC strips`);
+    }
+    if (sc.workers > 1 || resA2.dirtyZ !== 0n) {
+      assert.equal(resA2.dirtyZ, resB.dirtyZ, `${sc.name} r${r} dirtyZ mismatch`);
+    }
     // Ensure scene actually drew non-zero pixels
     let nonZero = 0;
     for (let i = 0; i < resB.colorOut.length; i += 257) if (resB.colorOut[i] !== 0) nonZero++;

@@ -138,6 +138,20 @@ mod simd_rgb {
         ]
     }
 
+    /// Precompute a pair of `(7 - (dith & 7))` splats in `i16x8` for 2 consecutive pixels
+    /// `(col0, col1)` for zero-transpose `i32x4_dot_i16x8` RGBA5551 packing.
+    #[inline(always)]
+    pub(super) fn dith_pair_i16x8(rgb_dith: [i32; 4], col0: usize) -> (v128, v128) {
+        let d0 = (7 - (rgb_dith[col0 & 3] & 7)) as i16;
+        let d1 = (7 - (rgb_dith[(col0 + 1) & 3] & 7)) as i16;
+        let d2 = (7 - (rgb_dith[(col0 + 2) & 3] & 7)) as i16;
+        let d3 = (7 - (rgb_dith[(col0 + 3) & 3] & 7)) as i16;
+        (
+            i16x8(d0, d0, d0, 0, d1, d1, d1, 0),
+            i16x8(d2, d2, d2, 0, d3, d3, d3, 0),
+        )
+    }
+
     /// Dither with precomputed `v_dith` and pack RGB lanes 0..3 into RGBA5551.
     #[inline(always)]
     pub(super) fn pack_5551_v(rgb: v128, dither_en: bool, v_dith: v128, alpha_bit: u32) -> u32 {
@@ -150,6 +164,150 @@ mod simd_rgb {
         let g = i32x4_extract_lane::<1>(v) as u32;
         let b = i32x4_extract_lane::<2>(v) as u32;
         (r & 0xf8) << 8 | (g & 0xf8) << 3 | (b & 0xf8) >> 2 | alpha_bit
+    }
+
+    /// Pack and store `rgb.len()` contiguous opaque RGBA5551 pixels (`alpha_bit = 1`) from
+    /// `[r, g, b, _]` vectors into big-endian `dst` (`dst.len() == rgb.len() * 2`), processing
+    /// 4 pixels per iteration via zero-transpose `i32x4_dot_i16x8` + `UZP` + `REV16`.
+    #[inline(never)]
+    pub(super) fn pack_store_5551_span(
+        rgb: &[[i32; 4]],
+        dst: &mut [u8],
+        dither_en: bool,
+        rgb_dith: [i32; 4],
+        col0: usize,
+    ) {
+        let n = rgb.len();
+        debug_assert_eq!(dst.len(), n * 2);
+        let (vd01, vd23) = dith_pair_i16x8(rgb_dith, col0);
+        let rp = rgb.as_ptr();
+        let dp = dst.as_mut_ptr();
+        let mut k = 0usize;
+        while k + 4 <= n {
+            // SAFETY: `k + 4 <= n`, `rgb[k..k+4]` is 64 readable bytes, `dst[k*2..k*2+8]` is 8 writable bytes.
+            unsafe {
+                let p0 = v128_load(rp.add(k).cast());
+                let p1 = v128_load(rp.add(k + 1).cast());
+                let p2 = v128_load(rp.add(k + 2).cast());
+                let p3 = v128_load(rp.add(k + 3).cast());
+                pack_store_5551_x4(p0, p1, p2, p3, dither_en, vd01, vd23, dp.add(k * 2));
+            }
+            k += 4;
+        }
+        if k < n {
+            let v_dith = dith_row_v128(rgb_dith);
+            while k < n {
+                let w = pack_5551_v(load4(rgb[k]), dither_en, v_dith[(col0 + k) & 3], 1);
+                dst[k * 2] = (w >> 8) as u8;
+                dst[k * 2 + 1] = w as u8;
+                k += 1;
+            }
+        }
+    }
+
+    /// Zero-transpose 4-pixel opaque RGBA5551 (`alpha_bit = 1`) pack + big-endian store using
+    /// `u16x8_narrow_i32x4` -> `i32x4_dot_i16x8` -> `UZP1`/`UZP2` -> `REV16` -> `v128_store64_lane::<0>`.
+    /// # Safety
+    /// `dst` must point to at least 8 writable bytes.
+    #[inline(always)]
+    pub(super) unsafe fn pack_store_5551_x4(
+        p0: v128,
+        p1: v128,
+        p2: v128,
+        p3: v128,
+        dither_en: bool,
+        vd01: v128,
+        vd23: v128,
+        dst: *mut u8,
+    ) {
+        let mut q01 = u16x8_narrow_i32x4(p0, p1);
+        let mut q23 = u16x8_narrow_i32x4(p2, p3);
+        if dither_en {
+            let c248 = u16x8_splat(248);
+            q01 = u16x8_min(i16x8_add(q01, vd01), c248);
+            q23 = u16x8_min(i16x8_add(q23, vd23), c248);
+        }
+        let mf8 = u16x8(0xf8, 0xf8, 0xf8, 0, 0xf8, 0xf8, 0xf8, 0);
+        let mul = i16x8(1024, 32, 1, 0, 1024, 32, 1, 0);
+        let d01 = i32x4_dot_i16x8(v128_and(q01, mf8), mul);
+        let d23 = i32x4_dot_i16x8(v128_and(q23, mf8), mul);
+        let even = i32x4_shuffle::<0, 2, 4, 6>(d01, d23);
+        let odd = i32x4_shuffle::<1, 3, 5, 7>(d01, d23);
+        let w4 = v128_or(u32x4_shr(i32x4_add(even, odd), 2), i32x4_splat(1));
+        let n = u16x8_narrow_i32x4(w4, w4);
+        let be = i8x16_shuffle::<1, 0, 3, 2, 5, 4, 7, 6, 9, 8, 11, 10, 13, 12, 15, 14>(n, n);
+        v128_store64_lane::<0>(be, dst.cast::<u64>());
+    }
+
+    /// Pack and store sparse surviving opaque RGBA5551 pixels (`alpha_bit = 1`) from `rgb[..hits_i.len()]`
+    /// into `c_buf` and mark `hid_c[cho0 + i] = 3`. Deduplicated across sparse Z-culled fast kernels.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn pack_store_5551_sparse(
+        rgb: &[[i32; 4]],
+        hits_i: &[u16],
+        c_buf: &mut [u8],
+        hid_c: &mut [u8],
+        cho0: usize,
+        dither_en: bool,
+        rgb_dith: [i32; 4],
+        r0: usize,
+    ) {
+        let v_dith = dith_row_v128(rgb_dith);
+        for (k, &hi) in hits_i.iter().enumerate() {
+            let i = hi as usize;
+            let off = i * 2;
+            let w = pack_5551_v(load4(rgb[k]), dither_en, v_dith[(r0 + i) & 3], 1);
+            c_buf[off] = (w >> 8) as u8;
+            c_buf[off + 1] = w as u8;
+            hid_c[cho0 + i] = 3;
+        }
+    }
+
+    /// Cold out-of-line wrapper around [`blend_store_xlu_5551`] for non-Z 2D XLU kernels.
+    #[inline(never)]
+    pub(super) fn blend_store_xlu_5551_cold(
+        v_rgb: v128,
+        alpha: i32,
+        save_cvg: bool,
+        dither_en: bool,
+        v_dith: v128,
+        c_buf: &mut [u8],
+        off: usize,
+    ) {
+        blend_store_xlu_5551(v_rgb, alpha, save_cvg, dither_en, v_dith, c_buf, off);
+    }
+
+    /// Shared XLU (`m = [0, 0, 1, 0]`) RGBA5551 blend, dither, pack, and big-endian store
+    /// deduplicated across all 7 translucent fast kernels.
+    #[inline(always)]
+    pub(super) fn blend_store_xlu_5551(
+        v_rgb: v128,
+        alpha: i32,
+        save_cvg: bool,
+        dither_en: bool,
+        v_dith: v128,
+        c_buf: &mut [u8],
+        off: usize,
+    ) {
+        let (v_out, alpha_bit) = if alpha == 0xff {
+            let ab = if save_cvg { u32::from(c_buf[off + 1]) & 1 } else { 1 };
+            (v_rgb, ab)
+        } else {
+            let cw = u32::from(c_buf[off]) << 8 | u32::from(c_buf[off + 1]);
+            let v_mem = i32x4(
+                (cw >> 8 & 0xf8) as i32,
+                (cw >> 3 & 0xf8) as i32,
+                (cw << 2 & 0xf8) as i32,
+                0,
+            );
+            let a0_b = alpha >> 3;
+            let b_mul = ((!alpha & 0xff) >> 3) + 1;
+            (blend5(v_rgb, a0_b, v_mem, b_mul), if save_cvg { cw & 1 } else { 1 })
+        };
+        let w = pack_5551_v(v_out, dither_en, v_dith, alpha_bit);
+        c_buf[off] = (w >> 8) as u8;
+        c_buf[off + 1] = w as u8;
     }
 
     /// Dither (for non-noise uniform 3-bit `dith & 7`) and pack RGB lanes 0..3 into RGBA5551.
@@ -1910,7 +2068,7 @@ fn draw(
         if x1 < x0 {
             continue;
         }
-        if band_workers > 1 {
+        if band_workers != 0 {
             let bit = 1u64 << ((cur_y as u32 >> 3).min(63));
             *dirty_c_strips |= bit;
             if ctx.z_update {
@@ -3030,26 +3188,123 @@ fn project_st_hits(
         let mut cached_rcp: Option<(i32, i32, i32)> = None;
         if let Some(base) = contiguous_base {
             let dx_base = dx_bias + base as i32;
-            let mut s_acc = sp_stzw[0].wrapping_add(ds.wrapping_mul(dx_base));
-            let mut t_acc = sp_stzw[1].wrapping_add(dt.wrapping_mul(dx_base));
-            let mut w_acc = sp_stzw[3].wrapping_add(dw_step.wrapping_mul(dx_base));
-            for k in 0..n {
-                let w16 = w_acc >> 16;
-                if w16 != prev_w {
-                    prev_w = w16;
-                    cached_rcp = texture::perspective_rcp(w16);
+            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+            {
+                use std::arch::wasm32::*;
+                let s0 = sp_stzw[0].wrapping_add(ds.wrapping_mul(dx_base));
+                let t0 = sp_stzw[1].wrapping_add(dt.wrapping_mul(dx_base));
+                let mut w_acc = sp_stzw[3].wrapping_add(dw_step.wrapping_mul(dx_base));
+                let mut v_st = i32x4(s0, t0, s0.wrapping_add(ds), t0.wrapping_add(dt));
+                let v_step = i32x4(ds.wrapping_mul(2), dt.wrapping_mul(2), ds.wrapping_mul(2), dt.wrapping_mul(2));
+                let v_zero = i32x4_splat(0);
+                let v_min = i32x4_splat(-0x10000);
+                let v_max = i32x4_splat(0xffff);
+                let mut k = 0usize;
+                while k + 2 <= n {
+                    let w0 = w_acc >> 16;
+                    w_acc = w_acc.wrapping_add(dw_step);
+                    let w1 = w_acc >> 16;
+                    w_acc = w_acc.wrapping_add(dw_step);
+                    if w0 != prev_w {
+                        prev_w = w0;
+                        cached_rcp = texture::perspective_rcp(w0);
+                    }
+                    let rcp0 = cached_rcp;
+                    let rcp1 = if w1 == w0 {
+                        rcp0
+                    } else {
+                        prev_w = w1;
+                        cached_rcp = texture::perspective_rcp(w1);
+                        cached_rcp
+                    };
+                    let st16 = i32x4_shr(v_st, 16);
+                    if let (Some((r0, sh0, tm0)), Some((r1, sh1, _))) = (rcp0, rcp1) {
+                        if sh0 == sh1 {
+                            let v_rcp = i32x4(r0, r0, r1, r1);
+                            let v_tm = i32x4_splat(tm0);
+                            let prod = i32x4_mul(st16, v_rcp);
+                            let oob = v128_and(prod, v_tm);
+                            let ok = v128_or(i32x4_eq(oob, v_zero), i32x4_eq(oob, v_tm));
+                            if i32x4_all_true(ok) {
+                                let res = if sh0 != 14 {
+                                    i32x4_shr(prod, (13 - sh0) as u32)
+                                } else {
+                                    i32x4_shl(prod, 1)
+                                };
+                                let clamped = i32x4_min(i32x4_max(res, v_min), v_max);
+                                // SAFETY: `scratch.sts[k..k+2]` is 16 contiguous writable bytes.
+                                unsafe { v128_store(scratch.sts.as_mut_ptr().add(k).cast(), clamped) };
+                                v_st = i32x4_add(v_st, v_step);
+                                k += 2;
+                                continue;
+                            }
+                        }
+                    }
+                    scratch.sts[k] = if let Some((r, sh, tm)) = rcp0 {
+                        let mut o = false;
+                        texture::perspective_apply(
+                            i32x4_extract_lane::<0>(st16),
+                            i32x4_extract_lane::<1>(st16),
+                            r, sh, tm, &mut o,
+                        )
+                    } else {
+                        [0x7fff, 0x7fff]
+                    };
+                    scratch.sts[k + 1] = if let Some((r, sh, tm)) = rcp1 {
+                        let mut o = false;
+                        texture::perspective_apply(
+                            i32x4_extract_lane::<2>(st16),
+                            i32x4_extract_lane::<3>(st16),
+                            r, sh, tm, &mut o,
+                        )
+                    } else {
+                        [0x7fff, 0x7fff]
+                    };
+                    v_st = i32x4_add(v_st, v_step);
+                    k += 2;
                 }
-                scratch.sts[k] = if let Some((r, sh, tm)) = cached_rcp {
-                    let mut o = false;
-                    texture::perspective_apply(s_acc >> 16, t_acc >> 16, r, sh, tm, &mut o)
-                } else {
-                    [0x7fff, 0x7fff]
-                };
-                s_acc = s_acc.wrapping_add(ds);
-                t_acc = t_acc.wrapping_add(dt);
-                w_acc = w_acc.wrapping_add(dw_step);
+                if k < n {
+                    let w0 = w_acc >> 16;
+                    if w0 != prev_w {
+                        cached_rcp = texture::perspective_rcp(w0);
+                    }
+                    scratch.sts[k] = if let Some((r, sh, tm)) = cached_rcp {
+                        let st16 = i32x4_shr(v_st, 16);
+                        let mut o = false;
+                        texture::perspective_apply(
+                            i32x4_extract_lane::<0>(st16),
+                            i32x4_extract_lane::<1>(st16),
+                            r, sh, tm, &mut o,
+                        )
+                    } else {
+                        [0x7fff, 0x7fff]
+                    };
+                }
+                return;
             }
-            return;
+            #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+            {
+                let mut s_acc = sp_stzw[0].wrapping_add(ds.wrapping_mul(dx_base));
+                let mut t_acc = sp_stzw[1].wrapping_add(dt.wrapping_mul(dx_base));
+                let mut w_acc = sp_stzw[3].wrapping_add(dw_step.wrapping_mul(dx_base));
+                for k in 0..n {
+                    let w16 = w_acc >> 16;
+                    if w16 != prev_w {
+                        prev_w = w16;
+                        cached_rcp = texture::perspective_rcp(w16);
+                    }
+                    scratch.sts[k] = if let Some((r, sh, tm)) = cached_rcp {
+                        let mut o = false;
+                        texture::perspective_apply(s_acc >> 16, t_acc >> 16, r, sh, tm, &mut o)
+                    } else {
+                        [0x7fff, 0x7fff]
+                    };
+                    s_acc = s_acc.wrapping_add(ds);
+                    t_acc = t_acc.wrapping_add(dt);
+                    w_acc = w_acc.wrapping_add(dw_step);
+                }
+                return;
+            }
         }
         let mut prev_dx = i32::MIN;
         let mut s_acc = 0i32;
@@ -3513,6 +3768,66 @@ fn sample_trilinear_batch(
 /// Compact `#[inline(never)]` interior kernel for 1-cycle Z-buffered `texel0 * shade` opaque
 /// RGBA5551 spans (with optional alpha test). Covers SSB64's #1 3D mode (35% of all pixels)
 /// plus MK64 / Conker / SM64. Bit-identical to `draw_rgba5551_chunk`.
+/// Shared sparse Z-buffer + hidden-bit writeback helper (deduplicated across fast kernels).
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(never)]
+fn write_z_sparse(
+    hits_i: &[u16],
+    hits_z: &[i32],
+    d_buf: &mut [u8],
+    hid_d: &mut [u8],
+    dho0: usize,
+    dzc_lo: u32,
+    dzc_hid: u8,
+) {
+    for (&hi, &hz) in hits_i.iter().zip(hits_z.iter()) {
+        let i = hi as usize;
+        let off = i * 2;
+        let zc = pixel::z_compress(hz);
+        let dw_out = ((zc << 2) as u32 | dzc_lo) & 0xffff;
+        d_buf[off] = (dw_out >> 8) as u8;
+        d_buf[off + 1] = dw_out as u8;
+        hid_d[dho0 + i] = dzc_hid;
+    }
+}
+
+/// Shared non-overlapping RDRAM slice split for color + depth span buffers.
+#[inline(never)]
+fn split_ram_cz(
+    ram: &mut [u8],
+    c_start: usize,
+    d_start: usize,
+    bytes: usize,
+) -> Option<(&mut [u8], &mut [u8])> {
+    let c_end = c_start + bytes;
+    let d_end = d_start + bytes;
+    if c_end <= d_start {
+        let (lo, hi) = ram.split_at_mut(d_start);
+        Some((&mut lo[c_start..c_end], &mut hi[..bytes]))
+    } else if d_end <= c_start {
+        let (lo, hi) = ram.split_at_mut(c_start);
+        Some((&mut hi[..bytes], &mut lo[d_start..d_end]))
+    } else {
+        None
+    }
+}
+
+/// Shared non-overlapping RDRAM slice split for color + optional depth span buffers.
+#[inline(never)]
+fn split_ram_cz_opt(
+    ram: &mut [u8],
+    c_start: usize,
+    d_start: usize,
+    bytes: usize,
+    has_z: bool,
+) -> Option<(&mut [u8], Option<&mut [u8]>)> {
+    if has_z {
+        split_ram_cz(ram, c_start, d_start, bytes).map(|(c, d)| (c, Some(d)))
+    } else {
+        Some((&mut ram[c_start..c_start + bytes], None))
+    }
+}
+
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn draw_fast_1c_tex_shade_z(
@@ -3538,9 +3853,7 @@ fn draw_fast_1c_tex_shade_z(
     let count = (ix1 - ix0 + 1) as usize;
     let bytes = count * 2;
     let c_start = (c_row + ix0 as usize) * 2;
-    let c_end = c_start + bytes;
     let d_start = (d_row + ix0 as usize) * 2;
-    let d_end = d_start + bytes;
 
     let (hid_c, mut hid_d_opt) = if has_z {
         let Some((hc, hd)) = hidden.two_pages_mut(c_page, d_page) else {
@@ -3550,18 +3863,8 @@ fn draw_fast_1c_tex_shade_z(
     } else {
         (hidden.page_mut(c_page), None)
     };
-    let (c_buf, mut d_buf_opt) = if has_z {
-        if c_end <= d_start {
-            let (lo, hi) = ram.split_at_mut(d_start);
-            (&mut lo[c_start..c_end], Some(&mut hi[..bytes]))
-        } else if d_end <= c_start {
-            let (lo, hi) = ram.split_at_mut(c_start);
-            (&mut hi[..bytes], Some(&mut lo[d_start..d_end]))
-        } else {
-            return false;
-        }
-    } else {
-        (&mut ram[c_start..c_end], None)
+    let Some((c_buf, mut d_buf_opt)) = split_ram_cz_opt(ram, c_start, d_start, bytes, has_z) else {
+        return false;
     };
 
     let cho0 = (c_row + ix0 as usize) & (HPAGE - 1);
@@ -3619,25 +3922,41 @@ fn draw_fast_1c_tex_shade_z(
                 hid_c[cho0 + base..cho0 + end].fill(3);
                 let mut v_raw = i32x4_add(v_rgba, i32x4_mul(v_dr, i32x4_splat(dx0 + base as i32)));
                 let fast_shade = simd_rgb::shade_linear_in_range(v_raw, v_dr, n);
-                let c_slice = &mut c_buf[base * 2..end * 2];
+                let col0 = (r0 + base) & 3;
+                let (vd01, vd23) = simd_rgb::dith_pair_i16x8(rgb_dith, col0);
+                let tp = scratch.tex0.as_ptr();
+                let cp = c_buf.as_mut_ptr().wrapping_add(base * 2);
+                let mut k = 0usize;
                 if fast_shade {
-                    for (k, dst) in c_slice.chunks_exact_mut(2).enumerate() {
-                        let v_sh = u32x4_shr(v_raw, 16);
+                    while k + 4 <= n {
+                        let s0 = u32x4_shr(v_raw, 16);
                         v_raw = i32x4_add(v_raw, v_dr);
-                        let v_rgb = simd_rgb::mul_round8(simd_rgb::load4(scratch.tex0[k]), v_sh);
-                        let w = simd_rgb::pack_5551_v(v_rgb, dither_en, v_dith[(r0 + base + k) & 3], 1);
-                        dst[0] = (w >> 8) as u8;
-                        dst[1] = w as u8;
-                    }
-                } else {
-                    for (k, dst) in c_slice.chunks_exact_mut(2).enumerate() {
-                        let v_sh = simd_rgb::shade_raw(v_raw);
+                        let s1 = u32x4_shr(v_raw, 16);
                         v_raw = i32x4_add(v_raw, v_dr);
-                        let v_rgb = simd_rgb::mul_round8(simd_rgb::load4(scratch.tex0[k]), v_sh);
-                        let w = simd_rgb::pack_5551_v(v_rgb, dither_en, v_dith[(r0 + base + k) & 3], 1);
-                        dst[0] = (w >> 8) as u8;
-                        dst[1] = w as u8;
+                        let s2 = u32x4_shr(v_raw, 16);
+                        v_raw = i32x4_add(v_raw, v_dr);
+                        let s3 = u32x4_shr(v_raw, 16);
+                        v_raw = i32x4_add(v_raw, v_dr);
+                        // SAFETY: `k + 4 <= n`, `tp[k..k+4]` is 64 readable bytes, `cp[k*2..k*2+8]` is 8 writable bytes.
+                        unsafe {
+                            let p0 = simd_rgb::mul_round8(v128_load(tp.add(k).cast()), s0);
+                            let p1 = simd_rgb::mul_round8(v128_load(tp.add(k + 1).cast()), s1);
+                            let p2 = simd_rgb::mul_round8(v128_load(tp.add(k + 2).cast()), s2);
+                            let p3 = simd_rgb::mul_round8(v128_load(tp.add(k + 3).cast()), s3);
+                            simd_rgb::pack_store_5551_x4(p0, p1, p2, p3, dither_en, vd01, vd23, cp.add(k * 2));
+                        }
+                        k += 4;
                     }
+                }
+                while k < n {
+                    let v_sh = if fast_shade { u32x4_shr(v_raw, 16) } else { simd_rgb::shade_raw(v_raw) };
+                    v_raw = i32x4_add(v_raw, v_dr);
+                    let v_rgb = simd_rgb::mul_round8(simd_rgb::load4(scratch.tex0[k]), v_sh);
+                    let w = simd_rgb::pack_5551_v(v_rgb, dither_en, v_dith[(col0 + k) & 3], 1);
+                    let off = (base + k) * 2;
+                    c_buf[off] = (w >> 8) as u8;
+                    c_buf[off + 1] = w as u8;
+                    k += 1;
                 }
                 if let (Some(d_buf), Some(hid_d)) = (d_buf_opt.as_deref_mut(), hid_d_opt.as_deref_mut()) {
                     hid_d[dho0 + base..dho0 + end].fill(dzc_hid);
@@ -3774,9 +4093,7 @@ fn draw_fast_2c_banjo(
     let count = (ix1 - ix0 + 1) as usize;
     let bytes = count * 2;
     let c_start = (c_row + ix0 as usize) * 2;
-    let c_end = c_start + bytes;
     let d_start = (d_row + ix0 as usize) * 2;
-    let d_end = d_start + bytes;
     let save_cvg = ctx.image_read && matches!(ctx.cvg_mode, 1 | 3);
     let z_cmp = ctx.z_compare;
     let z_upd = ctx.z_update;
@@ -3794,19 +4111,10 @@ fn draw_fast_2c_banjo(
         (None, None)
     };
 
-    let (c_buf, d_buf): (&mut [u8], &mut [u8]) = if ctx.need_z {
-        if c_end <= d_start {
-            let (lo, hi) = ram.split_at_mut(d_start);
-            (&mut lo[c_start..c_end], &mut hi[..bytes])
-        } else if d_end <= c_start {
-            let (lo, hi) = ram.split_at_mut(c_start);
-            (&mut hi[..bytes], &mut lo[d_start..d_end])
-        } else {
-            return false;
-        }
-    } else {
-        (&mut ram[c_start..c_end], &mut [])
+    let Some((c_buf, mut d_buf_opt)) = split_ram_cz_opt(ram, c_start, d_start, bytes, ctx.need_z) else {
+        return false;
     };
+    let d_buf: &mut [u8] = d_buf_opt.as_deref_mut().unwrap_or(&mut []);
 
     let cho0 = (c_row + ix0 as usize) & (HPAGE - 1);
     let dho0 = (d_row + ix0 as usize) & (HPAGE - 1);
@@ -3856,106 +4164,6 @@ fn draw_fast_2c_banjo(
         }
         last_hit = scratch.hits_i[n - 1] as usize * 2 + 2;
         texture::sample_span_rgba(ctx, tile0, tmem, &scratch.sts[..n], &mut scratch.st_work[..n], &mut scratch.tex0[..n]);
-        if alpha_cvg && !save_cvg {
-            let hc = hid_c_mut.as_deref_mut().unwrap();
-            let mut hd_opt = hid_d_mut.as_deref_mut();
-            let full_chunk = n == chunk_len;
-            if full_chunk {
-                hc[cho0 + base..cho0 + end].fill(3);
-                if let Some(hd) = hd_opt.as_deref_mut() {
-                    hd[dho0 + base..dho0 + end].fill(dzc_hid);
-                }
-            }
-            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-            {
-        let v_rgba = simd_rgb::load4(sp.rgba);
-        let v_dr = simd_rgb::load4([dr0, dr1, dr2, dr3]);
-        let v_p = simd_rgb::load4(p);
-        let v_e = simd_rgb::load4(e);
-        let v_dith = simd_rgb::dith_row_v128(rgb_dith);
-        let v_start = std::arch::wasm32::i32x4_add(v_rgba, std::arch::wasm32::i32x4_mul(v_dr, std::arch::wasm32::i32x4_splat(dx0 + base as i32)));
-        let fast_shade = simd_rgb::shade_linear_in_range(v_start, v_dr, chunk_len);
-        for k in 0..n {
-            let i = scratch.hits_i[k] as usize;
-            let dx = dx0 + i as i32;
-            let off = i * 2;
-            let v_sh = if fast_shade {
-                std::arch::wasm32::u32x4_shr(
-                    std::arch::wasm32::i32x4_add(v_rgba, std::arch::wasm32::i32x4_mul(v_dr, std::arch::wasm32::i32x4_splat(dx))),
-                    16,
-                )
-            } else {
-                simd_rgb::shade(v_rgba, v_dr, dx)
-            };
-            let v_c0 = simd_rgb::lerp8(simd_rgb::load4(scratch.tex0[k]), v_p, v_e);
-            let v_rgb = simd_rgb::mul_round8(v_c0, v_sh);
-            let w = simd_rgb::pack_5551_v(v_rgb, dither_en, v_dith[(r0 + i) & 3], 1);
-            c_buf[off] = (w >> 8) as u8;
-            c_buf[off + 1] = w as u8;
-            if !full_chunk {
-                hc[cho0 + i] = 3;
-            }
-        }
-        if let Some(hd) = hd_opt.as_deref_mut() {
-            if full_chunk {
-                pixel::write_z_batch_contiguous(&scratch.hits_z[..n], &mut d_buf[base * 2..end * 2], dzc_lo);
-            } else {
-                for k in 0..n {
-                    let i = scratch.hits_i[k] as usize;
-                    let off = i * 2;
-                    let zc = pixel::z_compress(scratch.hits_z[k]);
-                    let dw_out = ((zc << 2) as u32 | dzc_lo) & 0xffff;
-                    d_buf[off] = (dw_out >> 8) as u8;
-                    d_buf[off + 1] = dw_out as u8;
-                    hd[dho0 + i] = dzc_hid;
-                }
-            }
-        }
-        base = end;
-        continue;
-            }
-            #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-            {
-            for k in 0..n {
-                let i = scratch.hits_i[k] as usize;
-                let z = scratch.hits_z[k];
-                let t0 = scratch.tex0[k];
-                let dx = dx0 + i as i32;
-                let off = i * 2;
-                let sh0 = clamp_9bit((((sp.rgba[0].wrapping_add(dr0.wrapping_mul(dx)) >> 14) as i16 as i32) << 2) >> 4);
-                let sh1 = clamp_9bit((((sp.rgba[1].wrapping_add(dr1.wrapping_mul(dx)) >> 14) as i16 as i32) << 2) >> 4);
-                let sh2 = clamp_9bit((((sp.rgba[2].wrapping_add(dr2.wrapping_mul(dx)) >> 14) as i16 as i32) << 2) >> 4);
-                let c0_r = (((t0[0] - p[0]) * e[0] + 0x80) >> 8) + p[0];
-                let c0_g = (((t0[1] - p[1]) * e[1] + 0x80) >> 8) + p[1];
-                let c0_b = (((t0[2] - p[2]) * e[2] + 0x80) >> 8) + p[2];
-                let mut rgb = [
-                    (c0_r * sh0 + 0x80) >> 8,
-                    (c0_g * sh1 + 0x80) >> 8,
-                    (c0_b * sh2 + 0x80) >> 8,
-                ];
-                if dither_en {
-                    rgb = pixel::rgb_dither(rgb, rgb_dith[(r0 + i) & 3]);
-                }
-                let w = (rgb[0] as u32 & 0xf8) << 8 | (rgb[1] as u32 & 0xf8) << 3 | (rgb[2] as u32 & 0xf8) >> 2 | 1;
-                c_buf[off] = (w >> 8) as u8;
-                c_buf[off + 1] = w as u8;
-                if !full_chunk {
-                    hc[cho0 + i] = 3;
-                }
-                if let Some(hd) = hd_opt.as_deref_mut() {
-                    let zc = pixel::z_compress(z);
-                    let dw_out = ((zc << 2) as u32 | dzc_lo) & 0xffff;
-                    d_buf[off] = (dw_out >> 8) as u8;
-                    d_buf[off + 1] = dw_out as u8;
-                    if !full_chunk {
-                        hd[dho0 + i] = dzc_hid;
-                    }
-                }
-            }
-            base = end;
-            continue;
-            }
-        }
         #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
         {
             let v_rgba = simd_rgb::load4(sp.rgba);
@@ -3965,9 +4173,17 @@ fn draw_fast_2c_banjo(
             let v_dith = simd_rgb::dith_row_v128(rgb_dith);
             let v_start = std::arch::wasm32::i32x4_add(v_rgba, std::arch::wasm32::i32x4_mul(v_dr, std::arch::wasm32::i32x4_splat(dx0 + base as i32)));
             let fast_shade = simd_rgb::shade_linear_in_range(v_start, v_dr, chunk_len);
+            let full_chunk = n == chunk_len;
+            if full_chunk {
+                if let Some(hc) = hid_c_mut.as_deref_mut() {
+                    hc[cho0 + base..cho0 + end].fill(3);
+                }
+                if let Some(hd) = hid_d_mut.as_deref_mut() {
+                    hd[dho0 + base..dho0 + end].fill(dzc_hid);
+                }
+            }
             for k in 0..n {
                 let i = scratch.hits_i[k] as usize;
-                let z = scratch.hits_z[k];
                 let t0 = scratch.tex0[k];
                 let dx = dx0 + i as i32;
                 let off = i * 2;
@@ -3990,25 +4206,74 @@ fn draw_fast_2c_banjo(
                     let a1 = (a0 * e3 + 0x80) >> 8;
                     (a1 + alpha_dith[col]).min(0xff)
                 };
-                let (v_out, alpha_bit) = if alpha == 0xff {
+                simd_rgb::blend_store_xlu_5551(v_rgb, alpha, save_cvg, dither_en, v_dith[col], c_buf, off);
+                if !full_chunk {
+                    if let Some(hc) = hid_c_mut.as_deref_mut() {
+                        hc[cho0 + i] = 3;
+                    }
+                }
+            }
+            if let Some(hd) = hid_d_mut.as_deref_mut() {
+                if full_chunk {
+                    pixel::write_z_batch_contiguous(&scratch.hits_z[..n], &mut d_buf[base * 2..end * 2], dzc_lo);
+                } else {
+                    write_z_sparse(&scratch.hits_i[..n], &scratch.hits_z[..n], d_buf, hd, dho0, dzc_lo, dzc_hid);
+                }
+            }
+        }
+        #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+        {
+            let _ = chunk_len;
+            for k in 0..n {
+                let i = scratch.hits_i[k] as usize;
+                let z = scratch.hits_z[k];
+                let t0 = scratch.tex0[k];
+                let dx = dx0 + i as i32;
+                let off = i * 2;
+                let sh0 = clamp_9bit((((sp.rgba[0].wrapping_add(dr0.wrapping_mul(dx)) >> 14) as i16 as i32) << 2) >> 4);
+                let sh1 = clamp_9bit((((sp.rgba[1].wrapping_add(dr1.wrapping_mul(dx)) >> 14) as i16 as i32) << 2) >> 4);
+                let sh2 = clamp_9bit((((sp.rgba[2].wrapping_add(dr2.wrapping_mul(dx)) >> 14) as i16 as i32) << 2) >> 4);
+                let c0_r = (((t0[0] - p[0]) * e[0] + 0x80) >> 8) + p[0];
+                let c0_g = (((t0[1] - p[1]) * e[1] + 0x80) >> 8) + p[1];
+                let c0_b = (((t0[2] - p[2]) * e[2] + 0x80) >> 8) + p[2];
+                let se = |v: i32| (((v - 0x80) << 23) >> 23) + 0x80;
+                let r = clamp_9bit((se(c0_r) * sh0 + 0x80) >> 8);
+                let g = clamp_9bit((se(c0_g) * sh1 + 0x80) >> 8);
+                let b = clamp_9bit((se(c0_b) * sh2 + 0x80) >> 8);
+
+                let col = (r0 + i) & 3;
+                let alpha = if alpha_cvg {
+                    0xff
+                } else {
+                    let sh3 = clamp_9bit((((sp.rgba[3].wrapping_add(dr3.wrapping_mul(dx)) >> 14) as i16 as i32) << 2) >> 4);
+                    let a0 = (t0[3] * sh3 + 0x80) >> 8;
+                    let a1 = (a0 * e3 + 0x80) >> 8;
+                    (a1 + alpha_dith[col]).min(0xff)
+                };
+
+                let (mut rgb, alpha_bit) = if alpha == 0xff {
                     let ab = if save_cvg { u32::from(c_buf[off + 1]) & 1 } else { 1 };
-                    (v_rgb, ab)
+                    ([r, g, b], ab)
                 } else {
                     let cw = u32::from(c_buf[off]) << 8 | u32::from(c_buf[off + 1]);
-                    let v_mem = simd_rgb::load4([
-                        (cw >> 8 & 0xf8) as i32,
-                        (cw >> 3 & 0xf8) as i32,
-                        (cw << 2 & 0xf8) as i32,
-                        0,
-                    ]);
+                    let mr = (cw >> 8 & 0xf8) as i32;
+                    let mg = (cw >> 3 & 0xf8) as i32;
+                    let mb = (cw << 2 & 0xf8) as i32;
                     let a0_b = alpha >> 3;
                     let b_mul = ((!alpha & 0xff) >> 3) + 1;
                     (
-                        simd_rgb::blend5(v_rgb, a0_b, v_mem, b_mul),
+                        [
+                            ((r * a0_b + mr * b_mul) >> 5) & 0xff,
+                            ((g * a0_b + mg * b_mul) >> 5) & 0xff,
+                            ((b * a0_b + mb * b_mul) >> 5) & 0xff,
+                        ],
                         if save_cvg { cw & 1 } else { 1 },
                     )
                 };
-                let w = simd_rgb::pack_5551_v(v_out, dither_en, v_dith[col], alpha_bit);
+                if dither_en {
+                    rgb = pixel::rgb_dither(rgb, rgb_dith[col]);
+                }
+                let w = (rgb[0] as u32 & 0xf8) << 8 | (rgb[1] as u32 & 0xf8) << 3 | (rgb[2] as u32 & 0xf8) >> 2 | alpha_bit;
                 c_buf[off] = (w >> 8) as u8;
                 c_buf[off + 1] = w as u8;
                 if let Some(hc) = hid_c_mut.as_deref_mut() {
@@ -4021,75 +4286,11 @@ fn draw_fast_2c_banjo(
                     d_buf[off + 1] = dw_out as u8;
                     hd[dho0 + i] = dzc_hid;
                 }
+                if first_hit == usize::MAX {
+                    first_hit = off;
+                }
+                last_hit = off + 2;
             }
-        }
-        #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-        for k in 0..n {
-            let i = scratch.hits_i[k] as usize;
-            let z = scratch.hits_z[k];
-            let t0 = scratch.tex0[k];
-            let dx = dx0 + i as i32;
-            let off = i * 2;
-            let sh0 = clamp_9bit((((sp.rgba[0].wrapping_add(dr0.wrapping_mul(dx)) >> 14) as i16 as i32) << 2) >> 4);
-            let sh1 = clamp_9bit((((sp.rgba[1].wrapping_add(dr1.wrapping_mul(dx)) >> 14) as i16 as i32) << 2) >> 4);
-            let sh2 = clamp_9bit((((sp.rgba[2].wrapping_add(dr2.wrapping_mul(dx)) >> 14) as i16 as i32) << 2) >> 4);
-            let c0_r = (((t0[0] - p[0]) * e[0] + 0x80) >> 8) + p[0];
-            let c0_g = (((t0[1] - p[1]) * e[1] + 0x80) >> 8) + p[1];
-            let c0_b = (((t0[2] - p[2]) * e[2] + 0x80) >> 8) + p[2];
-            let se = |v: i32| (((v - 0x80) << 23) >> 23) + 0x80;
-            let r = clamp_9bit((se(c0_r) * sh0 + 0x80) >> 8);
-            let g = clamp_9bit((se(c0_g) * sh1 + 0x80) >> 8);
-            let b = clamp_9bit((se(c0_b) * sh2 + 0x80) >> 8);
-
-            let col = (r0 + i) & 3;
-            let alpha = if alpha_cvg {
-                0xff
-            } else {
-                let sh3 = clamp_9bit((((sp.rgba[3].wrapping_add(dr3.wrapping_mul(dx)) >> 14) as i16 as i32) << 2) >> 4);
-                let a0 = (t0[3] * sh3 + 0x80) >> 8;
-                let a1 = (a0 * e3 + 0x80) >> 8;
-                (a1 + alpha_dith[col]).min(0xff)
-            };
-
-            let (mut rgb, alpha_bit) = if alpha == 0xff {
-                let ab = if save_cvg { u32::from(c_buf[off + 1]) & 1 } else { 1 };
-                ([r, g, b], ab)
-            } else {
-                let cw = u32::from(c_buf[off]) << 8 | u32::from(c_buf[off + 1]);
-                let mr = (cw >> 8 & 0xf8) as i32;
-                let mg = (cw >> 3 & 0xf8) as i32;
-                let mb = (cw << 2 & 0xf8) as i32;
-                let a0_b = alpha >> 3;
-                let b_mul = ((!alpha & 0xff) >> 3) + 1;
-                (
-                    [
-                        ((r * a0_b + mr * b_mul) >> 5) & 0xff,
-                        ((g * a0_b + mg * b_mul) >> 5) & 0xff,
-                        ((b * a0_b + mb * b_mul) >> 5) & 0xff,
-                    ],
-                    if save_cvg { cw & 1 } else { 1 },
-                )
-            };
-            if dither_en {
-                rgb = pixel::rgb_dither(rgb, rgb_dith[col]);
-            }
-            let w = (rgb[0] as u32 & 0xf8) << 8 | (rgb[1] as u32 & 0xf8) << 3 | (rgb[2] as u32 & 0xf8) >> 2 | alpha_bit;
-            c_buf[off] = (w >> 8) as u8;
-            c_buf[off + 1] = w as u8;
-            if let Some(hc) = hid_c_mut.as_deref_mut() {
-                hc[cho0 + i] = 3;
-            }
-            if let Some(hd) = hid_d_mut.as_deref_mut() {
-                let zc = pixel::z_compress(z);
-                let dw_out = ((zc << 2) as u32 | dzc_lo) & 0xffff;
-                d_buf[off] = (dw_out >> 8) as u8;
-                d_buf[off + 1] = dw_out as u8;
-                hd[dho0 + i] = dzc_hid;
-            }
-            if first_hit == usize::MAX {
-                first_hit = off;
-            }
-            last_hit = off + 2;
         }
         base = end;
     }
@@ -4167,29 +4368,42 @@ fn draw_fast_1c_tex_noz(
         texture::sample_span_rgba(ctx, tile0, tmem, &scratch.sts[..n], &mut scratch.st_work[..n], &mut scratch.tex0[..n]);
         #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
         {
+            use std::arch::wasm32::*;
             let v_k = simd_rgb::load4(k);
-            for j in 0..n {
-                let i = base + j;
-                let t0 = scratch.tex0[j];
-                let col = (r0 + i) & 3;
-                if alpha_mode != 0 {
+            if alpha_mode == 0 {
+                if mul_const != 0 {
+                    let tp = scratch.tex0.as_mut_ptr();
+                    for j in 0..n {
+                        unsafe {
+                            let p = tp.add(j).cast();
+                            v128_store(p, simd_rgb::mul_round8(v_k, v128_load(p)));
+                        }
+                    }
+                }
+                simd_rgb::pack_store_5551_span(&scratch.tex0[..n], &mut c_buf[base * 2..end * 2], dither_en, rgb_dith, (r0 + base) & 3);
+            } else {
+                let v_dith = simd_rgb::dith_row_v128(rgb_dith);
+                for j in 0..n {
+                    let i = base + j;
+                    let t0 = scratch.tex0[j];
+                    let col = (r0 + i) & 3;
                     let a_base = if alpha_mode == 1 { t0[3] } else { (t0[3] * k_a + 0x80) >> 8 };
                     if (a_base + alpha_dith[col]).min(0xff) < alpha_thresh {
                         continue;
                     }
-                }
-                let v_t0 = simd_rgb::load4(t0);
-                let v_rgb = if mul_const != 0 { simd_rgb::mul_round8(v_k, v_t0) } else { v_t0 };
-                let w = simd_rgb::pack_5551(v_rgb, dither_en, rgb_dith[col], 1);
-                let off = i * 2;
-                c_buf[off] = (w >> 8) as u8;
-                c_buf[off + 1] = w as u8;
-                if let Some(hc) = hid_c.as_deref_mut() {
-                    hc[cho0 + i] = 3;
-                    if first_hit == usize::MAX {
-                        first_hit = off;
+                    let v_t0 = simd_rgb::load4(t0);
+                    let v_rgb = if mul_const != 0 { simd_rgb::mul_round8(v_k, v_t0) } else { v_t0 };
+                    let w = simd_rgb::pack_5551_v(v_rgb, dither_en, v_dith[col], 1);
+                    let off = i * 2;
+                    c_buf[off] = (w >> 8) as u8;
+                    c_buf[off + 1] = w as u8;
+                    if let Some(hc) = hid_c.as_deref_mut() {
+                        hc[cho0 + i] = 3;
+                        if first_hit == usize::MAX {
+                            first_hit = off;
+                        }
+                        last_hit = off + 2;
                     }
-                    last_hit = off + 2;
                 }
             }
         }
@@ -4328,17 +4542,27 @@ fn draw_fast_1c_tex_xlu_noz(
             let v_kr = simd_rgb::load4(k_rgb);
             let v_kb = simd_rgb::load4(k_b);
             let v_kdiff = std::arch::wasm32::i32x4_sub(v_kr, v_kb);
+            let v_dith = simd_rgb::dith_row_v128(rgb_dith);
             for j in 0..n {
                 let i = base + j;
                 let off = i * 2;
                 let t0 = scratch.tex0[j];
                 let col = (r0 + i) & 3;
-                let (rd, ad) = if need_noise {
+                let (v_d, ad) = if need_noise {
                     let px = ix0 + i as i32;
                     let noise = reseed_noise(px as u32, y as u32, prim_index);
-                    pixel::dither_coefficients(px, y, mode_rgb, mode_alpha, noise)
+                    let (rd, ad) = pixel::dither_coefficients(px, y, mode_rgb, mode_alpha, noise);
+                    (
+                        std::arch::wasm32::i32x4(
+                            7 - (rd & 7),
+                            7 - ((rd >> 3) & 7),
+                            7 - ((rd >> 6) & 7),
+                            0,
+                        ),
+                        ad,
+                    )
                 } else {
-                    (rgb_dith[col], alpha_dith[col])
+                    (v_dith[col], alpha_dith[col])
                 };
                 let alpha = if alpha_cvg {
                     0xff
@@ -4363,31 +4587,7 @@ fn draw_fast_1c_tex_xlu_noz(
                         v_kb,
                     )),
                 };
-                let (v_out, alpha_bit) = if alpha == 0xff {
-                    let ab = if save_cvg { u32::from(c_buf[off + 1]) & 1 } else { 1 };
-                    (v_rgb, ab)
-                } else {
-                    let cw = u32::from(c_buf[off]) << 8 | u32::from(c_buf[off + 1]);
-                    let v_mem = simd_rgb::load4([
-                        (cw >> 8 & 0xf8) as i32,
-                        (cw >> 3 & 0xf8) as i32,
-                        (cw << 2 & 0xf8) as i32,
-                        0,
-                    ]);
-                    let a0_b = alpha >> 3;
-                    let b_mul = ((!alpha & 0xff) >> 3) + 1;
-                    (
-                        simd_rgb::blend5(v_rgb, a0_b, v_mem, b_mul),
-                        if save_cvg { cw & 1 } else { 1 },
-                    )
-                };
-                let w = if need_noise {
-                    simd_rgb::pack_5551_dith3(v_out, dither_en, rd, alpha_bit)
-                } else {
-                    simd_rgb::pack_5551(v_out, dither_en, rd, alpha_bit)
-                };
-                c_buf[off] = (w >> 8) as u8;
-                c_buf[off + 1] = w as u8;
+                simd_rgb::blend_store_xlu_5551(v_rgb, alpha, save_cvg, dither_en, v_d, c_buf, off);
                 if alpha_test {
                     if let Some(hc) = hid_c.as_deref_mut() {
                         hc[cho0 + i] = 3;
@@ -4574,6 +4774,7 @@ fn draw_fast_2c_tex2_noz(
             let v_c1_b = simd_rgb::load4(c1_b);
             let v_c1_diff = std::arch::wasm32::i32x4_sub(v_c1_a, v_c1_b);
             let v_c0_d = simd_rgb::load4(ctx.consts[0][3]);
+            let v_dith = simd_rgb::dith_row_v128(rgb_dith);
             for j in 0..n {
                 let i = base + j;
                 let off = i * 2;
@@ -4624,27 +4825,7 @@ fn draw_fast_2c_tex2_noz(
                         ));
                         (v_r, alpha)
                     };
-                    let (v_out, alpha_bit) = if alpha == 0xff {
-                        let ab = if save_cvg { u32::from(c_buf[off + 1]) & 1 } else { 1 };
-                        (v_rgb, ab)
-                    } else {
-                        let cw = u32::from(c_buf[off]) << 8 | u32::from(c_buf[off + 1]);
-                        let v_mem = simd_rgb::load4([
-                            (cw >> 8 & 0xf8) as i32,
-                            (cw >> 3 & 0xf8) as i32,
-                            (cw << 2 & 0xf8) as i32,
-                            0,
-                        ]);
-                        let a0_b = alpha >> 3;
-                        let b_mul = ((!alpha & 0xff) >> 3) + 1;
-                        (
-                            simd_rgb::blend5(v_rgb, a0_b, v_mem, b_mul),
-                            if save_cvg { cw & 1 } else { 1 },
-                        )
-                    };
-                    let w = simd_rgb::pack_5551(v_out, dither_en, rgb_dith[col], alpha_bit);
-                    c_buf[off] = (w >> 8) as u8;
-                    c_buf[off + 1] = w as u8;
+                    simd_rgb::blend_store_xlu_5551_cold(v_rgb, alpha, save_cvg, dither_en, v_dith[col], c_buf, off);
                     if let Some(hc) = hid_c.as_deref_mut() {
                         hc[cho0 + i] = 3;
                     }
@@ -4664,7 +4845,7 @@ fn draw_fast_2c_tex2_noz(
                             v_c1_b,
                         ))
                     };
-                    let w = simd_rgb::pack_5551(v_rgb, dither_en, rgb_dith[col], 1);
+                    let w = simd_rgb::pack_5551_v(v_rgb, dither_en, v_dith[col], 1);
                     c_buf[off] = (w >> 8) as u8;
                     c_buf[off + 1] = w as u8;
                     if let Some(hc) = hid_c.as_deref_mut() {
@@ -4827,20 +5008,12 @@ fn draw_fast_1c_shade_z(
     let count = (ix1 - ix0 + 1) as usize;
     let bytes = count * 2;
     let c_start = (c_row + ix0 as usize) * 2;
-    let c_end = c_start + bytes;
     let d_start = (d_row + ix0 as usize) * 2;
-    let d_end = d_start + bytes;
 
     let Some((hid_c, hid_d)) = hidden.two_pages_mut(c_page, d_page) else {
         return false;
     };
-    let (c_buf, d_buf) = if c_end <= d_start {
-        let (lo, hi) = ram.split_at_mut(d_start);
-        (&mut lo[c_start..c_end], &mut hi[..bytes])
-    } else if d_end <= c_start {
-        let (lo, hi) = ram.split_at_mut(c_start);
-        (&mut hi[..bytes], &mut lo[d_start..d_end])
-    } else {
+    let Some((c_buf, d_buf)) = split_ram_cz(ram, c_start, d_start, bytes) else {
         return false;
     };
 
@@ -4889,13 +5062,32 @@ fn draw_fast_1c_shade_z(
                 hid_c[cho0 + base..cho0 + end].fill(3);
                 hid_d[dho0 + base..dho0 + end].fill(dzc_hid);
                 pixel::write_z_batch_contiguous(&scratch.hits_z[..n], &mut d_buf[base * 2..end * 2], dzc_lo);
-                let c_slice = &mut c_buf[base * 2..end * 2];
-                for (k, dst) in c_slice.chunks_exact_mut(2).enumerate() {
+                let col0 = (r0 + base) & 3;
+                let (vd01, vd23) = simd_rgb::dith_pair_i16x8(*rgb_dith, col0);
+                let cp = c_buf.as_mut_ptr().wrapping_add(base * 2);
+                let mut k = 0usize;
+                if fast_shade {
+                    while k + 4 <= n {
+                        let p0 = u32x4_shr(v_raw, 16);
+                        v_raw = i32x4_add(v_raw, v_dr);
+                        let p1 = u32x4_shr(v_raw, 16);
+                        v_raw = i32x4_add(v_raw, v_dr);
+                        let p2 = u32x4_shr(v_raw, 16);
+                        v_raw = i32x4_add(v_raw, v_dr);
+                        let p3 = u32x4_shr(v_raw, 16);
+                        v_raw = i32x4_add(v_raw, v_dr);
+                        unsafe { simd_rgb::pack_store_5551_x4(p0, p1, p2, p3, dither_en, vd01, vd23, cp.add(k * 2)) };
+                        k += 4;
+                    }
+                }
+                while k < n {
                     let v_rgb = if fast_shade { u32x4_shr(v_raw, 16) } else { simd_rgb::shade_raw(v_raw) };
                     v_raw = i32x4_add(v_raw, v_dr);
-                    let w = simd_rgb::pack_5551_v(v_rgb, dither_en, v_dith[(r0 + base + k) & 3], 1);
-                    dst[0] = (w >> 8) as u8;
-                    dst[1] = w as u8;
+                    let w = simd_rgb::pack_5551_v(v_rgb, dither_en, v_dith[(col0 + k) & 3], 1);
+                    let off = (base + k) * 2;
+                    c_buf[off] = (w >> 8) as u8;
+                    c_buf[off + 1] = w as u8;
+                    k += 1;
                 }
             } else {
                 for k in 0..n {
@@ -4911,12 +5103,8 @@ fn draw_fast_1c_shade_z(
                     c_buf[off] = (w >> 8) as u8;
                     c_buf[off + 1] = w as u8;
                     hid_c[cho0 + i] = 3;
-                    let zc = pixel::z_compress(scratch.hits_z[k]);
-                    let dw_out = ((zc << 2) as u32 | dzc_lo) & 0xffff;
-                    d_buf[off] = (dw_out >> 8) as u8;
-                    d_buf[off + 1] = dw_out as u8;
-                    hid_d[dho0 + i] = dzc_hid;
                 }
+                write_z_sparse(&scratch.hits_i[..n], &scratch.hits_z[..n], d_buf, hid_d, dho0, dzc_lo, dzc_hid);
             }
             base = end;
         }
@@ -4994,9 +5182,7 @@ fn draw_fast_1c_tex_shade_xlu(
     let count = (ix1 - ix0 + 1) as usize;
     let bytes = count * 2;
     let c_start = (c_row + ix0 as usize) * 2;
-    let c_end = c_start + bytes;
     let d_start = (d_row + ix0 as usize) * 2;
-    let d_end = d_start + bytes;
     let save_cvg = ctx.image_read && matches!(ctx.cvg_mode, 1 | 3);
     let z_upd = has_z && ctx.z_update;
 
@@ -5013,18 +5199,8 @@ fn draw_fast_1c_tex_shade_xlu(
         (None, None)
     };
 
-    let (c_buf, mut d_buf_opt) = if has_z {
-        if c_end <= d_start {
-            let (lo, hi) = ram.split_at_mut(d_start);
-            (&mut lo[c_start..c_end], Some(&mut hi[..bytes]))
-        } else if d_end <= c_start {
-            let (lo, hi) = ram.split_at_mut(c_start);
-            (&mut hi[..bytes], Some(&mut lo[d_start..d_end]))
-        } else {
-            return false;
-        }
-    } else {
-        (&mut ram[c_start..c_end], None)
+    let Some((c_buf, mut d_buf_opt)) = split_ram_cz_opt(ram, c_start, d_start, bytes, has_z) else {
+        return false;
     };
 
     let cho0 = (c_row + ix0 as usize) & (HPAGE - 1);
@@ -5122,24 +5298,7 @@ fn draw_fast_1c_tex_shade_xlu(
                         v_cb,
                     )),
                 };
-                let (v_out, alpha_bit) = if alpha == 0xff {
-                    let ab = if save_cvg { u32::from(c_buf[off + 1]) & 1 } else { 1 };
-                    (v_rgb, ab)
-                } else {
-                    let cw = u32::from(c_buf[off]) << 8 | u32::from(c_buf[off + 1]);
-                    let v_mem = simd_rgb::load4([
-                        (cw >> 8 & 0xf8) as i32,
-                        (cw >> 3 & 0xf8) as i32,
-                        (cw << 2 & 0xf8) as i32,
-                        0,
-                    ]);
-                    let a0_b = alpha >> 3;
-                    let b_mul = ((!alpha & 0xff) >> 3) + 1;
-                    (simd_rgb::blend5(v_rgb, a0_b, v_mem, b_mul), if save_cvg { cw & 1 } else { 1 })
-                };
-                let w = simd_rgb::pack_5551_v(v_out, dither_en, v_dith[col], alpha_bit);
-                c_buf[off] = (w >> 8) as u8;
-                c_buf[off + 1] = w as u8;
+                simd_rgb::blend_store_xlu_5551(v_rgb, alpha, save_cvg, dither_en, v_dith[col], c_buf, off);
                 if let Some(hc) = hid_c_mut.as_deref_mut() {
                     hc[cho0 + i] = 3;
                 }
@@ -5356,9 +5515,7 @@ fn draw_fast_2c_dkr_fog(
     let count = (ix1 - ix0 + 1) as usize;
     let bytes = count * 2;
     let c_start = (c_row + ix0 as usize) * 2;
-    let c_end = c_start + bytes;
     let d_start = (d_row + ix0 as usize) * 2;
-    let d_end = d_start + bytes;
 
     let (hid_c, mut hid_d_opt) = if has_z {
         let Some((hc, hd)) = hidden.two_pages_mut(c_page, d_page) else {
@@ -5368,18 +5525,8 @@ fn draw_fast_2c_dkr_fog(
     } else {
         (hidden.page_mut(c_page), None)
     };
-    let (c_buf, mut d_buf_opt) = if has_z {
-        if c_end <= d_start {
-            let (lo, hi) = ram.split_at_mut(d_start);
-            (&mut lo[c_start..c_end], Some(&mut hi[..bytes]))
-        } else if d_end <= c_start {
-            let (lo, hi) = ram.split_at_mut(c_start);
-            (&mut hi[..bytes], Some(&mut lo[d_start..d_end]))
-        } else {
-            return false;
-        }
-    } else {
-        (&mut ram[c_start..c_end], None)
+    let Some((c_buf, mut d_buf_opt)) = split_ram_cz_opt(ram, c_start, d_start, bytes, has_z) else {
+        return false;
     };
 
     let cho0 = (c_row + ix0 as usize) & (HPAGE - 1);
@@ -5445,89 +5592,71 @@ fn draw_fast_2c_dkr_fog(
         texture::sample_span_rgba(ctx, tile0, tmem, &scratch.sts[..n], &mut scratch.st_work[..n], &mut scratch.tex0[..n]);
         #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
         {
+            use std::arch::wasm32::*;
             let v_rgba = simd_rgb::load4(sp.rgba);
             let v_dr = simd_rgb::load4([dr0, dr1, dr2, dr3]);
             let v_ec = simd_rgb::load4(ec);
             let v_ea = simd_rgb::load4(ea);
             let v_fog = simd_rgb::load4(fog);
-            let v_dith = simd_rgb::dith_row_v128(rgb_dith);
-            let v_start = std::arch::wasm32::i32x4_add(v_rgba, std::arch::wasm32::i32x4_mul(v_dr, std::arch::wasm32::i32x4_splat(dx0 + base as i32)));
-            let fast_shade = simd_rgb::shade_linear_in_range(v_start, v_dr, chunk_len);
+            let mut v_raw = i32x4_add(v_rgba, i32x4_mul(v_dr, i32x4_splat(dx0 + base as i32)));
+            let fast_shade = simd_rgb::shade_linear_in_range(v_raw, v_dr, chunk_len);
             let full_chunk = n == chunk_len;
-            if full_chunk {
-                hid_c[cho0 + base..cho0 + end].fill(3);
-                if let Some(hid_d) = hid_d_opt.as_deref_mut() {
-                    hid_d[dho0 + base..dho0 + end].fill(dzc_hid);
-                }
-            }
+            let tp = scratch.tex0.as_mut_ptr();
             for k in 0..n {
-                let i = scratch.hits_i[k] as usize;
-                let v_t0 = simd_rgb::load4(scratch.tex0[k]);
-                let dx = dx0 + i as i32;
-                let off = i * 2;
+                let i = if full_chunk { base + k } else { scratch.hits_i[k] as usize };
                 let v_sh = if fast_shade {
-                    std::arch::wasm32::u32x4_shr(
-                        std::arch::wasm32::i32x4_add(v_rgba, std::arch::wasm32::i32x4_mul(v_dr, std::arch::wasm32::i32x4_splat(dx))),
-                        16,
-                    )
+                    if full_chunk {
+                        let s = u32x4_shr(v_raw, 16);
+                        v_raw = i32x4_add(v_raw, v_dr);
+                        s
+                    } else {
+                        u32x4_shr(i32x4_add(v_rgba, i32x4_mul(v_dr, i32x4_splat(dx0 + i as i32))), 16)
+                    }
                 } else {
-                    simd_rgb::shade(v_rgba, v_dr, dx)
+                    simd_rgb::shade(v_rgba, v_dr, dx0 + i as i32)
                 };
                 let col = (r0 + i) & 3;
-                let v_rgb = if mode == 2 {
-                    let v_c0 = simd_rgb::lerp8(v_t0, v_ec, v_ea);
-                    simd_rgb::mul_round8(v_c0, v_sh)
-                } else if mode == 3 {
-                    let v_sh3 = std::arch::wasm32::i32x4_shuffle::<3, 3, 3, 3>(v_sh, v_sh);
-                    let v_c0 = simd_rgb::lerp8(v_t0, v_ec, v_sh3);
-                    simd_rgb::lerp8(v_ea, v_c0, v_sh)
-                } else if mode == 4 {
-                    let sh3 = std::arch::wasm32::i32x4_extract_lane::<3>(v_sh);
-                    let v_p = simd_rgb::mul_round8(v_t0, v_sh);
-                    let sa = (sh3 + alpha_dith[col]).min(0xff);
-                    let a0 = sa >> 3;
-                    let b_mul = ((!sa & 0xff) >> 3) + 1;
-                    simd_rgb::blend5(v_p, a0, v_fog, b_mul)
-                } else if mode == 5 {
-                    let v_p = simd_rgb::mul_round8(simd_rgb::mul_round8(v_t0, v_sh), v_ec);
-                    if fog_a0 == 0 {
-                        v_p
+                unsafe {
+                    let p = tp.add(k).cast();
+                    let v_t0 = v128_load(p);
+                    let v_rgb = if mode == 2 {
+                        simd_rgb::mul_round8(simd_rgb::lerp8(v_t0, v_ec, v_ea), v_sh)
+                    } else if mode == 3 {
+                        let v_sh3 = i32x4_shuffle::<3, 3, 3, 3>(v_sh, v_sh);
+                        simd_rgb::lerp8(v_ea, simd_rgb::lerp8(v_t0, v_ec, v_sh3), v_sh)
+                    } else if mode == 4 {
+                        let sh3 = i32x4_extract_lane::<3>(v_sh);
+                        let v_p = simd_rgb::mul_round8(v_t0, v_sh);
+                        let sa = (sh3 + alpha_dith[col]).min(0xff);
+                        simd_rgb::blend5(v_p, sa >> 3, v_fog, ((!sa & 0xff) >> 3) + 1)
+                    } else if mode == 5 {
+                        let v_p = simd_rgb::mul_round8(simd_rgb::mul_round8(v_t0, v_sh), v_ec);
+                        if fog_a0 == 0 { v_p } else { simd_rgb::blend5(v_fog, fog_a0, v_p, fog_bmul) }
                     } else {
-                        simd_rgb::blend5(v_fog, fog_a0, v_p, fog_bmul)
-                    }
-                } else {
-                    let sh3 = std::arch::wasm32::i32x4_extract_lane::<3>(v_sh);
-                    let v_c0 = simd_rgb::mul_round8(v_t0, v_sh);
-                    let v_p = if mode == 0 {
-                        simd_rgb::lerp8(v_ec, v_c0, v_ea)
-                    } else {
-                        simd_rgb::mul_round8(v_c0, v_ec)
+                        let sh3 = i32x4_extract_lane::<3>(v_sh);
+                        let v_c0 = simd_rgb::mul_round8(v_t0, v_sh);
+                        let v_p = if mode == 0 {
+                            simd_rgb::lerp8(v_ec, v_c0, v_ea)
+                        } else {
+                            simd_rgb::mul_round8(v_c0, v_ec)
+                        };
+                        let sa = (sh3 + alpha_dith[col]).min(0xff);
+                        simd_rgb::blend5(v_fog, sa >> 3, v_p, ((!sa & 0xff) >> 3) + 1)
                     };
-                    let sa = (sh3 + alpha_dith[col]).min(0xff);
-                    let a0 = sa >> 3;
-                    let b_mul = ((!sa & 0xff) >> 3) + 1;
-                    simd_rgb::blend5(v_fog, a0, v_p, b_mul)
-                };
-                let w = simd_rgb::pack_5551_v(v_rgb, dither_en, v_dith[col], 1);
-                c_buf[off] = (w >> 8) as u8;
-                c_buf[off + 1] = w as u8;
-                if !full_chunk {
-                    hid_c[cho0 + i] = 3;
+                    v128_store(p, v_rgb);
                 }
             }
-            if let (Some(d_buf), Some(hid_d)) = (d_buf_opt.as_deref_mut(), hid_d_opt.as_deref_mut()) {
-                if full_chunk {
+            if full_chunk {
+                hid_c[cho0 + base..cho0 + end].fill(3);
+                simd_rgb::pack_store_5551_span(&scratch.tex0[..n], &mut c_buf[base * 2..end * 2], dither_en, rgb_dith, (r0 + base) & 3);
+                if let (Some(d_buf), Some(hid_d)) = (d_buf_opt.as_deref_mut(), hid_d_opt.as_deref_mut()) {
+                    hid_d[dho0 + base..dho0 + end].fill(dzc_hid);
                     pixel::write_z_batch_contiguous(&scratch.hits_z[..n], &mut d_buf[base * 2..end * 2], dzc_lo);
-                } else {
-                    for k in 0..n {
-                        let i = scratch.hits_i[k] as usize;
-                        let off = i * 2;
-                        let zc = pixel::z_compress(scratch.hits_z[k]);
-                        let dw_out = ((zc << 2) as u32 | dzc_lo) & 0xffff;
-                        d_buf[off] = (dw_out >> 8) as u8;
-                        d_buf[off + 1] = dw_out as u8;
-                        hid_d[dho0 + i] = dzc_hid;
-                    }
+                }
+            } else {
+                simd_rgb::pack_store_5551_sparse(&scratch.tex0[..n], &scratch.hits_i[..n], c_buf, hid_c, cho0, dither_en, rgb_dith, r0);
+                if let (Some(d_buf), Some(hid_d)) = (d_buf_opt.as_deref_mut(), hid_d_opt.as_deref_mut()) {
+                    write_z_sparse(&scratch.hits_i[..n], &scratch.hits_z[..n], d_buf, hid_d, dho0, dzc_lo, dzc_hid);
                 }
             }
         }
@@ -5672,20 +5801,12 @@ fn draw_fast_2c_zelda_tex2_fog_z(
     let count = (ix1 - ix0 + 1) as usize;
     let bytes = count * 2;
     let c_start = (c_row + ix0 as usize) * 2;
-    let c_end = c_start + bytes;
     let d_start = (d_row + ix0 as usize) * 2;
-    let d_end = d_start + bytes;
 
     let Some((hid_c, hid_d)) = hidden.two_pages_mut(c_page, d_page) else {
         return false;
     };
-    let (c_buf, d_buf) = if c_end <= d_start {
-        let (lo, hi) = ram.split_at_mut(d_start);
-        (&mut lo[c_start..c_end], &mut hi[..bytes])
-    } else if d_end <= c_start {
-        let (lo, hi) = ram.split_at_mut(c_start);
-        (&mut hi[..bytes], &mut lo[d_start..d_end])
-    } else {
+    let Some((c_buf, d_buf)) = split_ram_cz(ram, c_start, d_start, bytes) else {
         return false;
     };
 
@@ -5733,64 +5854,52 @@ fn draw_fast_2c_zelda_tex2_fog_z(
         texture::sample_span_rgba(ctx, tile1, tmem, &scratch.sts[..n], &mut scratch.st_work[..n], &mut scratch.tex1[..n]);
         #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
         {
+            use std::arch::wasm32::*;
             let v_rgba = simd_rgb::load4(sp.rgba);
             let v_dr = simd_rgb::load4([dr0, dr1, dr2, dr3]);
             let v_m = simd_rgb::load4(c0_m);
             let v_fog = simd_rgb::load4(fog);
-            let v_dith = simd_rgb::dith_row_v128(rgb_dith);
             let full_chunk = n == (end - base);
-            let v_start = std::arch::wasm32::i32x4_add(v_rgba, std::arch::wasm32::i32x4_mul(v_dr, std::arch::wasm32::i32x4_splat(dx0 + base as i32)));
-            let fast_shade = simd_rgb::shade_linear_in_range(v_start, v_dr, end - base);
-            if full_chunk {
-                hid_c[cho0 + base..cho0 + end].fill(3);
-                hid_d[dho0 + base..dho0 + end].fill(dzc_hid);
-            }
+            let mut v_raw = i32x4_add(v_rgba, i32x4_mul(v_dr, i32x4_splat(dx0 + base as i32)));
+            let fast_shade = simd_rgb::shade_linear_in_range(v_raw, v_dr, end - base);
             let chunk_first = scratch.hits_i[0] as usize * 2;
             if first_hit == usize::MAX {
                 first_hit = chunk_first;
             }
             last_hit = scratch.hits_i[n - 1] as usize * 2 + 2;
+            let tp0 = scratch.tex0.as_mut_ptr();
+            let tp1 = scratch.tex1.as_ptr();
             for k in 0..n {
-                let i = scratch.hits_i[k] as usize;
-                let v_t0 = simd_rgb::load4(scratch.tex0[k]);
-                let v_t1 = simd_rgb::load4(scratch.tex1[k]);
-                let dx = dx0 + i as i32;
-                let off = i * 2;
+                let i = if full_chunk { base + k } else { scratch.hits_i[k] as usize };
                 let v_sh = if fast_shade {
-                    std::arch::wasm32::u32x4_shr(
-                        std::arch::wasm32::i32x4_add(v_rgba, std::arch::wasm32::i32x4_mul(v_dr, std::arch::wasm32::i32x4_splat(dx))),
-                        16,
-                    )
+                    if full_chunk {
+                        let s = u32x4_shr(v_raw, 16);
+                        v_raw = i32x4_add(v_raw, v_dr);
+                        s
+                    } else {
+                        u32x4_shr(i32x4_add(v_rgba, i32x4_mul(v_dr, i32x4_splat(dx0 + i as i32))), 16)
+                    }
                 } else {
-                    simd_rgb::shade(v_rgba, v_dr, dx)
+                    simd_rgb::shade(v_rgba, v_dr, dx0 + i as i32)
                 };
-                let v_c0 = simd_rgb::lerp8(v_t1, v_t0, v_m);
-                let v_p = simd_rgb::mul_round8(v_c0, v_sh);
                 let col = (r0 + i) & 3;
-                let sh3 = std::arch::wasm32::i32x4_extract_lane::<3>(v_sh);
-                let sa = (sh3 + alpha_dith[col]).min(0xff);
-                let a0 = sa >> 3;
-                let b_mul = ((!sa & 0xff) >> 3) + 1;
-                let v_rgb = simd_rgb::blend5(v_fog, a0, v_p, b_mul);
-                let w = simd_rgb::pack_5551_v(v_rgb, dither_en, v_dith[col], 1);
-                c_buf[off] = (w >> 8) as u8;
-                c_buf[off + 1] = w as u8;
-                if !full_chunk {
-                    hid_c[cho0 + i] = 3;
+                unsafe {
+                    let p0 = tp0.add(k).cast();
+                    let v_c0 = simd_rgb::lerp8(v128_load(tp1.add(k).cast()), v128_load(p0), v_m);
+                    let v_p = simd_rgb::mul_round8(v_c0, v_sh);
+                    let sh3 = i32x4_extract_lane::<3>(v_sh);
+                    let sa = (sh3 + alpha_dith[col]).min(0xff);
+                    v128_store(p0, simd_rgb::blend5(v_fog, sa >> 3, v_p, ((!sa & 0xff) >> 3) + 1));
                 }
             }
             if full_chunk {
+                hid_c[cho0 + base..cho0 + end].fill(3);
+                hid_d[dho0 + base..dho0 + end].fill(dzc_hid);
+                simd_rgb::pack_store_5551_span(&scratch.tex0[..n], &mut c_buf[base * 2..end * 2], dither_en, rgb_dith, (r0 + base) & 3);
                 pixel::write_z_batch_contiguous(&scratch.hits_z[..n], &mut d_buf[base * 2..end * 2], dzc_lo);
             } else {
-                for k in 0..n {
-                    let i = scratch.hits_i[k] as usize;
-                    let off = i * 2;
-                    let zc = pixel::z_compress(scratch.hits_z[k]);
-                    let dw_out = ((zc << 2) as u32 | dzc_lo) & 0xffff;
-                    d_buf[off] = (dw_out >> 8) as u8;
-                    d_buf[off + 1] = dw_out as u8;
-                    hid_d[dho0 + i] = dzc_hid;
-                }
+                simd_rgb::pack_store_5551_sparse(&scratch.tex0[..n], &scratch.hits_i[..n], c_buf, hid_c, cho0, dither_en, rgb_dith, r0);
+                write_z_sparse(&scratch.hits_i[..n], &scratch.hits_z[..n], d_buf, hid_d, dho0, dzc_lo, dzc_hid);
             }
         }
         #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
@@ -5877,9 +5986,7 @@ fn draw_fast_2c_trilinear_fog_z(
     let count = (ix1 - ix0 + 1) as usize;
     let bytes = count * 2;
     let c_start = (c_row + ix0 as usize) * 2;
-    let c_end = c_start + bytes;
     let d_start = (d_row + ix0 as usize) * 2;
-    let d_end = d_start + bytes;
 
     let (hid_c, mut hid_d_opt) = if has_z {
         let Some((hc, hd)) = hidden.two_pages_mut(c_page, d_page) else {
@@ -5889,18 +5996,8 @@ fn draw_fast_2c_trilinear_fog_z(
     } else {
         (hidden.page_mut(c_page), None)
     };
-    let (c_buf, mut d_buf_opt) = if has_z {
-        if c_end <= d_start {
-            let (lo, hi) = ram.split_at_mut(d_start);
-            (&mut lo[c_start..c_end], Some(&mut hi[..bytes]))
-        } else if d_end <= c_start {
-            let (lo, hi) = ram.split_at_mut(c_start);
-            (&mut hi[..bytes], Some(&mut lo[d_start..d_end]))
-        } else {
-            return false;
-        }
-    } else {
-        (&mut ram[c_start..c_end], None)
+    let Some((c_buf, mut d_buf_opt)) = split_ram_cz_opt(ram, c_start, d_start, bytes, has_z) else {
+        return false;
     };
 
     let cho0 = (c_row + ix0 as usize) & (HPAGE - 1);
@@ -5946,89 +6043,78 @@ fn draw_fast_2c_trilinear_fog_z(
             let v_rgba = simd_rgb::load4(sp.rgba);
             let v_dr = simd_rgb::load4([dr0, dr1, dr2, dr3]);
             let v_fog = simd_rgb::load4(fog);
-            let v_dith = simd_rgb::dith_row_v128(rgb_dith);
             let full_chunk = n == (end - base);
-            let v_start = i32x4_add(v_rgba, i32x4_mul(v_dr, i32x4_splat(dx0 + base as i32)));
-            let fast_shade = simd_rgb::shade_linear_in_range(v_start, v_dr, end - base);
-            if full_chunk {
-                hid_c[cho0 + base..cho0 + end].fill(3);
-                if let Some(hid_d) = hid_d_opt.as_deref_mut() {
-                    hid_d[dho0 + base..dho0 + end].fill(dzc_hid);
-                }
-            }
+            let mut v_raw = i32x4_add(v_rgba, i32x4_mul(v_dr, i32x4_splat(dx0 + base as i32)));
+            let fast_shade = simd_rgb::shade_linear_in_range(v_raw, v_dr, end - base);
             let chunk_first = scratch.hits_i[0] as usize * 2;
             if first_hit == usize::MAX {
                 first_hit = chunk_first;
             }
             last_hit = scratch.hits_i[n - 1] as usize * 2 + 2;
+            let tp = scratch.tex0.as_mut_ptr();
             for k in 0..n {
-                let i = scratch.hits_i[k] as usize;
-                let dx = dx0 + i as i32;
-                let off = i * 2;
-                let v_t0 = simd_rgb::load4(scratch.tex0[k]);
-                let v_c0 = if all_same_tile {
-                    v_t0
+                let i = if full_chunk { base + k } else { scratch.hits_i[k] as usize };
+                let v_sh = if fast_shade {
+                    if full_chunk {
+                        let s = u32x4_shr(v_raw, 16);
+                        v_raw = i32x4_add(v_raw, v_dr);
+                        s
+                    } else {
+                        u32x4_shr(i32x4_add(v_rgba, i32x4_mul(v_dr, i32x4_splat(dx0 + i as i32))), 16)
+                    }
                 } else {
-                    let lod = scratch.hits_lod[k];
-                    if lod == 0 {
+                    simd_rgb::shade(v_rgba, v_dr, dx0 + i as i32)
+                };
+                let col = (r0 + i) & 3;
+                unsafe {
+                    let p = tp.add(k).cast();
+                    let v_t0 = v128_load(p);
+                    let v_c0 = if all_same_tile {
                         v_t0
                     } else {
-                        let v_t1 = simd_rgb::load4(scratch.tex1[k]);
-                        simd_rgb::lerp8(v_t1, v_t0, i32x4_splat(lod))
-                    }
-                };
-                let v_sh = if fast_shade {
-                    u32x4_shr(i32x4_add(v_rgba, i32x4_mul(v_dr, i32x4_splat(dx))), 16)
-                } else {
-                    simd_rgb::shade(v_rgba, v_dr, dx)
-                };
-                let v_p = simd_rgb::mul_round8(v_c0, v_sh);
-                let col = (r0 + i) & 3;
-                let v_rgb = if fog_mode == 2 {
-                    v_p
-                } else {
-                    let (a0, b_mul) = if fog_mode == 1 {
-                        (fog_a0, fog_bmul)
-                    } else {
-                        let sh3 = i32x4_extract_lane::<3>(v_sh);
-                        let sa = if alpha_noise {
-                            if (sh3 & 7) != 0 && sh3 < 0xf8 {
-                                let ad = (reseed_noise((ix0 + i as i32) as u32, y as u32, prim_index) & 7) as i32;
-                                (sh3 + ad).min(0xff)
-                            } else {
-                                sh3
-                            }
+                        let lod = scratch.hits_lod[k];
+                        if lod == 0 {
+                            v_t0
                         } else {
-                            (sh3 + alpha_dith[col]).min(0xff)
-                        };
-                        (sa >> 3, ((!sa & 0xff) >> 3) + 1)
+                            simd_rgb::lerp8(simd_rgb::load4(scratch.tex1[k]), v_t0, i32x4_splat(lod))
+                        }
                     };
-                    if a0 == 0 {
+                    let v_p = simd_rgb::mul_round8(v_c0, v_sh);
+                    let v_rgb = if fog_mode == 2 {
                         v_p
                     } else {
-                        simd_rgb::blend5(v_fog, a0, v_p, b_mul)
-                    }
-                };
-                let w = simd_rgb::pack_5551_v(v_rgb, dither_en, v_dith[col], 1);
-                c_buf[off] = (w >> 8) as u8;
-                c_buf[off + 1] = w as u8;
-                if !full_chunk {
-                    hid_c[cho0 + i] = 3;
+                        let (a0, b_mul) = if fog_mode == 1 {
+                            (fog_a0, fog_bmul)
+                        } else {
+                            let sh3 = i32x4_extract_lane::<3>(v_sh);
+                            let sa = if alpha_noise {
+                                if (sh3 & 7) != 0 && sh3 < 0xf8 {
+                                    let ad = (reseed_noise((ix0 + i as i32) as u32, y as u32, prim_index) & 7) as i32;
+                                    (sh3 + ad).min(0xff)
+                                } else {
+                                    sh3
+                                }
+                            } else {
+                                (sh3 + alpha_dith[col]).min(0xff)
+                            };
+                            (sa >> 3, ((!sa & 0xff) >> 3) + 1)
+                        };
+                        if a0 == 0 { v_p } else { simd_rgb::blend5(v_fog, a0, v_p, b_mul) }
+                    };
+                    v128_store(p, v_rgb);
                 }
             }
-            if let (Some(d_buf), Some(hid_d)) = (d_buf_opt.as_deref_mut(), hid_d_opt.as_deref_mut()) {
-                if full_chunk {
+            if full_chunk {
+                hid_c[cho0 + base..cho0 + end].fill(3);
+                simd_rgb::pack_store_5551_span(&scratch.tex0[..n], &mut c_buf[base * 2..end * 2], dither_en, rgb_dith, (r0 + base) & 3);
+                if let (Some(d_buf), Some(hid_d)) = (d_buf_opt.as_deref_mut(), hid_d_opt.as_deref_mut()) {
+                    hid_d[dho0 + base..dho0 + end].fill(dzc_hid);
                     pixel::write_z_batch_contiguous(&scratch.hits_z[..n], &mut d_buf[base * 2..end * 2], dzc_lo);
-                } else {
-                    for k in 0..n {
-                        let i = scratch.hits_i[k] as usize;
-                        let off = i * 2;
-                        let zc = pixel::z_compress(scratch.hits_z[k]);
-                        let dw_out = ((zc << 2) as u32 | dzc_lo) & 0xffff;
-                        d_buf[off] = (dw_out >> 8) as u8;
-                        d_buf[off + 1] = dw_out as u8;
-                        hid_d[dho0 + i] = dzc_hid;
-                    }
+                }
+            } else {
+                simd_rgb::pack_store_5551_sparse(&scratch.tex0[..n], &scratch.hits_i[..n], c_buf, hid_c, cho0, dither_en, rgb_dith, r0);
+                if let (Some(d_buf), Some(hid_d)) = (d_buf_opt.as_deref_mut(), hid_d_opt.as_deref_mut()) {
+                    write_z_sparse(&scratch.hits_i[..n], &scratch.hits_z[..n], d_buf, hid_d, dho0, dzc_lo, dzc_hid);
                 }
             }
         }
@@ -6147,9 +6233,7 @@ fn draw_fast_2c_trilinear_xlu_z(
     let count = (ix1 - ix0 + 1) as usize;
     let bytes = count * 2;
     let c_start = (c_row + ix0 as usize) * 2;
-    let c_end = c_start + bytes;
     let d_start = (d_row + ix0 as usize) * 2;
-    let d_end = d_start + bytes;
     let save_cvg = ctx.image_read && matches!(ctx.cvg_mode, 1 | 3);
 
     let (mut hid_c_opt, hid_d_ref): (Option<&mut [u8; HPAGE]>, &[u8; HPAGE]) = if decal {
@@ -6166,13 +6250,7 @@ fn draw_fast_2c_trilinear_xlu_z(
     } else {
         (None, &DEFAULT_HIDDEN_PAGE)
     };
-    let (c_buf, d_buf) = if c_end <= d_start {
-        let (lo, hi) = ram.split_at_mut(d_start);
-        (&mut lo[c_start..c_end], &hi[..bytes])
-    } else if d_end <= c_start {
-        let (lo, hi) = ram.split_at_mut(c_start);
-        (&mut hi[..bytes], &lo[d_start..d_end])
-    } else {
+    let Some((c_buf, d_buf)) = split_ram_cz(ram, c_start, d_start, bytes) else {
         return false;
     };
 
@@ -6289,24 +6367,7 @@ fn draw_fast_2c_trilinear_xlu_z(
                 };
                 let v_fogged = if a0 == 0 { v_p } else { simd_rgb::blend5(v_fog, a0, v_p, b_mul) };
                 let alpha = if alpha_cvg { 0xff } else { (a_exp + ad).clamp(0, 0xff) };
-                let (v_out, alpha_bit) = if alpha == 0xff {
-                    let ab = if save_cvg { u32::from(c_buf[off + 1]) & 1 } else { 1 };
-                    (v_fogged, ab)
-                } else {
-                    let cw = u32::from(c_buf[off]) << 8 | u32::from(c_buf[off + 1]);
-                    let v_mem = simd_rgb::load4([
-                        (cw >> 8 & 0xf8) as i32,
-                        (cw >> 3 & 0xf8) as i32,
-                        (cw << 2 & 0xf8) as i32,
-                        0,
-                    ]);
-                    let a0_b = alpha >> 3;
-                    let b_mul_b = ((!alpha & 0xff) >> 3) + 1;
-                    (simd_rgb::blend5(v_fogged, a0_b, v_mem, b_mul_b), if save_cvg { cw & 1 } else { 1 })
-                };
-                let w = simd_rgb::pack_5551_v(v_out, dither_en, v_dith[col], alpha_bit);
-                c_buf[off] = (w >> 8) as u8;
-                c_buf[off + 1] = w as u8;
+                simd_rgb::blend_store_xlu_5551(v_fogged, alpha, save_cvg, dither_en, v_dith[col], c_buf, off);
                 if !full_chunk {
                     if let Some(hc) = hid_c_opt.as_deref_mut() {
                         hc[cho0 + i] = 3;
@@ -6533,20 +6594,12 @@ fn draw_fast_2c_shade_fog_z(
     let count = (ix1 - ix0 + 1) as usize;
     let bytes = count * 2;
     let c_start = (c_row + ix0 as usize) * 2;
-    let c_end = c_start + bytes;
     let d_start = (d_row + ix0 as usize) * 2;
-    let d_end = d_start + bytes;
 
     let Some((hid_c, hid_d)) = hidden.two_pages_mut(c_page, d_page) else {
         return false;
     };
-    let (c_buf, d_buf) = if c_end <= d_start {
-        let (lo, hi) = ram.split_at_mut(d_start);
-        (&mut lo[c_start..c_end], &mut hi[..bytes])
-    } else if d_end <= c_start {
-        let (lo, hi) = ram.split_at_mut(c_start);
-        (&mut hi[..bytes], &mut lo[d_start..d_end])
-    } else {
+    let Some((c_buf, d_buf)) = split_ram_cz(ram, c_start, d_start, bytes) else {
         return false;
     };
 
@@ -6706,38 +6759,24 @@ fn draw_fast_1c_shade_noz(
         use std::arch::wasm32::*;
         let v_dr = simd_rgb::load4([dr0, dr1, dr2, dr3]);
         let mut v_raw = i32x4_add(simd_rgb::load4(sp.rgba), i32x4_mul(v_dr, i32x4_splat(dx0)));
+        let v_dith = simd_rgb::dith_row_v128(rgb_dith);
         for i in 0..count {
             let v_sh = simd_rgb::shade_raw(v_raw);
             v_raw = i32x4_add(v_raw, v_dr);
             let off = i * 2;
             let col = (r0 + i) & 3;
-            let (v_out, alpha_bit) = if xlu {
+            if xlu {
                 let alpha = if alpha_cvg {
                     0xff
                 } else {
                     (i32x4_extract_lane::<3>(v_sh) + alpha_dith[col]).min(0xff)
                 };
-                if alpha == 0xff {
-                    let ab = if save_cvg { u32::from(c_buf[off + 1]) & 1 } else { 1 };
-                    (v_sh, ab)
-                } else {
-                    let cw = u32::from(c_buf[off]) << 8 | u32::from(c_buf[off + 1]);
-                    let v_mem = i32x4(
-                        (cw >> 8 & 0xf8) as i32,
-                        (cw >> 3 & 0xf8) as i32,
-                        (cw << 2 & 0xf8) as i32,
-                        0,
-                    );
-                    let a0_b = alpha >> 3;
-                    let b_mul = ((!alpha & 0xff) >> 3) + 1;
-                    (simd_rgb::blend5(v_sh, a0_b, v_mem, b_mul), if save_cvg { cw & 1 } else { 1 })
-                }
+                simd_rgb::blend_store_xlu_5551_cold(v_sh, alpha, save_cvg, dither_en, v_dith[col], c_buf, off);
             } else {
-                (v_sh, 1)
-            };
-            let w = simd_rgb::pack_5551(v_out, dither_en, rgb_dith[col], alpha_bit);
-            c_buf[off] = (w >> 8) as u8;
-            c_buf[off + 1] = w as u8;
+                let w = simd_rgb::pack_5551_v(v_sh, dither_en, v_dith[col], 1);
+                c_buf[off] = (w >> 8) as u8;
+                c_buf[off + 1] = w as u8;
+            }
         }
     }
     #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
@@ -6935,9 +6974,7 @@ fn draw_fast_2c_dkr_fog_xlu_z(
     let count = (ix1 - ix0 + 1) as usize;
     let bytes = count * 2;
     let c_start = (c_row + ix0 as usize) * 2;
-    let c_end = c_start + bytes;
     let d_start = (d_row + ix0 as usize) * 2;
-    let d_end = d_start + bytes;
     let save_cvg = ctx.image_read && matches!(ctx.cvg_mode, 1 | 3);
 
     let (mut hid_c_opt, hid_d_ref): (Option<&mut [u8; HPAGE]>, &[u8; HPAGE]) = if decal {
@@ -6954,13 +6991,7 @@ fn draw_fast_2c_dkr_fog_xlu_z(
     } else {
         (None, &DEFAULT_HIDDEN_PAGE)
     };
-    let (c_buf, d_buf) = if c_end <= d_start {
-        let (lo, hi) = ram.split_at_mut(d_start);
-        (&mut lo[c_start..c_end], &hi[..bytes])
-    } else if d_end <= c_start {
-        let (lo, hi) = ram.split_at_mut(c_start);
-        (&mut hi[..bytes], &lo[d_start..d_end])
-    } else {
+    let Some((c_buf, d_buf)) = split_ram_cz(ram, c_start, d_start, bytes) else {
         return false;
     };
 
@@ -7055,24 +7086,7 @@ fn draw_fast_2c_dkr_fog_xlu_z(
                     let a_exp = c1_a + ((c1_a + 1) >> 8);
                     (a_exp + ad).clamp(0, 0xff)
                 };
-                let (v_out, alpha_bit) = if alpha == 0xff {
-                    let ab = if save_cvg { u32::from(c_buf[off + 1]) & 1 } else { 1 };
-                    (v_fogged, ab)
-                } else {
-                    let cw = u32::from(c_buf[off]) << 8 | u32::from(c_buf[off + 1]);
-                    let v_mem = simd_rgb::load4([
-                        (cw >> 8 & 0xf8) as i32,
-                        (cw >> 3 & 0xf8) as i32,
-                        (cw << 2 & 0xf8) as i32,
-                        0,
-                    ]);
-                    let a0_b = alpha >> 3;
-                    let b_mul_b = ((!alpha & 0xff) >> 3) + 1;
-                    (simd_rgb::blend5(v_fogged, a0_b, v_mem, b_mul_b), if save_cvg { cw & 1 } else { 1 })
-                };
-                let w = simd_rgb::pack_5551_v(v_out, dither_en, v_dith[col], alpha_bit);
-                c_buf[off] = (w >> 8) as u8;
-                c_buf[off + 1] = w as u8;
+                simd_rgb::blend_store_xlu_5551(v_fogged, alpha, save_cvg, dither_en, v_dith[col], c_buf, off);
                 if let Some(hc) = hid_c_opt.as_deref_mut() {
                     hc[cho0 + i] = 3;
                 }
@@ -7228,113 +7242,11 @@ fn draw_fast_aa_opaque_edge(
     let mut d_min = usize::MAX;
     let mut d_max = 0usize;
 
-    if let FastKernel::ShadeFog2cZ { fog_mode } = kernel {
-        for x in cx0..=cx1 {
-            let cov = compute_coverage(&sp.xleft, &sp.xright, x);
-            if cov == 0 || (!ctx.aa && cov & 1 == 0) {
-                continue;
-            }
-            let cvg_count = cov.count_ones() as i32;
-            let dx = x - sp.base_x;
-            let ci = c_row + x as usize;
-            let ca = ci * 2;
-            let cho = ci & (HPAGE - 1);
-            let di = d_row + x as usize;
-            let da = di * 2;
-            let dho = di & (HPAGE - 1);
-            let z = if has_z { compute_z(sp, attr, dx, cov, false) } else { 0 };
-            let (cw, mem_cvg, z_cov, d) = if full_cvg_no_read {
-                if has_z {
-                    let dw = u32::from(ram[da]) << 8 | u32::from(ram[da + 1]);
-                    let cur_depth = (dw >> 2) as i32;
-                    if cur_depth != 0x3fff && z >= pixel::z_decompress(cur_depth) {
-                        continue;
-                    }
-                }
-                (0u32, 0xe0i32, cvg_count, pixel::DepthOut::NO_BLEND_PASS)
-            } else {
-                let cw = u32::from(ram[ca]) << 8 | u32::from(ram[ca + 1]);
-                let ch = u32::from(hid_c[cho]);
-                let mem_cvg = ((ch << 5 | (cw & 1) << 7) & 0xe0) as i32;
-                let (cur_depth, cur_dz) = if let Some(hid_d) = hid_d_opt.as_deref() {
-                    let dw = u32::from(ram[da]) << 8 | u32::from(ram[da + 1]);
-                    ((dw >> 2) as i32, (u32::from(hid_d[dho]) | (dw & 3) << 2) as i32)
-                } else {
-                    (0, 0)
-                };
-                let mut z_cov = cvg_count;
-                let d = pixel::run_depth_test(ctx, z, cur_depth, cur_dz, &mut z_cov, mem_cvg >> 5);
-                if !(d.pass && (!ctx.aa || z_cov != 0)) {
-                    continue;
-                }
-                (cw, mem_cvg, z_cov, d)
-            };
-            let shade = interpolate_rgba(&sp.rgba, &attr.drgba_dx, &attr.drgba_dy, dx, cov, false);
-            let col = (x & 3) as usize;
-            let (a0, b_mul) = if fog_mode == 1 {
-                (fog[3] >> 3, ((!fog[3] & 0xff) >> 3) + 1)
-            } else {
-                let sh3 = shade[3];
-                let sa = if (ctx.dither & 3) == 2 {
-                    if (sh3 & 7) != 0 && sh3 < 0xf8 {
-                        let ad = (reseed_noise(x as u32, y as u32, prim_index) & 7) as i32;
-                        (sh3 + ad).min(0xff)
-                    } else {
-                        sh3
-                    }
-                } else {
-                    (sh3 + alpha_dith[col]).min(0xff)
-                };
-                (sa >> 3, ((!sa & 0xff) >> 3) + 1)
-            };
-            let rgb0 = if a0 == 0 {
-                [shade[0], shade[1], shade[2]]
-            } else {
-                [
-                    ((fog[0] * a0 + shade[0] * b_mul) >> 5) & 0xff,
-                    ((fog[1] * a0 + shade[1] * b_mul) >> 5) & 0xff,
-                    ((fog[2] * a0 + shade[2] * b_mul) >> 5) & 0xff,
-                ]
-            };
-            let (w, h_out) = if full_cvg_no_read {
-                let rgb = if dither_en { pixel::rgb_dither(rgb0, rgb_dith[col]) } else { rgb0 };
-                let w = (rgb[0] as u32 & 0xf8) << 8 | (rgb[1] as u32 & 0xf8) << 3 | (rgb[2] as u32 & 0xf8) >> 2 | 1;
-                (w, 3u8)
-            } else {
-                pixel::blend_aa_opaque_edge(rgb0, cw, mem_cvg, cvg_count, z_cov, d, m1_b_mem, dither_en, rgb_dith[col])
-            };
-            ram[ca] = (w >> 8) as u8;
-            ram[ca + 1] = w as u8;
-            hid_c[cho] = h_out;
-            if ca < c_min {
-                c_min = ca;
-            }
-            c_max = ca + 2;
-            if let Some(hid_d) = hid_d_opt.as_deref_mut() {
-                let zc = pixel::z_compress(z);
-                let dw_out = ((zc << 2) as u32 | dzc_lo) & 0xffff;
-                ram[da] = (dw_out >> 8) as u8;
-                ram[da + 1] = dw_out as u8;
-                hid_d[dho] = dzc_hid;
-                if da < d_min {
-                    d_min = da;
-                }
-                d_max = da + 2;
-            }
-        }
-        if c_max > 0 {
-            dirty.mark(c_min, c_max - c_min);
-        }
-        if d_max > 0 {
-            dirty.mark(d_min, d_max - d_min);
-        }
-        return true;
-    }
-
+    let is_shade_fog = matches!(kernel, FastKernel::ShadeFog2cZ { .. });
     let is_trilinear = matches!(kernel, FastKernel::TrilinearFogZ { .. });
     let is_zelda2 = matches!(kernel, FastKernel::ZeldaTex2FogZ);
     let const_w = persp && dw_step == 0;
-    let row_rcp = if !is_trilinear && const_w {
+    let row_rcp = if !is_shade_fog && !is_trilinear && const_w {
         texture::perspective_rcp(sp.stzw[3] >> 16)
     } else {
         None
@@ -7408,7 +7320,9 @@ fn draw_fast_aa_opaque_edge(
             continue;
         }
 
-        let all_same_tile = if let Some(ref mut ls) = lod_step {
+        let all_same_tile = if is_shade_fog {
+            false
+        } else if let Some(ref mut ls) = lod_step {
             let meta = ls.compute_batch(n, -sp.base_x, true, true, scratch);
             sample_trilinear_batch(ctx, tmem, n, &meta, true, true, scratch)
         } else {
@@ -7446,6 +7360,33 @@ fn draw_fast_aa_opaque_edge(
             let tex0 = scratch.tex0[k];
 
             let rgb0 = match kernel {
+                FastKernel::ShadeFog2cZ { fog_mode } => {
+                    let (a0, b_mul) = if fog_mode == 1 {
+                        (fog[3] >> 3, ((!fog[3] & 0xff) >> 3) + 1)
+                    } else {
+                        let sh3 = shade[3];
+                        let sa = if (ctx.dither & 3) == 2 {
+                            if (sh3 & 7) != 0 && sh3 < 0xf8 {
+                                let ad = (reseed_noise(x as u32, y as u32, prim_index) & 7) as i32;
+                                (sh3 + ad).min(0xff)
+                            } else {
+                                sh3
+                            }
+                        } else {
+                            (sh3 + alpha_dith[col]).min(0xff)
+                        };
+                        (sa >> 3, ((!sa & 0xff) >> 3) + 1)
+                    };
+                    if a0 == 0 {
+                        [shade[0], shade[1], shade[2]]
+                    } else {
+                        [
+                            ((fog[0] * a0 + shade[0] * b_mul) >> 5) & 0xff,
+                            ((fog[1] * a0 + shade[1] * b_mul) >> 5) & 0xff,
+                            ((fog[2] * a0 + shade[2] * b_mul) >> 5) & 0xff,
+                        ]
+                    }
+                }
                 FastKernel::TrilinearFogZ { fog_mode, .. } => {
                     let (a0, b_mul) = if fog_mode == 2 {
                         (0, 0)
@@ -7853,6 +7794,10 @@ fn draw_rgba5551_chunk(
     };
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     let v_dith_row = simd_rgb::dith_row_v128(rgb_dith_row);
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    let v_fog_ctx = simd_rgb::load4(ctx.fog);
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    let v_blend_ctx = simd_rgb::load4(ctx.blend_color);
 
     const CHUNK: i32 = 64;
     let mut bx = cx0;
@@ -8228,6 +8173,8 @@ fn draw_rgba5551_chunk(
                             ctx,
                             v_mem,
                             v_combined,
+                            v_fog_ctx,
+                            v_blend_ctx,
                             final_a,
                             (shade_a + alpha_dith).min(0xff),
                             d,
@@ -8666,6 +8613,7 @@ fn draw_rgba5551_unbatched(
     }
 }
 
+#[cold]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn draw_span_generic(
@@ -8689,19 +8637,23 @@ fn draw_span_generic(
     need_mem_color: bool,
     read_color_for_z: bool,
 ) {
-    if ctx.early_z {
-        for x in x0..=x1 {
-            let (coverage, cvg_count, is_interior) = if x >= inner_x0 && x <= inner_x1 {
-                (0xffu32, 8i32, true)
-            } else {
-                let cov = compute_coverage(&sp.xleft, &sp.xright, x);
-                if cov == 0 || (!ctx.aa && cov & 1 == 0) {
-                    continue;
-                }
-                (cov, cov.count_ones() as i32, false)
-            };
-            let dx = x - sp.base_x;
-            let z = compute_z(sp, attr, dx, coverage, is_interior);
+    for x in x0..=x1 {
+        let (coverage, cvg_count, is_interior) = if x >= inner_x0 && x <= inner_x1 {
+            (0xffu32, 8i32, true)
+        } else {
+            let cov = compute_coverage(&sp.xleft, &sp.xright, x);
+            if cov == 0 || (!ctx.aa && cov & 1 == 0) {
+                continue;
+            }
+            (cov, cov.count_ones() as i32, false)
+        };
+        let dx = x - sp.base_x;
+        let z = if ctx.need_z {
+            compute_z(sp, attr, dx, coverage, is_interior)
+        } else {
+            0
+        };
+        if ctx.early_z {
             px.load_depth(fb, hidden, ram, x as u32, y as u32);
             let mem_cvg = if read_color_for_z {
                 px.load_color(fb, hidden, ram, x as u32, y as u32);
@@ -8725,25 +8677,7 @@ fn draw_span_generic(
                 px.set_cindex(fb, x as u32, y as u32);
             }
             pixel::finish_blend(ctx, fb, px, &shaded, d, z_cov, mem_cvg);
-            px.store(fb, hidden, ram, dirty);
-        }
-    } else {
-        for x in x0..=x1 {
-            let (coverage, cvg_count, is_interior) = if x >= inner_x0 && x <= inner_x1 {
-                (0xffu32, 8i32, true)
-            } else {
-                let cov = compute_coverage(&sp.xleft, &sp.xright, x);
-                if cov == 0 || (!ctx.aa && cov & 1 == 0) {
-                    continue;
-                }
-                (cov, cov.count_ones() as i32, false)
-            };
-            let dx = x - sp.base_x;
-            let z = if ctx.need_z {
-                compute_z(sp, attr, dx, coverage, is_interior)
-            } else {
-                0
-            };
+        } else {
             let Some(shaded) = shade_pixel_with(
                 ctx, tmem, setup, attr, sp, next, x, y, prim_index, coverage, cvg_count, is_interior, z,
             ) else {
@@ -8762,8 +8696,8 @@ fn draw_span_generic(
                 px.clear_depth_dirty();
             }
             pixel::depth_blend(ctx, fb, px, &shaded);
-            px.store(fb, hidden, ram, dirty);
         }
+        px.store(fb, hidden, ram, dirty);
     }
 }
 

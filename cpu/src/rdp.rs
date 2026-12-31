@@ -542,7 +542,9 @@ pub(crate) struct RdpScratch {
     span: Option<Box<raster::SpanScratch>>,
     pub(crate) ctx_cache: Option<Box<raster::CtxCache>>,
     cmd_buf: Vec<u8>,
-    /// Scanline-band partitioning for parallel `RdpWorker` (`<= 1` = full screen).
+    /// Scanline-band partitioning for parallel `RdpWorker`:
+    /// `0` = Host single-threaded (no strip tracking), `1` = 1-worker full-screen with strip tracking,
+    /// `> 1` = interleaved 8-row scanline bands with strip tracking.
     pub(crate) band_workers: u32,
     pub(crate) band_index: u32,
     /// Bitmasks of 8-row strips touched by a parallel `RdpWorker` since the last sync.

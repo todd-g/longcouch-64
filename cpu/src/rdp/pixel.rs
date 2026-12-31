@@ -525,8 +525,8 @@ fn clamp_9bit_v128(v: std::arch::wasm32::v128) -> std::arch::wasm32::v128 {
 pub(super) fn combine_raw_v128(
     consts: &[[i32; 4]; 4],
     v_shade: std::arch::wasm32::v128,
+    v_comb_raw: std::arch::wasm32::v128,
     v_comb_se: std::arch::wasm32::v128,
-    v_comb_s9: std::arch::wasm32::v128,
     v_tex0: std::arch::wasm32::v128,
     v_tex1: std::arch::wasm32::v128,
     lod_frac: i32,
@@ -609,11 +609,14 @@ pub(super) fn combine_raw_v128(
         _ => load_v128(&consts[1]),
     };
     let mut mu = match sel[2] {
-        0 => v_comb_s9,
+        0 => i32x4_shr(i32x4_shl(v_comb_raw, 23), 23),
         1 => v_tex0,
         2 => v_tex1,
         4 => v_shade,
-        7 => i32x4_shuffle::<3, 3, 3, 3>(v_comb_s9, v_comb_s9),
+        7 => {
+            let s9 = i32x4_shr(i32x4_shl(v_comb_raw, 23), 23);
+            i32x4_shuffle::<3, 3, 3, 3>(s9, s9)
+        }
         8 => i32x4_shuffle::<3, 3, 3, 3>(v_tex0, v_tex0),
         9 => i32x4_shuffle::<3, 3, 3, 3>(v_tex1, v_tex1),
         11 => i32x4_shuffle::<3, 3, 3, 3>(v_shade, v_shade),
@@ -731,17 +734,16 @@ pub(super) fn combiner_cycle1_v128(
     multi_cycle: bool,
 ) -> (std::arch::wasm32::v128, i32) {
     use std::arch::wasm32::*;
-    let (vc_se, vc_s9) = if multi_cycle {
-        (special_expand_v128(v_combined), i32x4_shr(i32x4_shl(v_combined, 23), 23))
+    let vc_se = if multi_cycle {
+        special_expand_v128(v_combined)
     } else {
-        let z = i32x4_splat(0);
-        (z, z)
+        i32x4_splat(0)
     };
     let clamped = clamp_9bit_v128(combine_raw_v128(
         consts,
         v_shade,
+        v_combined,
         vc_se,
-        vc_s9,
         v_tex0,
         v_tex1,
         lod_frac,
@@ -1239,6 +1241,8 @@ pub(super) fn blend_rgba5551_pack_v128(
     c: &Ctx,
     v_memory: std::arch::wasm32::v128,
     v_combined: std::arch::wasm32::v128,
+    v_fog: std::arch::wasm32::v128,
+    v_blend: std::arch::wasm32::v128,
     pixel_a: i32,
     shade_alpha: i32,
     d: DepthOut,
@@ -1249,8 +1253,6 @@ pub(super) fn blend_rgba5551_pack_v128(
     v_dith: std::arch::wasm32::v128,
 ) -> (u32, u8) {
     use std::arch::wasm32::*;
-    let v_fog = load_v128(&c.fog);
-    let v_blend = load_v128(&c.blend_color);
     let fog_a = c.fog[3];
     let mut v_pix = v_combined;
     let mut cyc = if c.blend_multi { 0usize } else { 1usize };
