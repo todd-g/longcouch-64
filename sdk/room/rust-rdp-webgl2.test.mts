@@ -1414,3 +1414,212 @@ test('WebGL2 renderer merges integer-aligned knees and packs short straddling tr
   assert.equal(mock.vertUploads[0].data.length, 16, 'short straddling triangle must emit 1 quad (4 verts = 16 floats)');
   r.close();
 });
+
+test('WebGL2 renderer recovers host-invalidated overscanned viewports while rejecting partial or translucent redraws', () => {
+  const mock = makeMockCanvas();
+  const r = createWebGl2RdpRenderer(mock.canvas, { qualityTier: 1 })!;
+  const setScissor = (x0: number, y0: number, x1: number, y1: number): bigint =>
+    (BigInt(((0x2d << 24) | (((x0 * 4) & 0xfff) << 12) | ((y0 * 4) & 0xfff)) >>> 0) << 32n) |
+    BigInt(((((x1 * 4) & 0xfff) << 12) | ((y1 * 4) & 0xfff)) >>> 0);
+  const texRect = (x0: number, y0: number, x1: number, y1: number): bigint[] => [
+    (BigInt(((0x24 << 24) | (((x1 * 4) & 0xfff) << 12) | ((y1 * 4) & 0xfff)) >>> 0) << 32n) |
+      BigInt(((((x0 * 4) & 0xfff) << 12) | ((y0 * 4) & 0xfff)) >>> 0),
+    (4n << 26n) | (1n << 10n),
+  ];
+
+  // 1) HAL-style 320x230 overscan scissor [10,10,310,230] with contiguous TexRect strips (even 1 row shy at 229).
+  const fbHal = 0x392a00;
+  const viHal = { origin: fbHal + 320 * 2, width: 320, ctrl: 2, hVideo: 320, vVideo: 474, xScale: 1024, yScale: 1024 };
+  const omHal = (BigInt(0x2f << 24) << 32n) | 0x0f0a_4001n;
+  r.executeBatch(
+    makePacket([...pktInitState({ cycleMode: 3, fill: 0x00010001 }), setScissor(10, 10, 310, 230), fillRectWord(10, 10, 309, 229)]),
+    fbHal, 0, false, 320, 230,
+  );
+  r.invalidateSurface(fbHal, 0, false);
+  const halWords: bigint[] = [...pktInitState({ cycleMode: 0 }), setScissor(10, 10, 310, 230), omHal];
+  for (let y = 10; y < 225; y += 5) halWords.push(...texRect(10, y, 310, y + 5));
+  halWords.push(...texRect(10, 225, 310, 229)); // 1 row shy of 230 (Kirby 64)
+  r.executeBatch(makePacket(halWords), fbHal, 0, false, 320, 230);
+  assert.equal(r.presentFboIfFresh(viHal), true, 'host-invalidated 320x230 overscanned HAL viewport must recover and present');
+
+  // 2) Star Fox 320x232 FillRect & Conker 292x216 FillRect overscanned scissors recover cleanly.
+  const fbSf = 0x3b5000;
+  const viSf = { origin: fbSf + 320 * 2, width: 320, ctrl: 2, hVideo: 320, vVideo: 474, xScale: 1024, yScale: 1024 };
+  r.executeBatch(
+    makePacket([...pktInitState({ cycleMode: 3, fill: 0x00010001 }), setScissor(8, 8, 312, 232), fillRectWord(8, 8, 311, 231)]),
+    fbSf, 0, false, 320, 232,
+  );
+  r.invalidateSurface(fbSf, 0, false);
+  r.executeBatch(
+    makePacket([...pktInitState({ cycleMode: 3, fill: 0xf801f801 }), setScissor(8, 8, 312, 232), fillRectWord(8, 8, 311, 231)]),
+    fbSf, 0, false, 320, 232,
+  );
+  assert.equal(r.presentFboIfFresh(viSf), true, 'host-invalidated 320x232 overscan FillRect must recover');
+
+  const fbConker = 0x3d6300;
+  const viConker = { origin: fbConker + 292 * 2, width: 292, ctrl: 2, hVideo: 292, vVideo: 426, xScale: 1024, yScale: 1024 };
+  r.executeBatch(
+    makePacket([...pktInitState({ cycleMode: 3, fill: 0x00010001 }), setScissor(2, 0, 290, 216), fillRectWord(2, 0, 289, 215)]),
+    fbConker, 0, false, 292, 216,
+  );
+  r.invalidateSurface(fbConker, 0, false);
+  r.executeBatch(
+    makePacket([...pktInitState({ cycleMode: 3, fill: 0xf801f801 }), setScissor(2, 0, 290, 216), fillRectWord(2, 0, 289, 215)]),
+    fbConker, 0, false, 292, 216,
+  );
+  assert.equal(r.presentFboIfFresh(viConker), true, 'host-invalidated 292x216 horizontal-overscan FillRect must recover');
+
+  // 3) F-Zero X 320x232 RGBA16 TEXEL0_ALPHA XLU_SURF full-viewport strips recover cleanly.
+  const fbFz = 0x200000;
+  const viFz = { origin: fbFz + 320 * 2, width: 320, ctrl: 2, hVideo: 320, vVideo: 474, xScale: 1024, yScale: 1024 };
+  const omFz = (BigInt(0x2f << 24) << 32n) | 0x0040_4240n;
+  const combTex0Alpha = (0x00ff_ffffn << 32n) | 0xfffc_f279n;
+  r.executeBatch(
+    makePacket([...pktInitState({ cycleMode: 3, fill: 0x00010001 }), setScissor(12, 8, 308, 232), fillRectWord(12, 8, 307, 231)]),
+    fbFz, 0, false, 320, 232,
+  );
+  r.invalidateSurface(fbFz, 0, false);
+  const fzWords: bigint[] = [...pktInitState({ cycleMode: 0, combine: combTex0Alpha }), setScissor(12, 8, 308, 232), omFz];
+  for (let y = 8; y < 232; y += 4) fzWords.push(...texRect(8, y, 312, y + 4));
+  r.executeBatch(makePacket(fzWords), fbFz, 0, false, 320, 232);
+  assert.equal(r.presentFboIfFresh(viFz), true, 'host-invalidated 320x232 TEXEL0_ALPHA XLU_SURF strips must recover');
+
+  // 4) Negative controls: incomplete vertical strips or PRIM_ALPHA translucent fade inside overscan scissor MUST stay rejected.
+  r.invalidateSurface(fbFz, 0, false);
+  const partialFz: bigint[] = [...pktInitState({ cycleMode: 0, combine: combTex0Alpha }), setScissor(12, 8, 308, 232), omFz];
+  for (let y = 8; y < 120; y += 4) partialFz.push(...texRect(8, y, 312, y + 4));
+  r.executeBatch(makePacket(partialFz), fbFz, 0, false, 320, 232);
+  assert.equal(r.presentFboIfFresh(viFz), false, 'incomplete vertical strips in overscan scissor must remain rejected');
+
+  r.invalidateSurface(fbFz, 0, false);
+  const combPrimAlpha = (0x00ff_ffffn << 32n) | 0xfffc_f27bn; // c1_ad = 3 (PRIM_ALPHA)
+  const fadeFz: bigint[] = [...pktInitState({ cycleMode: 0, combine: combPrimAlpha }), setScissor(12, 8, 308, 232), omFz];
+  for (let y = 8; y < 232; y += 4) fadeFz.push(...texRect(8, y, 312, y + 4));
+  r.executeBatch(makePacket(fadeFz), fbFz, 0, false, 320, 232);
+  assert.equal(r.presentFboIfFresh(viFz), false, 'translucent PRIM_ALPHA fade in overscan scissor must remain rejected');
+  r.close();
+});
+
+test('WebGL2 renderer skips mid-batch flushes on offscreen PKT_FB_TO_TMEM strips and batches small FillRect clears', () => {
+  const mock = makeMockCanvas();
+  const r = createWebGl2RdpRenderer(mock.canvas, { qualityTier: 1 })!;
+  const combTex0 = 1n << 37n;
+  const texRect = (x0: number, y0: number, x1: number, y1: number): bigint[] => [
+    (BigInt(((0x24 << 24) | (((x1 * 4) & 0xfff) << 12) | ((y1 * 4) & 0xfff)) >>> 0) << 32n) |
+      BigInt(((((x0 * 4) & 0xfff) << 12) | ((y0 * 4) & 0xfff)) >>> 0),
+    (4n << 26n) | (1n << 10n),
+  ];
+
+  // Establish closed offscreen source target 0x3a92c0
+  r.executeBatch(
+    makePacket([...pktInitState({ cycleMode: 3, fill: 0xf801f801 }), fillRectWord(0, 0, 319, 239)]),
+    0x3a92c0, 0, false, 320, 240,
+  );
+  r.flush!();
+  mock.clearOps();
+  const flushesBefore = r.getStats().flushes!;
+  const drawsBefore = r.getStats().glDrawCalls;
+
+  // 40 alternating offscreen R2T strips (0x3a92c0 -> 0x500) must coalesce into 1 flush & 1 drawElements!
+  const r2tWords: bigint[] = [...pktInitState({ cycleMode: 0, combine: combTex0 })];
+  for (let s = 0; s < 40; s++) {
+    r2tWords.push(...pktFbToTmem(0x3a92c0, 320), ...texRect(0, s * 5, 320, s * 5 + 5));
+  }
+  r.executeBatch(makePacket(r2tWords), 0x500, 0, false, 320, 240);
+  r.flush!();
+  assert.equal(r.getStats().flushes! - flushesBefore, 1, 'offscreen PKT_FB_TO_TMEM strips must coalesce into 1 flush');
+  assert.equal(r.getStats().glDrawCalls - drawsBefore, 1, 'offscreen PKT_FB_TO_TMEM strips must coalesce into 1 draw call');
+
+  // Same-target R2T (0x500 -> 0x500) MUST still flush queued draws before sampling!
+  const flBeforeSame = r.getStats().flushes!;
+  r.executeBatch(
+    makePacket([...pktInitState({ cycleMode: 0, combine: combTex0 }), ...texRect(0, 0, 32, 32), ...pktFbToTmem(0x500, 320)]),
+    0x500, 0, false, 320, 240,
+  );
+  assert.equal(r.getStats().flushes! - flBeforeSame, 1, 'same-target PKT_FB_TO_TMEM must flush pending draws first');
+
+  // Small 1x1 starfield FillRects and 4-row gradient FillRect strips must batch as quads (0 gl.clear calls).
+  r.flush!();
+  mock.clearOps();
+  const fillWords: bigint[] = [...pktInitState({ cycleMode: 3, fill: 0xf801f801 })];
+  for (let k = 0; k < 40; k++) fillWords.push(fillRectWord(10 + k * 4, 20 + k, 10 + k * 4, 20 + k));
+  for (let y = 0; y < 80; y += 4) fillWords.push(fillRectWord(12, y, 307, y + 3));
+  r.executeBatch(makePacket(fillWords), 0x500, 0, false, 320, 240);
+  r.flush!();
+  assert.equal(mock.ops.filter((o) => o.op === 'clear').length, 0, 'small/narrow FillRects must not invoke gl.clear');
+  assert.equal(mock.ops.filter((o) => o.op === 'drawElements').length, 1, 'batched small FillRects must merge into 1 draw call');
+  r.close();
+});
+
+test('WebGL2 renderer active-range TMEM deduplication ignores stale trailing bytes and unused CI4 banks while catching active changes', () => {
+  const mock = makeMockCanvas();
+  const r = createWebGl2RdpRenderer(mock.canvas, { qualityTier: 1 })!;
+  mock.clearOps();
+
+  const makePatch = (tile: number, start: number, vals: number[]): bigint[] => {
+    const dataWords = (vals.length + 3) >>> 2;
+    const hdr = (1n << 62n) | (BigInt(tile & 7) << 56n) | (BigInt(start) << 16n) | BigInt(vals.length);
+    const sz = (BigInt(tile) << 40n) | BigInt((vals.length << 2) & 0xfff);
+    const out: bigint[] = [hdr, sz];
+    for (let w = 0; w < dataWords; w++) {
+      let v = 0n;
+      for (let k = 0; k < 4; k++) {
+        const idx = w * 4 + k;
+        if (idx < vals.length) v |= BigInt(vals[idx] & 0xffff) << BigInt(k * 16);
+      }
+      out.push(v);
+    }
+    return out;
+  };
+  const setTile = (tile: number, fmt: number, size: number, line: number, tmem: number, pal: number, maskS: number, maskT: number): bigint => {
+    const hi = (0x35 << 24) | ((fmt & 7) << 21) | ((size & 3) << 19) | ((line & 0x1ff) << 9) | (tmem & 0x1ff);
+    const lo = ((tile & 7) << 24) | ((pal & 15) << 20) | ((maskT & 15) << 14) | ((maskS & 15) << 4);
+    return (BigInt(hi >>> 0) << 32n) | BigInt(lo >>> 0);
+  };
+  const setTileSize = (tile: number, w: number, h: number): bigint =>
+    (BigInt(0x32 << 24) << 32n) | BigInt((((tile & 7) << 24) | (((w - 1) * 4) << 12) | ((h - 1) * 4)) >>> 0);
+
+  const combTex = 1n << 37n;
+  const omTlut = (BigInt(((0x2f << 24) | (1 << 15)) >>> 0) << 32n); // 1-cycle + TLUT enabled
+  const texSmall = Array.from({ length: 64 }, (_, i) => (0x3100 + i) & 0xffff); // 128 B = chunk 0
+  const texNoise = Array.from({ length: 64 }, (_, i) => (0x7700 + i) & 0xffff);
+  const pal0 = Array.from({ length: 64 }, (_, i) => (0x1234 + i) & 0xffff); // chunk 16 (pal 0)
+  const pal0Mod = [...pal0];
+  pal0Mod[5] = 0xdead;
+  const pal3 = Array.from({ length: 64 }, (_, i) => (0x5678 + i) & 0xffff); // chunk 19 (unused pal 3)
+
+  const words: bigint[] = [
+    ...pktInitState({ cycleMode: 0, combine: combTex, includeTmem: true }),
+    omTlut,
+    // Tile 0: CI4 16x16 at tmem=0 (line=1 -> 8 B/row -> 128 B = chunk 0), palette 0 (chunk 16)
+    setTile(0, 2, 0, 1, 0, 0, 4, 4),
+    setTileSize(0, 16, 16),
+    // Draw 0: texSmall + pal0 -> allocates TMEM row 0
+    ...makePatch(7, 0, texSmall),
+    ...makePatch(7, 0x400, pal0),
+    ...nonShadedTriangleWords(10, 40, 10, 40),
+    // Draw 1: dirty stale trailing bytes (u16[256..320] = chunk 4) AND unused pal 3 (0x4c0 = chunk 19) -> MUST reuse row 0!
+    ...makePatch(7, 256, texNoise),
+    ...makePatch(7, 0x4c0, pal3),
+    ...nonShadedTriangleWords(50, 80, 10, 40),
+    // Draw 2: modify active pal 0 (0x400 = chunk 16) -> MUST allocate new row 1!
+    ...makePatch(7, 0x400, pal0Mod),
+    ...nonShadedTriangleWords(90, 120, 10, 40),
+    // Draw 3: restore pal 0 while stale bytes stay dirty -> MUST reuse row 0!
+    ...makePatch(7, 0x400, pal0),
+    ...nonShadedTriangleWords(130, 160, 10, 40),
+  ];
+
+  r.executeBatch(makePacket(words), 0x300000, 0, false, 320, 240);
+  r.flush!();
+
+  assert.equal(mock.tmemUploads.length, 1);
+  assert.equal(mock.tmemUploads[0].h, 2, 'only 2 unique active TMEM states should upload across 4 draws');
+  const p = mock.primUploads[0].data;
+  const tmemRowOf = (i: number) => (p[i * 64 + 9] >>> 16) & 0x3ff;
+  assert.equal(tmemRowOf(0), 0);
+  assert.equal(tmemRowOf(1), 0, 'stale trailing bytes and unused CI4 bank must reuse row 0');
+  assert.equal(tmemRowOf(2), 1, 'active CI4 palette bank change must allocate new row 1');
+  assert.equal(tmemRowOf(3), 0, 'restoring active CI4 palette with dirty trailing bytes must reuse row 0');
+  r.close();
+});

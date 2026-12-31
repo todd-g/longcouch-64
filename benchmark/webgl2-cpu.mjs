@@ -228,8 +228,6 @@ function makeMockCanvas(verify) {
             const tmemRow = (p2y >>> 16) & 0x3ff;
             const tileSetRow = primData[po + 10];
             const t0 = (p2y >>> 8) & 7;
-            // Hash resolved 2048 u16 TMEM row
-            hash.u16Slice(tmemData, tmemRow * 2048, 2048);
             // Hash resolved needed tiles (exact tiles read by FS_RDP)
             const tileMask =
               cycle === 2
@@ -240,9 +238,85 @@ function makeMockCanvas(verify) {
                     ? ((usage & 1) !== 0 ? 1 << t0 : 0) | ((usage & 2) !== 0 ? 1 << ((t0 + 1) & 7) : 0)
                     : 1 << t0;
             hash.i32(tileMask);
+            const tlut = ((om0 >>> 15) & 1) !== 0;
+            let effTileMask = tileMask;
+            if (effTileMask === 0xff) {
+              const tileBase = (p2y >>> 8) & 0x3f;
+              if ((om0 & 0x10000) !== 0) {
+                const maxLevel = (tileBase >>> 3) & 7;
+                const detail = (om0 & 0x40000) !== 0 ? 1 : 0;
+                const span = maxLevel + detail;
+                if (span < 7) {
+                  effTileMask = 0;
+                  for (let k = 0; k <= span; k++) effTileMask |= 1 << ((t0 + k) & 7);
+                }
+              } else {
+                effTileMask = cycle === 1 ? ((1 << t0) | (1 << ((t0 + 1) & 7))) : (1 << t0);
+              }
+            }
+            let chunkMask = 0;
             for (let t = 0; t < 8; t++) {
               if ((tileMask & (1 << t)) !== 0) {
-                hash.i32Slice(tileData, tileSetRow * 128 + t * 16, 16);
+                const to = tileSetRow * 128 + t * 16;
+                hash.i32Slice(tileData, to, 16);
+                if ((effTileMask & (1 << t)) !== 0 && chunkMask !== -1) {
+                  const info = tileData[to + 8];
+                  const size = (info >>> 8) & 0xff;
+                  const flags = (info >>> 16) & 0xff;
+                  const sMaskAnd = tileData[to + 11];
+                  const tMaskAnd = tileData[to + 14];
+                  if (cycle === 2 && (sMaskAnd < 0 || tMaskAnd < 0)) {
+                    chunkMask = -1;
+                  } else {
+                    let maxS, maxT;
+                    if (cycle === 2) {
+                      maxS = sMaskAnd;
+                      maxT = tMaskAnd & 0xff;
+                    } else {
+                      const clampS = (flags & 1) !== 0;
+                      const clampMaxS = (tileData[to + 2] >>> 5) + 2;
+                      maxS = sMaskAnd >= 0 ? (clampS && clampMaxS < sMaskAnd ? clampMaxS : sMaskAnd) : clampMaxS;
+                      const clampT = (flags & 4) !== 0;
+                      const clampMaxT = (tileData[to + 5] >>> 5) + 2;
+                      maxT = tMaskAnd >= 0 ? (clampT && clampMaxT < tMaskAnd ? clampMaxT : tMaskAnd) : clampMaxT;
+                      if (maxT > 256) maxT = 256;
+                    }
+                    const sMaxBytes = size === 0 ? (maxS >>> 1) + 1 : size === 1 ? maxS + 1 : (maxS + 1) << 1;
+                    const tBankBytes = (tlut || size === 3) ? 2048 : 4096;
+                    const tBankChunks = tBankBytes >>> 7;
+                    const offset = tileData[to + 6] & (tBankBytes - 1);
+                    const stride = tileData[to + 7];
+                    const spanBytes = stride * maxT + sMaxBytes;
+                    let tm;
+                    if (spanBytes >= tBankBytes) {
+                      tm = tBankChunks === 16 ? 0x0000ffff : -1;
+                    } else {
+                      const c0 = offset >>> 7;
+                      const c1 = (offset + spanBytes - 1) >>> 7;
+                      if (c1 < tBankChunks) {
+                        tm = (c1 === 31 ? -1 : (2 << c1) - 1) & ~((1 << c0) - 1);
+                      } else {
+                        const hiEnd = tBankChunks === 16 ? 0x0000ffff : -1;
+                        const wrapEnd = c1 - tBankChunks;
+                        tm = (hiEnd & ~((1 << c0) - 1)) | (wrapEnd >= 31 ? -1 : (2 << wrapEnd) - 1);
+                      }
+                    }
+                    if (tlut) tm |= size === 0 ? (1 << (16 + ((tileData[to + 9] >>> 4) & 15))) : (0xffff0000 | 0);
+                    else if (size === 3) tm |= tm << 16;
+                    chunkMask |= tm;
+                  }
+                }
+              }
+            }
+            // Hash exact active 128-byte (64-u16) TMEM chunks read by FS_RDP
+            if (chunkMask === -1 || chunkMask === 0) {
+              hash.u16Slice(tmemData, tmemRow * 2048, 2048);
+            } else {
+              hash.i32(chunkMask);
+              for (let c = 0; c < 32; c++) {
+                if ((chunkMask & (1 << c)) !== 0) {
+                  hash.u16Slice(tmemData, tmemRow * 2048 + c * 64, 64);
+                }
               }
             }
           }
