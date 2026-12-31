@@ -1100,7 +1100,7 @@ impl<T: AsRef<[u8]>> RamImage for T {
     }
 }
 
-const MAX_POOL_PAGES: usize = 768; // Up to 3 MiB of warm recycled 4 KiB page buffers.
+const MAX_POOL_PAGES: usize = 1024; // Up to 4 MiB of warm recycled 4 KiB page buffers (8 MiB rings).
 const MAX_DENSE_POOL: usize = 2;   // Up to 2 warm recycled contiguous RAM snapshot buffers.
 const MAX_SPARSE_VEC_POOL: usize = 16; // Warm recycled flat `Vec<Option<Page>>` tables.
 
@@ -1401,7 +1401,55 @@ pub enum Pages {
 enum PageDiff {
     Same,
     ChangedNonBlank,
-    ChangedMaybeBlank,
+    /// Differed in a chunk where `current[diff_at..]` had all-zero bytes; caller checks
+    /// whether the full page is blank without re-reading the proven-zero chunk when `diff_at == 0`.
+    ChangedMaybeBlank(usize),
+}
+
+/// Check whether `page[start..PAGE]` is all zero (64-byte aligned `start`).
+#[inline]
+fn blank_from(page: &[u8; PAGE], start: usize) -> bool {
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        use core::arch::wasm32::*;
+        let ptr = page.as_ptr();
+        let mut i = start;
+        unsafe {
+            while i + 128 <= PAGE {
+                let v0 = v128_load(ptr.add(i).cast::<v128>());
+                let v1 = v128_load(ptr.add(i + 16).cast::<v128>());
+                let v2 = v128_load(ptr.add(i + 32).cast::<v128>());
+                let v3 = v128_load(ptr.add(i + 48).cast::<v128>());
+                let v4 = v128_load(ptr.add(i + 64).cast::<v128>());
+                let v5 = v128_load(ptr.add(i + 80).cast::<v128>());
+                let v6 = v128_load(ptr.add(i + 96).cast::<v128>());
+                let v7 = v128_load(ptr.add(i + 112).cast::<v128>());
+                let lo = v128_or(v128_or(v0, v1), v128_or(v2, v3));
+                let hi = v128_or(v128_or(v4, v5), v128_or(v6, v7));
+                if v128_any_true(v128_or(lo, hi)) {
+                    return false;
+                }
+                i += 128;
+            }
+            if i < PAGE {
+                let e0 = v128_load(ptr.add(PAGE - 64).cast::<v128>());
+                let e1 = v128_load(ptr.add(PAGE - 48).cast::<v128>());
+                let e2 = v128_load(ptr.add(PAGE - 32).cast::<v128>());
+                let e3 = v128_load(ptr.add(PAGE - 16).cast::<v128>());
+                return !v128_any_true(v128_or(v128_or(e0, e1), v128_or(e2, e3)));
+            }
+            true
+        }
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    {
+        let (blocks, _) = page[start..].as_chunks::<64>();
+        blocks.iter().all(|block| {
+            let (words, _) = block.as_chunks::<8>();
+            let read = |i: usize| u64::from_ne_bytes(words[i]);
+            (read(0) | read(1) | read(2) | read(3) | read(4) | read(5) | read(6) | read(7)) == 0
+        })
+    }
 }
 
 // Compare 64B prefix (fast early exit on changed pages) then 128B/iter SIMD blocks.
@@ -1428,7 +1476,7 @@ fn compare_page(old: &[u8; PAGE], current: &[u8; PAGE]) -> PageDiff {
                 return if v128_any_true(v128_or(v128_or(r0, r1), v128_or(r2, r3))) {
                     PageDiff::ChangedNonBlank
                 } else {
-                    PageDiff::ChangedMaybeBlank
+                    PageDiff::ChangedMaybeBlank(64)
                 };
             }
             // Scan remaining 3968 bytes (64..4096 = 31 * 128 + 64) at 128 bytes/iter.
@@ -1468,7 +1516,7 @@ fn compare_page(old: &[u8; PAGE], current: &[u8; PAGE]) -> PageDiff {
                     return if v128_any_true(v128_or(r_lo, r_hi)) {
                         PageDiff::ChangedNonBlank
                     } else {
-                        PageDiff::ChangedMaybeBlank
+                        PageDiff::ChangedMaybeBlank(0)
                     };
                 }
                 i += 128;
@@ -1491,7 +1539,7 @@ fn compare_page(old: &[u8; PAGE], current: &[u8; PAGE]) -> PageDiff {
                 return if v128_any_true(v128_or(v128_or(e0, e1), v128_or(e2, e3))) {
                     PageDiff::ChangedNonBlank
                 } else {
-                    PageDiff::ChangedMaybeBlank
+                    PageDiff::ChangedMaybeBlank(0)
                 };
             }
         }
@@ -1501,7 +1549,7 @@ fn compare_page(old: &[u8; PAGE], current: &[u8; PAGE]) -> PageDiff {
     {
         let (a, _) = old.as_chunks::<64>();
         let (b, _) = current.as_chunks::<64>();
-        for (a, b) in a.iter().zip(b) {
+        for (bi, (a, b)) in a.iter().zip(b).enumerate() {
             let (x, _) = a.as_chunks::<8>();
             let (y, _) = b.as_chunks::<8>();
             let r0 = u64::from_ne_bytes(y[0]);
@@ -1524,7 +1572,7 @@ fn compare_page(old: &[u8; PAGE], current: &[u8; PAGE]) -> PageDiff {
                 return if (r0 | r1 | r2 | r3 | r4 | r5 | r6 | r7) != 0 {
                     PageDiff::ChangedNonBlank
                 } else {
-                    PageDiff::ChangedMaybeBlank
+                    PageDiff::ChangedMaybeBlank(if bi == 0 { 64 } else { 0 })
                 };
             }
         }
@@ -1559,7 +1607,16 @@ impl Pages {
                             out.push(Some(Page::copy_from_pool(current, &mut pool)));
                             continue;
                         }
-                        PageDiff::ChangedMaybeBlank => {}
+                        PageDiff::ChangedMaybeBlank(skip_zero) => {
+                            if skip_zero > 0 {
+                                if blank_from(current, skip_zero) {
+                                    out.push(None);
+                                } else {
+                                    out.push(Some(Page::copy_from_pool(current, &mut pool)));
+                                }
+                                continue;
+                            }
+                        }
                     }
                 }
                 out.push(Page::copy_if_nonzero(current, &mut pool));
@@ -1603,10 +1660,14 @@ impl Pages {
                 dirty.history.borrow_mut().record(prev.epoch, next_epoch, &words);
                 dirty.bump_safe_store_gen();
 
-                // Under heavy RAM churn (>= 50% pages written), a single
-                // contiguous pooled allocation matches full-copy throughput while
+                // Under heavy RAM churn (>= 62.5% from Sparse, or >= 25% hysteresis when
+                // already Dense to prevent Dense <-> capture_scan ping-pong), a single
+                // contiguous pooled allocation beats per-page compare+copy throughput while
                 // staying compatible with PageSnapshot and sliced digests.
-                if dirty_count * 2 >= page_count {
+                let prev_is_dense = matches!(prev.state.ram, Pages::Dense(_));
+                if (prev_is_dense && dirty_count * 4 >= page_count)
+                    || (!prev_is_dense && dirty_count * 8 >= page_count * 5)
+                {
                     return (Pages::Dense(DenseRam::copy_from(ram)), next_epoch);
                 }
 
@@ -1635,8 +1696,8 @@ impl Pages {
                                         PageDiff::ChangedNonBlank => {
                                             out[idx] = Some(Page::copy_from_pool(current, &mut pool));
                                         }
-                                        PageDiff::ChangedMaybeBlank => {
-                                            out[idx] = if blank(current) {
+                                        PageDiff::ChangedMaybeBlank(skip_zero) => {
+                                            out[idx] = if blank_from(current, skip_zero) {
                                                 None
                                             } else {
                                                 Some(Page::copy_from_pool(current, &mut pool))
@@ -2274,4 +2335,64 @@ fn pooled_sparse_pages_masked_cow_and_sliced_digest_are_bit_exact() {
     assert_eq!(final_h, m.digest());
     drop(snap0);
     drop(snap1);
+}
+
+#[test]
+fn sparse_dense_cutoff_hysteresis_and_blank_from_are_bit_exact() {
+    // 64 pages: 62.5% Sparse->Dense threshold is 40 pages; 25% Dense->Sparse hysteresis is 16 pages.
+    let mut m = Machine::new(&[0u32], 0);
+    m.ram.resize(PAGE * 64, 0);
+    m.dirty = DirtyPages::new(m.ram.len());
+    for pg in 0..64 {
+        assert!(m.patch_ram(pg * PAGE + 8, 1, ((pg as u16) + 1) & 0xFF | 1));
+    }
+    let s0 = m.save_pages(None);
+    assert!(matches!(s0.state.ram, Pages::Sparse(_)));
+
+    // 1) 35/64 (54.7% < 62.5%) must stay Sparse!
+    for pg in 0..35 {
+        assert!(m.patch_ram(pg * PAGE + 8, 1, 0x55));
+    }
+    let s1 = m.save_pages(Some(&s0));
+    assert!(matches!(s1.state.ram, Pages::Sparse(_)), "54.7% dirty must stay Sparse");
+
+    // 2) Zeroing prefix [0..64] of page 0 with non-zero byte at offset 128 tests ChangedMaybeBlank(64)
+    //    returning Some; zeroing all of page 1 tests ChangedMaybeBlank(64) returning None.
+    assert!(m.patch_ram(0 * PAGE + 8, 1, 0));
+    assert!(m.patch_ram(0 * PAGE + 128, 1, 0x7E));
+    assert!(m.patch_ram(1 * PAGE + 8, 1, 0));
+    let s_zero = m.save_pages(Some(&s1));
+    if let Pages::Sparse(ref v) = s_zero.state.ram {
+        assert!(v[0].is_some(), "page with non-zero tail after zero prefix must remain Some");
+        assert!(v[1].is_none(), "fully zeroed page must clear to None");
+    } else {
+        panic!("expected Sparse");
+    }
+    let mut check_ram = vec![0xAAu8; PAGE * 64];
+    s_zero.state.ram.restore_into(&mut check_ram);
+    assert_eq!(check_ram, m.ram);
+
+    // 3) 42/64 (65.6% >= 62.5%) switches Sparse -> Dense.
+    for pg in 0..42 {
+        assert!(m.patch_ram(pg * PAGE + 16, 1, 0x33));
+    }
+    let s2 = m.save_pages(Some(&s_zero));
+    assert!(matches!(s2.state.ram, Pages::Dense(_)), "65.6% dirty must switch to Dense");
+
+    // 4) Subsequent 20/64 (31.25% >= 25%) stays Dense via hysteresis (no capture_scan cliff!).
+    for pg in 0..20 {
+        assert!(m.patch_ram(pg * PAGE + 24, 1, 0x44));
+    }
+    let s3 = m.save_pages(Some(&s2));
+    assert!(matches!(s3.state.ram, Pages::Dense(_)), "31.25% dirty after Dense must stay Dense");
+
+    // 5) Subsequent 8/64 (12.5% < 25%) transitions cleanly back to Sparse and preserves RAM bit-for-bit.
+    for pg in 0..8 {
+        assert!(m.patch_ram(pg * PAGE + 32, 1, 0x66));
+    }
+    let s4 = m.save_pages(Some(&s3));
+    assert!(matches!(s4.state.ram, Pages::Sparse(_)), "12.5% dirty must transition back to Sparse");
+    check_ram.fill(0xBB);
+    s4.state.ram.restore_into(&mut check_ram);
+    assert_eq!(check_ram, m.ram);
 }

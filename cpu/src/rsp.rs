@@ -756,9 +756,23 @@ pub(crate) struct ImemCache {
     /// Newly observed safe non-leader PCs jumped to dynamically during warmup before JIT compile.
     extra_leaders: [std::sync::atomic::AtomicU64; 16],
     /// Per-PC adaptive cooldown skipping speculative RSP-lead when recent lead chunks gained
-    /// fewer than 48 extra steps beyond `safe_steps` (purely transient heuristic, zero guest impact).
-    #[allow(dead_code)]
+    /// fewer than 48 extra steps beyond `safe_steps` or rolled back early (purely transient
+    /// deterministic heuristic, zero guest impact, cleared on IMEM reload / checkpoint restore).
     lead_skip: Box<[std::sync::atomic::AtomicU8; 1024]>,
+    /// `1` while a speculative `run_quiet_lead` chunk is in flight; cleared on rollback.
+    lead_pending: std::sync::atomic::AtomicU8,
+    /// Leaky-bucket rollback-pressure counter (`0..=32`: `+4` on rollback, `-1` on commit).
+    /// Backoff only engages when `>= 8` (sustained >20% rollback rate), leaving low-rollback
+    /// workloads (1-3% isolated interrupts) at full 768-step speculative horizons.
+    lead_rb_credit: std::sync::atomic::AtomicU8,
+    /// Global cooldown across arbitrary PCs under sustained early-exit rollbacks.
+    lead_global_skip: std::sync::atomic::AtomicU8,
+    /// `1` if any `lead_*` heuristic field has been mutated since creation/reset, allowing
+    /// `reset_lead_heuristics` to return in O(1) on `restore_from` when untouched.
+    lead_dirty: std::sync::atomic::AtomicU8,
+    /// Adaptive speculative lead horizon (`96..=768`), shrunk under high rollback pressure
+    /// and regrown on committed leads.
+    lead_cap: std::sync::atomic::AtomicU16,
 }
 
 impl Clone for ImemCache {
@@ -786,6 +800,11 @@ impl Clone for ImemCache {
                 std::sync::atomic::AtomicU64::new(self.extra_leaders[i].load(Relaxed))
             }),
             lead_skip: Box::new(std::array::from_fn(|_| std::sync::atomic::AtomicU8::new(0))),
+            lead_pending: std::sync::atomic::AtomicU8::new(0),
+            lead_rb_credit: std::sync::atomic::AtomicU8::new(0),
+            lead_global_skip: std::sync::atomic::AtomicU8::new(0),
+            lead_dirty: std::sync::atomic::AtomicU8::new(0),
+            lead_cap: std::sync::atomic::AtomicU16::new(768),
         }
     }
 }
@@ -1577,6 +1596,11 @@ impl ImemCache {
             baked_leaders: [0u64; 16],
             extra_leaders: std::array::from_fn(|_| std::sync::atomic::AtomicU64::new(0)),
             lead_skip: Box::new(std::array::from_fn(|_| std::sync::atomic::AtomicU8::new(0))),
+            lead_pending: std::sync::atomic::AtomicU8::new(0),
+            lead_rb_credit: std::sync::atomic::AtomicU8::new(0),
+            lead_global_skip: std::sync::atomic::AtomicU8::new(0),
+            lead_dirty: std::sync::atomic::AtomicU8::new(0),
+            lead_cap: std::sync::atomic::AtomicU16::new(768),
         }
     }
 
@@ -1792,6 +1816,29 @@ impl ImemCache {
             baked_leaders: merged,
             extra_leaders: std::array::from_fn(|i| std::sync::atomic::AtomicU64::new(merged[i])),
             lead_skip: Box::new(std::array::from_fn(|_| std::sync::atomic::AtomicU8::new(0))),
+            lead_pending: std::sync::atomic::AtomicU8::new(0),
+            lead_rb_credit: std::sync::atomic::AtomicU8::new(0),
+            lead_global_skip: std::sync::atomic::AtomicU8::new(0),
+            lead_dirty: std::sync::atomic::AtomicU8::new(0),
+            lead_cap: std::sync::atomic::AtomicU16::new(768),
+        }
+    }
+
+    /// Clear transient speculative-lead backoff heuristics (called on checkpoint/rollback restore).
+    #[inline]
+    pub(crate) fn reset_lead_heuristics(&self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.lead_pending.store(0, Relaxed);
+        if self.lead_dirty.swap(0, Relaxed) == 0 {
+            return;
+        }
+        self.lead_rb_credit.store(0, Relaxed);
+        self.lead_global_skip.store(0, Relaxed);
+        self.lead_cap.store(768, Relaxed);
+        for slot in self.lead_skip.iter() {
+            if slot.load(Relaxed) != 0 {
+                slot.store(0, Relaxed);
+            }
         }
     }
 
@@ -3801,26 +3848,53 @@ impl Rsp {
         #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
         {
             use std::sync::atomic::Ordering::Relaxed;
+            // Observe whether the previous speculative lead committed without calling
+            // `rollback_quiet_lead`: decay rollback credit and regrow adaptive horizon.
+            if cache.lead_pending.swap(0, Relaxed) != 0 {
+                let credit = cache.lead_rb_credit.load(Relaxed);
+                if credit > 0 {
+                    cache.lead_rb_credit.store(credit - 1, Relaxed);
+                }
+                let cur_cap = cache.lead_cap.load(Relaxed);
+                if cur_cap < 768 {
+                    cache
+                        .lead_cap
+                        .store(cur_cap.saturating_add(96).min(768), Relaxed);
+                }
+            }
             if cache.is_exact_safe(self.pc, self.next_pc) {
                 return 0;
             }
             let jit_fn_idx = cache.jit_fn.load(Relaxed);
             if jit_fn_idx != 0 && max_steps >= 2 {
+                let gskip = cache.lead_global_skip.load(Relaxed);
+                if gskip > 0 {
+                    cache.lead_global_skip.store(gskip - 1, Relaxed);
+                    return 0;
+                }
                 let pc_i = (self.pc as usize >> 2) & 1023;
                 let skip = cache.lead_skip[pc_i].load(Relaxed);
                 if skip > 0 {
                     cache.lead_skip[pc_i].store(skip - 1, Relaxed);
                     return 0;
                 }
+                let eff_cap = max_steps.min(u32::from(cache.lead_cap.load(Relaxed)));
+                if eff_cap < safe.saturating_add(24) {
+                    return 0;
+                }
                 let next_i = (self.next_pc as usize >> 2) & 1023;
                 if next_i == ((pc_i + 1) & 1023)
-                    && u32::from(cache.jit_blen[pc_i]).wrapping_sub(1) < max_steps
+                    && u32::from(cache.jit_blen[pc_i]).wrapping_sub(1) < eff_cap
                 {
                     self.save_quiet_snap(snap);
-                    let new_rem = self.run_jit_inner(jit_fn_idx, max_steps, cache);
-                    let ran = max_steps - new_rem;
+                    let new_rem = self.run_jit_inner(jit_fn_idx, eff_cap, cache);
+                    let ran = eff_cap - new_rem;
                     if ran < 36 || ran < safe.saturating_add(16) {
                         cache.lead_skip[pc_i].store(32, Relaxed);
+                        cache.lead_dirty.store(1, Relaxed);
+                    }
+                    if ran > 0 {
+                        cache.lead_pending.store(1, Relaxed);
                     }
                     return ran;
                 }
@@ -3838,6 +3912,43 @@ impl Rsp {
         cache: &ImemCache,
         snap: &RspQuietSnap,
     ) {
+        use std::sync::atomic::Ordering::Relaxed;
+        cache.lead_pending.store(0, Relaxed);
+        // Leaky-bucket credit: +4 on rollback, -1 on commit. Isolated interrupts (<20% rate)
+        // never trigger backoff; sustained early-exit bursts (>= 8) adapt horizon & cooldown.
+        let credit = cache.lead_rb_credit.load(Relaxed).saturating_add(4).min(32);
+        cache.lead_rb_credit.store(credit, Relaxed);
+        cache.lead_dirty.store(1, Relaxed);
+        if credit >= 8 {
+            let pc_i = (snap.pc as usize >> 2) & 1023;
+            let pc_skip = if credit >= 20 { 64 } else { 24 };
+            if pc_skip > cache.lead_skip[pc_i].load(Relaxed) {
+                cache.lead_skip[pc_i].store(pc_skip, Relaxed);
+            }
+            let cur_cap = u32::from(cache.lead_cap.load(Relaxed));
+            let next_cap = if actual_steps <= 64 {
+                let gskip = if credit >= 24 {
+                    32
+                } else if credit >= 16 {
+                    12
+                } else {
+                    4
+                };
+                if gskip > cache.lead_global_skip.load(Relaxed) {
+                    cache.lead_global_skip.store(gskip, Relaxed);
+                }
+                (cur_cap >> 1).max(128)
+            } else {
+                if credit >= 16 {
+                    let gskip = if credit >= 24 { 16 } else { 4 };
+                    if gskip > cache.lead_global_skip.load(Relaxed) {
+                        cache.lead_global_skip.store(gskip, Relaxed);
+                    }
+                }
+                ((cur_cap + actual_steps) >> 1).clamp(128, 768)
+            };
+            cache.lead_cap.store(next_cap as u16, Relaxed);
+        }
         self.restore_quiet_snap(snap);
         if actual_steps > 0 {
             self.run_quiet_unchecked_with_cache(u64::from(actual_steps), cache);
@@ -6017,6 +6128,9 @@ impl Rsp {
                 self.imem_cache.invalidate();
             }
             self.imem = src.imem.clone();
+        }
+        if let Some(ref c) = self.imem_cache.active {
+            c.reset_lead_heuristics();
         }
         self.dpc_regs = src.dpc_regs.clone();
         self.gpr = src.gpr;
@@ -9162,5 +9276,64 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn rollback_quiet_lead_adaptive_backoff_and_restore_from_reset() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut rsp = Rsp::new();
+        // Simple countdown loop in IMEM
+        let prog = [
+            i(9, A0, A0, 1), // 0x00: addiu a0, a0, 1
+            i(9, A1, A1, -1), // 0x04: addiu a1, a1, -1
+            (5u32 << 26) | ((A1 as u32) << 21) | 0xFFFD, // 0x08: bne a1, r0, -3 (0x00)
+            0, // 0x0C: nop
+            BREAK,
+        ];
+        for (idx, w) in prog.iter().enumerate() {
+            rsp.imem[idx * 4..idx * 4 + 4].copy_from_slice(&w.to_be_bytes());
+        }
+        rsp.status &= !HALT;
+        rsp.pc = 0;
+        rsp.next_pc = 4;
+        rsp.gpr[A1 as usize] = 200;
+
+        let saved = rsp.clone();
+        let cache = rsp.take_imem_cache();
+        let mut snap = RspQuietSnap::default();
+        rsp.save_quiet_snap(&mut snap);
+
+        // 1) Isolated rollback: credit = 4 (< 8) must NOT shrink lead_cap or engage global/PC skip.
+        rsp.rollback_quiet_lead(12, &cache, &snap);
+        assert_eq!(cache.lead_rb_credit.load(Relaxed), 4);
+        assert_eq!(cache.lead_cap.load(Relaxed), 768);
+        assert_eq!(cache.lead_global_skip.load(Relaxed), 0);
+        assert_eq!(cache.lead_skip[0].load(Relaxed), 0);
+        assert_eq!(cache.lead_dirty.load(Relaxed), 1);
+
+        // 2) Second consecutive rollback: credit = 8 (>= 8) engages per-PC skip, global skip, and shrinks lead_cap.
+        rsp.rollback_quiet_lead(12, &cache, &snap);
+        assert_eq!(cache.lead_rb_credit.load(Relaxed), 8);
+        assert_eq!(cache.lead_cap.load(Relaxed), 384);
+        assert_eq!(cache.lead_global_skip.load(Relaxed), 4);
+        assert_eq!(cache.lead_skip[0].load(Relaxed), 24);
+
+        // 3) Third rollback with medium actual_steps converges lead_cap toward actual_steps.
+        rsp.rollback_quiet_lead(120, &cache, &snap);
+        assert_eq!(cache.lead_rb_credit.load(Relaxed), 12);
+        assert_eq!(cache.lead_cap.load(Relaxed), 252);
+
+        // 4) Restoring via Rsp::restore_from clears all transient lead heuristics in O(1) once dirty.
+        rsp.put_imem_cache(cache);
+        rsp.restore_from(&saved);
+        let cache2 = rsp.take_imem_cache();
+        assert_eq!(cache2.lead_dirty.load(Relaxed), 0);
+        assert_eq!(cache2.lead_rb_credit.load(Relaxed), 0);
+        assert_eq!(cache2.lead_cap.load(Relaxed), 768);
+        assert_eq!(cache2.lead_global_skip.load(Relaxed), 0);
+        assert_eq!(cache2.lead_skip[0].load(Relaxed), 0);
+        rsp.put_imem_cache(cache2);
+        assert_eq!(rsp.gpr[A0 as usize], saved.gpr[A0 as usize]);
+        assert_eq!(rsp.gpr[A1 as usize], saved.gpr[A1 as usize]);
     }
 }

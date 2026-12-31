@@ -4973,9 +4973,136 @@ fn gpr_rw(instr: u32) -> (u32, u32) {
     (r & !1u32, wr & !1u32)
 }
 
+/// Forward dataflow state propagated across basic blocks inside `$mloop` and across inlined
+/// leaf `JAL` calls. All fields are conservative lower bounds: `true` / `Some(b)` means proven
+/// across every reaching path; `false` / `None` falls back to general runtime loads/checks.
+#[derive(Clone, Copy, Default)]
+struct FlowState {
+    reached: bool,
+    vco_zero: bool,
+    vco_mem_zero: bool,
+    vce_mem_zero: bool,
+    accl_zero: bool,
+    div_dp: Option<bool>,
+}
+
+impl FlowState {
+    #[inline]
+    fn cold() -> Self {
+        Self {
+            reached: true,
+            vco_zero: false,
+            vco_mem_zero: false,
+            vce_mem_zero: false,
+            accl_zero: false,
+            div_dp: None,
+        }
+    }
+
+    #[inline]
+    fn merge(&mut self, other: FlowState) {
+        if !other.reached {
+            return;
+        }
+        if !self.reached {
+            *self = other;
+        } else {
+            self.vco_zero &= other.vco_zero;
+            self.vco_mem_zero &= other.vco_mem_zero;
+            self.vce_mem_zero &= other.vce_mem_zero;
+            self.accl_zero &= other.accl_zero;
+            if self.div_dp != other.div_dp {
+                self.div_dp = None;
+            }
+        }
+    }
+}
+
+#[inline]
+fn update_flags_word(instr: u32, vco_z: &mut bool, accl_z: &mut bool) {
+    if (instr >> 26) == 0x12 {
+        if instr & (1 << 25) != 0 {
+            let f = instr & 63;
+            match f {
+                0x10 | 0x11 | 0x20..=0x24 | 0x26 | 0x27 => *vco_z = true,
+                0x14 | 0x15 | 0x25 => *vco_z = false,
+                0x00 | 0x01 | 0x04..=0x09 | 0x0C..=0x0F | 0x13 | 0x1D
+                | 0x28..=0x2D | 0x30..=0x37 => {}
+                _ => *vco_z = false,
+            }
+            match f {
+                0x07 => *accl_z = true,
+                0x2C => {
+                    let vs = (instr >> 11) & 31;
+                    let vt = (instr >> 16) & 31;
+                    let e = (instr >> 21) & 15;
+                    *accl_z = vs == vt && e == 0;
+                }
+                0x0F | 0x1D | 0x37 => {}
+                _ => *accl_z = false,
+            }
+        } else if ((instr >> 21) & 31) == 6 {
+            *vco_z = false;
+        }
+    }
+}
+
+#[inline]
+fn is_known_gpr_op(instr: u32) -> bool {
+    instr == 0
+        || matches!(
+            instr >> 26,
+            0 | 8..=15 | 0x10 | 0x12 | 0x20..=0x25 | 0x28..=0x2B | 0x32 | 0x3A
+        )
+}
+
+/// If `JAL target_pc; delay_word` invokes a single-block straight-line leaf subroutine
+/// ending in `JR $ra` (`r31`) without modifying `$ra` in `delay_word` or `callee.body`,
+/// return `Some(callee_blk_idx)`. Safe to inline directly at the `JAL` call site while
+/// preserving exact `r31 = link`, exact budget checks, and exact `callee.delay_word`.
+fn inline_leaf_callee(
+    blocks: &[Block],
+    lut: &[i16; 1024],
+    cur_k: usize,
+    branch_word: u32,
+    delay_word: u32,
+) -> Option<usize> {
+    if (branch_word >> 26) != 3 {
+        return None;
+    }
+    if !is_known_gpr_op(delay_word) || (gpr_rw(delay_word).1 & (1u32 << 31)) != 0 {
+        return None;
+    }
+    let target_pc = (branch_word as usize) & 1023;
+    let tb = lut[target_pc];
+    if tb < 0 || (tb as usize) >= blocks.len() || (tb as usize) == cur_k {
+        return None;
+    }
+    let callee = &blocks[tb as usize];
+    let clen = callee.len();
+    if clen == 0 || clen > 32 {
+        return None;
+    }
+    match callee.term {
+        Term::Branch { branch_word: cw, .. }
+            if (cw >> 26) == 0 && (cw & 63) == 8 && ((cw >> 21) & 31) == 31 => {}
+        _ => return None,
+    }
+    for &w in &callee.body {
+        if !is_known_gpr_op(w) || (gpr_rw(w).1 & (1u32 << 31)) != 0 {
+            return None;
+        }
+    }
+    Some(tb as usize)
+}
+
+const MAX_MLOOP_BLOCKS: usize = 5;
+
 /// Detect a contiguous single-header multi-block vector compute loop `k0..=k1`
-/// (`2 <= k1 - k0 + 1 <= 3`, total instructions `<= 80`, at least 6 vector/LWC2/SWC2 ops)
-/// with no internal back-edges to `k0+1..=k1` and no `JR`/`JALR`/`JAL` inside.
+/// (`2..=3` blocks: `<= 80` instrs & `>= 6` vec ops; `4..=5` blocks: `<= 112` instrs & `>= 40`
+/// vec ops, targeting heavy 3D vertex compute loops without bloating audio microcodes) with no
+/// internal back-edges to `k0+1..=k1`, no `JR`/`JALR`, and only inlinable leaf `JAL`
+/// subroutines (e.g. Fast3D / F3DEX / F3DEX2 / Factor5 `mtx_mul`) inside the loop body.
 fn find_multi_loop_end(blocks: &[Block], lut: &[i16; 1024], k0: usize) -> Option<usize> {
     let n = blocks.len();
     if blocks[k0].len() == 0 {
@@ -4989,8 +5116,11 @@ fn find_multi_loop_end(blocks: &[Block], lut: &[i16; 1024], k0: usize) -> Option
             -1
         }
     };
-    let max_k1 = (k0 + 2).min(n - 1);
+    let max_k1 = (k0 + MAX_MLOOP_BLOCKS - 1).min(n - 1);
     for k1 in (k0 + 1..=max_k1).rev() {
+        let n_blks = k1 - k0 + 1;
+        let max_len = if n_blks >= 4 { 112 } else { 80 };
+        let min_vec_ops = if n_blks >= 4 { 40 } else { 6 };
         let mut total_len = 0usize;
         let mut vec_ops = 0usize;
         let mut has_back_to_k0 = false;
@@ -5003,7 +5133,7 @@ fn find_multi_loop_end(blocks: &[Block], lut: &[i16; 1024], k0: usize) -> Option
                 break;
             }
             total_len += bl;
-            if total_len > 80 {
+            if total_len > max_len {
                 ok = false;
                 break;
             }
@@ -5033,12 +5163,46 @@ fn find_multi_loop_end(blocks: &[Block], lut: &[i16; 1024], k0: usize) -> Option
                         vec_ops += 1;
                     }
                     let bop = branch_word >> 26;
-                    if bop == 0 || bop == 3 {
+                    let d = (branch_pc + 1) & 1023;
+                    let fall_pc = (branch_pc + 2) & 1023;
+                    if bop == 0 {
                         ok = false;
                         break;
                     }
-                    let d = (branch_pc + 1) & 1023;
-                    let fall_pc = (branch_pc + 2) & 1023;
+                    if bop == 3 {
+                        if let Some(cb) = inline_leaf_callee(blocks, lut, j, branch_word, delay_word)
+                        {
+                            let callee = &blocks[cb];
+                            total_len += callee.len();
+                            if total_len > max_len {
+                                ok = false;
+                                break;
+                            }
+                            for &cw in &callee.body {
+                                let cop = cw >> 26;
+                                if cop == 0x12 || cop == 0x32 || cop == 0x3A {
+                                    vec_ops += 1;
+                                }
+                            }
+                            if let Term::Branch { delay_word: cdw, .. } = callee.term {
+                                let cdop = cdw >> 26;
+                                if cdop == 0x12 || cdop == 0x32 || cdop == 0x3A {
+                                    vec_ops += 1;
+                                }
+                            }
+                            let fb = blk_of(fall_pc);
+                            if fb == k0 as i32 {
+                                has_back_to_k0 = true;
+                            } else if fb > k0 as i32 && fb <= j as i32 {
+                                ok = false;
+                                break;
+                            }
+                        } else {
+                            ok = false;
+                            break;
+                        }
+                        continue;
+                    }
                     let target_pc = if bop == 2 {
                         (branch_word as usize) & 1023
                     } else {
@@ -5051,7 +5215,9 @@ fn find_multi_loop_end(blocks: &[Block], lut: &[i16; 1024], k0: usize) -> Option
                         ok = false;
                         break;
                     }
-                    if bop != 2 && !(bop == 4 && ((branch_word >> 21) & 31) == ((branch_word >> 16) & 31)) {
+                    if bop != 2
+                        && !(bop == 4 && ((branch_word >> 21) & 31) == ((branch_word >> 16) & 31))
+                    {
                         let fb = blk_of(fall_pc);
                         if fb == k0 as i32 {
                             has_back_to_k0 = true;
@@ -5064,16 +5230,154 @@ fn find_multi_loop_end(blocks: &[Block], lut: &[i16; 1024], k0: usize) -> Option
                 Term::BranchUnsafeDelay { .. } => {}
             }
         }
-        if ok && has_back_to_k0 && vec_ops >= 6 {
+        if ok && has_back_to_k0 && vec_ops >= min_vec_ops {
             return Some(k1);
         }
     }
     None
 }
 
-/// Analyze VPR & GPR accesses across all blocks of a 1-to-6 block natural loop and hoist
-/// the hottest read-only and mutable registers into pinned Wasm locals before `loop`.
-fn pin_loop_regs(w: &mut WasmBuf, loop_blocks: &[Block]) {
+/// Static analysis for `JR $ra` direct-target forward fast paths.
+/// Returns `jr_targets[k]` holding up to 2 candidate `(target_word_pc, target_blk)` pairs
+/// (`-1` = empty) for `blocks[k]` when it ends in `JR $ra`.
+#[inline(never)]
+fn analyze_cfg_jr(blocks: &[Block], lut: &[i16; 1024]) -> Vec<[(i32, i32); 2]> {
+    let n = blocks.len();
+    let blk_of = |pc: usize| -> i32 {
+        let b = lut[pc & 1023];
+        if b >= 0 && (b as usize) < n {
+            b as i32
+        } else {
+            -1
+        }
+    };
+    // Flat outgoing edge lists (at most 2 intra-proc successors per block) + call sites
+    let mut succ = vec![[-1i16; 2]; n];
+    let mut calls: Vec<(u16, u16, i16)> = Vec::new();
+    let mut blk_writes_ra = vec![false; n];
+
+    for (k, blk) in blocks.iter().enumerate() {
+        let mut w_ra = false;
+        for &w in &blk.body {
+            if !is_known_gpr_op(w) || (gpr_rw(w).1 & (1u32 << 31)) != 0 {
+                w_ra = true;
+            }
+        }
+        match blk.term {
+            Term::Fallthrough { next_pc } => {
+                succ[k][0] = blk_of(next_pc) as i16;
+            }
+            Term::Branch {
+                branch_pc,
+                branch_word,
+                delay_word,
+            } => {
+                if !is_known_gpr_op(delay_word) || (gpr_rw(delay_word).1 & (1u32 << 31)) != 0 {
+                    w_ra = true;
+                }
+                let bop = branch_word >> 26;
+                let rt = (branch_word >> 16) & 31;
+                let d = (branch_pc + 1) & 1023;
+                let fall_pc = (branch_pc + 2) & 1023;
+                if bop == 3 {
+                    let tb = blk_of((branch_word as usize) & 1023);
+                    let fb = blk_of(fall_pc);
+                    if tb >= 0 && fb >= 0 {
+                        calls.push((tb as u16, fall_pc as u16, fb as i16));
+                    }
+                    w_ra = true;
+                } else if bop == 1 && (rt & 0x10) != 0 {
+                    let target_pc =
+                        ((d as i32).wrapping_add(branch_word as i16 as i32) as usize) & 1023;
+                    let tb = blk_of(target_pc);
+                    let fb = blk_of(fall_pc);
+                    if tb >= 0 && fb >= 0 {
+                        calls.push((tb as u16, fall_pc as u16, fb as i16));
+                    }
+                    succ[k][0] = fb as i16;
+                    w_ra = true;
+                } else if bop != 0 {
+                    let target_pc = if bop == 2 {
+                        (branch_word as usize) & 1023
+                    } else {
+                        ((d as i32).wrapping_add(branch_word as i16 as i32) as usize) & 1023
+                    };
+                    succ[k][0] = blk_of(target_pc) as i16;
+                    if bop != 2
+                        && !(bop == 4 && ((branch_word >> 21) & 31) == rt)
+                    {
+                        succ[k][1] = blk_of(fall_pc) as i16;
+                    }
+                }
+            }
+            Term::BranchUnsafeDelay { .. } => {
+                w_ra = true;
+            }
+        }
+        blk_writes_ra[k] = w_ra;
+    }
+
+    let mut jr_targets = vec![[(-1i32, -1i32); 2]; n];
+    if calls.is_empty() {
+        return jr_targets;
+    }
+    let mut visited = vec![false; n];
+    for (k, blk) in blocks.iter().enumerate() {
+        let Term::Branch { branch_word, .. } = blk.term else {
+            continue;
+        };
+        if (branch_word >> 26) != 0 || (branch_word & 63) != 8 || ((branch_word >> 21) & 31) != 31 {
+            continue;
+        }
+        // Reverse fixed-point reachability over blocks that don't clobber `$ra`
+        visited.fill(false);
+        visited[k] = true;
+        loop {
+            let mut changed = false;
+            for p in 0..n {
+                if !visited[p] && !blk_writes_ra[p] {
+                    let s0 = succ[p][0];
+                    let s1 = succ[p][1];
+                    if (s0 >= 0 && visited[s0 as usize]) || (s1 >= 0 && visited[s1 as usize]) {
+                        visited[p] = true;
+                        changed = true;
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        let mut cands = [(-1i32, -1i32); 2];
+        let mut cnt = 0usize;
+        let mut too_many = false;
+        for &(callee_blk, ret_pc, ret_blk) in &calls {
+            if visited[callee_blk as usize] {
+                let pair = (i32::from(ret_pc), i32::from(ret_blk));
+                if cands[..cnt].contains(&pair) {
+                    continue;
+                }
+                if cnt < 2 {
+                    cands[cnt] = pair;
+                    cnt += 1;
+                } else {
+                    too_many = true;
+                    break;
+                }
+            }
+        }
+        if !too_many && cnt > 0 {
+            jr_targets[k] = cands;
+        }
+    }
+    jr_targets
+}
+
+/// Analyze VPR & GPR accesses across all blocks of a 1-to-5 block natural loop (plus any
+/// inlined leaf `JAL` callees) and hoist the hottest read-only and mutable registers into
+/// pinned Wasm locals before `loop`.
+#[inline(never)]
+fn pin_loop_regs(w: &mut WasmBuf, all_blocks: &[Block], lut: &[i16; 1024], k0: usize, k1: usize) {
     let mut vpr_reads = [0u16; 32];
     let mut vpr_writes = [0u16; 32];
     let mut gpr_reads = [0u16; 32];
@@ -5082,71 +5386,105 @@ fn pin_loop_regs(w: &mut WasmBuf, loop_blocks: &[Block]) {
     let mut vpr_mut_blocked = 0u32;
     let mut gpr_written = 0u32;
 
-    for blk in loop_blocks {
+    // Collect loop blocks + any inlined leaf callees into a flat stack list so the scan body
+    // compiles once (no closure duplication in Wasm).
+    let mut to_scan = [(0usize, false); MAX_MLOOP_BLOCKS * 2];
+    let mut n_scan = 0usize;
+    for j in k0..=k1 {
+        to_scan[n_scan] = (j, true);
+        n_scan += 1;
+        if let Term::Branch { branch_word, delay_word, .. } = all_blocks[j].term {
+            if let Some(cb) = inline_leaf_callee(all_blocks, lut, j, branch_word, delay_word) {
+                if n_scan < to_scan.len() {
+                    to_scan[n_scan] = (cb, false);
+                    n_scan += 1;
+                }
+            }
+        }
+    }
+
+    for &(bi, scan_term_branch) in &to_scan[..n_scan] {
+        let blk = &all_blocks[bi];
         let delay_word_opt = match blk.term {
             Term::Branch { branch_word, delay_word, .. } => {
-                let bop = branch_word >> 26;
-                let rs = ((branch_word >> 21) & 31) as usize;
-                let rt = ((branch_word >> 16) & 31) as usize;
-                match bop {
-                    1 => {
-                        if rs != 0 { gpr_reads[rs] += 1; }
-                        if (rt & 0x10) != 0 {
+                if scan_term_branch {
+                    let bop = branch_word >> 26;
+                    let rs = ((branch_word >> 21) & 31) as usize;
+                    let rt = ((branch_word >> 16) & 31) as usize;
+                    let rd = ((branch_word >> 11) & 31) as usize;
+                    match bop {
+                        0 => {
+                            if rs != 0 { gpr_reads[rs] += 1; }
+                            if (branch_word & 63) == 9 && rd != 0 {
+                                gpr_written |= 1u32 << rd;
+                                gpr_writes[rd] += 1;
+                            }
+                        }
+                        1 => {
+                            if rs != 0 { gpr_reads[rs] += 1; }
+                            if (rt & 0x10) != 0 {
+                                gpr_written |= 1u32 << 31;
+                                gpr_writes[31] += 1;
+                            }
+                        }
+                        3 => {
                             gpr_written |= 1u32 << 31;
                             gpr_writes[31] += 1;
                         }
+                        4 if rs != rt => {
+                            if rs != 0 { gpr_reads[rs] += 1; }
+                            if rt != 0 { gpr_reads[rt] += 1; }
+                        }
+                        5 => {
+                            if rs != 0 { gpr_reads[rs] += 1; }
+                            if rt != 0 { gpr_reads[rt] += 1; }
+                        }
+                        6 | 7 => {
+                            if rs != 0 { gpr_reads[rs] += 1; }
+                        }
+                        _ => {}
                     }
-                    4 if rs != rt => {
-                        if rs != 0 { gpr_reads[rs] += 1; }
-                        if rt != 0 { gpr_reads[rt] += 1; }
-                    }
-                    5 => {
-                        if rs != 0 { gpr_reads[rs] += 1; }
-                        if rt != 0 { gpr_reads[rt] += 1; }
-                    }
-                    6 | 7 => {
-                        if rs != 0 { gpr_reads[rs] += 1; }
-                    }
-                    _ => {}
                 }
                 Some(delay_word)
             }
             Term::BranchUnsafeDelay { branch_word, .. } => {
-                let bop = branch_word >> 26;
-                let rs = ((branch_word >> 21) & 31) as usize;
-                let rt = ((branch_word >> 16) & 31) as usize;
-                let rd = ((branch_word >> 11) & 31) as usize;
-                match bop {
-                    0 => {
-                        if rs != 0 { gpr_reads[rs] += 1; }
-                        if (branch_word & 63) == 9 && rd != 0 {
-                            gpr_written |= 1u32 << rd;
-                            gpr_writes[rd] += 1;
+                if scan_term_branch {
+                    let bop = branch_word >> 26;
+                    let rs = ((branch_word >> 21) & 31) as usize;
+                    let rt = ((branch_word >> 16) & 31) as usize;
+                    let rd = ((branch_word >> 11) & 31) as usize;
+                    match bop {
+                        0 => {
+                            if rs != 0 { gpr_reads[rs] += 1; }
+                            if (branch_word & 63) == 9 && rd != 0 {
+                                gpr_written |= 1u32 << rd;
+                                gpr_writes[rd] += 1;
+                            }
                         }
-                    }
-                    1 => {
-                        if rs != 0 { gpr_reads[rs] += 1; }
-                        if (rt & 0x10) != 0 {
+                        1 => {
+                            if rs != 0 { gpr_reads[rs] += 1; }
+                            if (rt & 0x10) != 0 {
+                                gpr_written |= 1u32 << 31;
+                                gpr_writes[31] += 1;
+                            }
+                        }
+                        3 => {
                             gpr_written |= 1u32 << 31;
                             gpr_writes[31] += 1;
                         }
+                        4 if rs != rt => {
+                            if rs != 0 { gpr_reads[rs] += 1; }
+                            if rt != 0 { gpr_reads[rt] += 1; }
+                        }
+                        5 => {
+                            if rs != 0 { gpr_reads[rs] += 1; }
+                            if rt != 0 { gpr_reads[rt] += 1; }
+                        }
+                        6 | 7 => {
+                            if rs != 0 { gpr_reads[rs] += 1; }
+                        }
+                        _ => {}
                     }
-                    3 => {
-                        gpr_written |= 1u32 << 31;
-                        gpr_writes[31] += 1;
-                    }
-                    4 if rs != rt => {
-                        if rs != 0 { gpr_reads[rs] += 1; }
-                        if rt != 0 { gpr_reads[rt] += 1; }
-                    }
-                    5 => {
-                        if rs != 0 { gpr_reads[rs] += 1; }
-                        if rt != 0 { gpr_reads[rt] += 1; }
-                    }
-                    6 | 7 => {
-                        if rs != 0 { gpr_reads[rs] += 1; }
-                    }
-                    _ => {}
                 }
                 None
             }
@@ -5329,162 +5667,93 @@ fn pin_loop_regs(w: &mut WasmBuf, loop_blocks: &[Block]) {
     w.gcache_pin = n_gpin;
 }
 
-/// Emit one basic block `blk` (index `cur_k`) inside outer `case_{outer_k}` and optional
-/// natural loop `loop_range = Some((k0, k1))` (`k0 == k1` for `self_loop`, `k0 < k1` for multi-block).
-#[allow(clippy::too_many_arguments)]
-fn emit_block_body(
-    w: &mut WasmBuf,
-    blk: &Block,
-    cur_k: usize,
-    outer_k: usize,
-    n: usize,
-    lut: &[i16; 1024],
-    loop_range: Option<(usize, usize)>,
-) {
-    let blk_of = |pc: usize| -> i32 {
-        let b = lut[pc & 1023];
-        if b >= 0 && (b as usize) < n {
-            b as i32
-        } else {
-            -1
-        }
+struct BlockLiveness {
+    dead_vd: [bool; 36],
+    dead_accl: [bool; 36],
+    dead_acchm: [bool; 36],
+    dead_vco_vce: [bool; 36],
+    dead_vcc: [bool; 36],
+    read_later: [u32; 36],
+    gpr_read_later: [u32; 36],
+    vpr_overwritten_later: [u32; 36],
+}
+
+/// Backward intra-block liveness pass shared by `emit_block_body` and `emit_inlined_leaf_callee`.
+#[inline(never)]
+fn analyze_block_liveness(
+    body: &[u32],
+    delay_opt: Option<u32>,
+    term_branch_word: Option<u32>,
+    init_live_gpr: u32,
+) -> BlockLiveness {
+    let n_inst = body.len() + usize::from(delay_opt.is_some());
+    let mut lv = BlockLiveness {
+        dead_vd: [false; 36],
+        dead_accl: [false; 36],
+        dead_acchm: [false; 36],
+        dead_vco_vce: [false; 36],
+        dead_vcc: [false; 36],
+        read_later: [0u32; 36],
+        gpr_read_later: [0u32; 36],
+        vpr_overwritten_later: [0u32; 36],
     };
-    let in_loop = loop_range.is_some();
-    let rem_inner = loop_range.map_or(0u32, |(_, k1)| (k1 - cur_k) as u32);
-    let outer_extra = if in_loop { rem_inner + 1 } else { 0 };
-    let base_dispatch = (n - 1 - outer_k) as u32;
-    let base_exit = (n - outer_k) as u32;
-    let dispatch_d = base_dispatch + outer_extra;
-    let exit_d = base_exit + outer_extra;
-    let blen = blk.len() as i32;
-
-    if in_loop {
-        w.vcache_invalidate_nonpinned();
-        w.gcache_invalidate_nonpinned();
-        w.flags_clear();
-        w.read_later = 0;
-        w.vpr_overwritten_later = 0;
-        w.gpr_read_later = 0;
-    }
-
-    if blen == 0 {
-        if in_loop {
-            w.vcache_flush_mut();
-            w.gcache_flush_mut();
-        }
-        w.i32_const(blk.start_pc as i32);
-        w.local_set(L_PC);
-        w.br(exit_d);
-        return;
-    }
-
-    // Budget check: if rem < blen { flush mutables; pc = start_pc; br $exit }
-    w.local_get(L_REM);
-    w.i32_const(blen);
-    w.op(0x49); // lt_u
-    w.op(0x04);
-    w.op(0x40);
-    if in_loop {
-        w.vcache_flush_mut();
-        w.gcache_flush_mut();
-    }
-    w.i32_const(blk.start_pc as i32);
-    w.local_set(L_PC);
-    w.br(exit_d + 1);
-    w.op(0x0B);
-
-    w.local_get(L_REM);
-    w.i32_const(blen);
-    w.op(0x6B); // sub
-    w.local_set(L_REM);
-
-    // Compute intra-block dead-vpr[vd] mask (backward) and vco_known_zero (forward)
-    // across `blk.body` + optional `delay_word` (which always executes right after `body`).
-    let delay_opt = match blk.term {
-        Term::Branch { delay_word, .. } => Some(delay_word),
-        Term::Fallthrough { .. } | Term::BranchUnsafeDelay { .. } => None,
-    };
-    let n_inst = blk.body.len() + usize::from(delay_opt.is_some());
-    let mut dead_vd_arr = [false; 36];
-    let mut dead_accl_arr = [false; 36];
-    let mut dead_acchm_arr = [false; 36];
-    let mut dead_vco_vce_arr = [false; 36];
-    let mut dead_vcc_arr = [false; 36];
-    let mut read_later_arr = [0u32; 36];
-    let mut gpr_read_later_arr = [0u32; 36];
-    let mut vpr_overwritten_later_arr = [0u32; 36];
     let mut dead_vpr = 0u32;
     let mut live_read_vpr = 0u32;
-    let mut live_read_gpr = match blk.term {
-        Term::BranchUnsafeDelay { branch_word, .. } => {
-            let bop = branch_word >> 26;
-            let rs = (branch_word >> 21) & 31;
-            let rt = (branch_word >> 16) & 31;
-            let r = match bop {
-                0 | 1 | 6 | 7 => 1u32 << rs,
-                4 if rs != rt => (1u32 << rs) | (1u32 << rt),
-                5 => (1u32 << rs) | (1u32 << rt),
-                _ => 0,
-            };
-            r & !1u32
-        }
-        _ => 0,
-    };
+    let mut live_read_gpr = init_live_gpr;
     let mut overwritten_vpr = 0u32;
     let mut dead_accl = false;
     let mut dead_acchm = false;
     let mut dead_vcc_mem = false;
     let mut next_is_vcl_consuming_vch = false;
     let mut next_consumes_vco_lo_only = false;
+
     for i in (0..n_inst).rev() {
-        read_later_arr[i] = live_read_vpr;
-        let instr = if i < blk.body.len() {
-            blk.body[i]
+        lv.read_later[i] = live_read_vpr;
+        let instr = if i < body.len() {
+            body[i]
         } else {
             delay_opt.unwrap()
         };
-        if i == blk.body.len() {
-            gpr_read_later_arr[i] = 0;
-            vpr_overwritten_later_arr[i] = 0;
+        if i == body.len() && term_branch_word.is_some() {
+            lv.gpr_read_later[i] = 0;
+            lv.vpr_overwritten_later[i] = 0;
             let (gr, _) = gpr_rw(instr);
             live_read_gpr = gr;
-            if let Term::Branch { branch_word, .. } = blk.term {
-                let bop = branch_word >> 26;
-                let rs = (branch_word >> 21) & 31;
-                let rt = (branch_word >> 16) & 31;
-                let rd = (branch_word >> 11) & 31;
-                match bop {
-                    0 => {
-                        if (branch_word & 63) == 9 && rd != 0 {
-                            live_read_gpr &= !(1u32 << rd);
-                        }
-                        live_read_gpr |= 1u32 << rs;
+            let branch_word = term_branch_word.unwrap();
+            let bop = branch_word >> 26;
+            let rs = (branch_word >> 21) & 31;
+            let rt = (branch_word >> 16) & 31;
+            let rd = (branch_word >> 11) & 31;
+            match bop {
+                0 => {
+                    if (branch_word & 63) == 9 && rd != 0 {
+                        live_read_gpr &= !(1u32 << rd);
                     }
-                    1 => {
-                        if (rt & 0x10) != 0 {
-                            live_read_gpr &= !(1u32 << 31);
-                        }
-                        live_read_gpr |= 1u32 << rs;
-                    }
-                    3 => live_read_gpr &= !(1u32 << 31),
-                    4 if rs != rt => live_read_gpr |= (1u32 << rs) | (1u32 << rt),
-                    5 => live_read_gpr |= (1u32 << rs) | (1u32 << rt),
-                    6 | 7 => live_read_gpr |= 1u32 << rs,
-                    _ => {}
+                    live_read_gpr |= 1u32 << rs;
                 }
-                live_read_gpr &= !1u32;
+                1 => {
+                    if (rt & 0x10) != 0 {
+                        live_read_gpr &= !(1u32 << 31);
+                    }
+                    live_read_gpr |= 1u32 << rs;
+                }
+                3 => live_read_gpr &= !(1u32 << 31),
+                4 if rs != rt => live_read_gpr |= (1u32 << rs) | (1u32 << rt),
+                5 => live_read_gpr |= (1u32 << rs) | (1u32 << rt),
+                6 | 7 => live_read_gpr |= 1u32 << rs,
+                _ => {}
             }
+            live_read_gpr &= !1u32;
         } else {
-            gpr_read_later_arr[i] = live_read_gpr;
-            vpr_overwritten_later_arr[i] = overwritten_vpr;
+            lv.gpr_read_later[i] = live_read_gpr;
+            lv.vpr_overwritten_later[i] = overwritten_vpr;
             let (gr, gw) = gpr_rw(instr);
             live_read_gpr = (live_read_gpr & !gw) | gr;
         }
         if instr == 0 {
             continue;
         }
-        let op = instr >> 26;
-        match op {
+        match instr >> 26 {
             0x12 => {
                 if instr & (1 << 25) != 0 {
                     let funct = instr & 63;
@@ -5493,9 +5762,9 @@ fn emit_block_body(
                     let vt = ((instr >> 16) & 31) as usize;
                     match funct {
                         0x00 | 0x01 | 0x04..=0x07 => {
-                            dead_vd_arr[i] = (dead_vpr & (1u32 << vd)) != 0;
-                            dead_accl_arr[i] = dead_accl;
-                            dead_acchm_arr[i] = dead_acchm;
+                            lv.dead_vd[i] = (dead_vpr & (1u32 << vd)) != 0;
+                            lv.dead_accl[i] = dead_accl;
+                            lv.dead_acchm[i] = dead_acchm;
                             dead_accl = true;
                             dead_acchm = true;
                             dead_vpr |= 1u32 << vd;
@@ -5505,8 +5774,8 @@ fn emit_block_body(
                             overwritten_vpr |= 1u32 << vd;
                         }
                         0x10 | 0x11 => {
-                            dead_vd_arr[i] = (dead_vpr & (1u32 << vd)) != 0;
-                            dead_accl_arr[i] = dead_accl;
+                            lv.dead_vd[i] = (dead_vpr & (1u32 << vd)) != 0;
+                            lv.dead_accl[i] = dead_accl;
                             dead_accl = true;
                             next_is_vcl_consuming_vch = false;
                             next_consumes_vco_lo_only = true;
@@ -5517,9 +5786,9 @@ fn emit_block_body(
                             overwritten_vpr |= 1u32 << vd;
                         }
                         0x20..=0x23 => {
-                            dead_vd_arr[i] = (dead_vpr & (1u32 << vd)) != 0;
-                            dead_accl_arr[i] = dead_accl;
-                            dead_vcc_arr[i] = dead_vcc_mem;
+                            lv.dead_vd[i] = (dead_vpr & (1u32 << vd)) != 0;
+                            lv.dead_accl[i] = dead_accl;
+                            lv.dead_vcc[i] = dead_vcc_mem;
                             dead_accl = true;
                             dead_vcc_mem = true;
                             next_is_vcl_consuming_vch = false;
@@ -5531,8 +5800,8 @@ fn emit_block_body(
                             overwritten_vpr |= 1u32 << vd;
                         }
                         0x27 => {
-                            dead_vd_arr[i] = (dead_vpr & (1u32 << vd)) != 0;
-                            dead_accl_arr[i] = dead_accl;
+                            lv.dead_vd[i] = (dead_vpr & (1u32 << vd)) != 0;
+                            lv.dead_accl[i] = dead_accl;
                             dead_accl = true;
                             next_is_vcl_consuming_vch = false;
                             next_consumes_vco_lo_only = false;
@@ -5543,8 +5812,8 @@ fn emit_block_body(
                             overwritten_vpr |= 1u32 << vd;
                         }
                         0x13 | 0x28..=0x2D => {
-                            dead_vd_arr[i] = (dead_vpr & (1u32 << vd)) != 0;
-                            dead_accl_arr[i] = dead_accl;
+                            lv.dead_vd[i] = (dead_vpr & (1u32 << vd)) != 0;
+                            lv.dead_accl[i] = dead_accl;
                             dead_accl = true;
                             dead_vpr |= 1u32 << vd;
                             dead_vpr &= !((1u32 << vs) | (1u32 << vt));
@@ -5553,7 +5822,7 @@ fn emit_block_body(
                             overwritten_vpr |= 1u32 << vd;
                         }
                         0x0F => {
-                            dead_vd_arr[i] = (dead_vpr & (1u32 << vd)) != 0;
+                            lv.dead_vd[i] = (dead_vpr & (1u32 << vd)) != 0;
                             dead_acchm = false;
                             dead_vpr |= 1u32 << vd;
                             dead_vpr &= !((1u32 << vs) | (1u32 << vt));
@@ -5562,8 +5831,8 @@ fn emit_block_body(
                             overwritten_vpr |= 1u32 << vd;
                         }
                         0x08 | 0x09 | 0x0C..=0x0E => {
-                            dead_vd_arr[i] = (dead_vpr & (1u32 << vd)) != 0;
-                            dead_accl_arr[i] = dead_accl;
+                            lv.dead_vd[i] = (dead_vpr & (1u32 << vd)) != 0;
+                            lv.dead_accl[i] = dead_accl;
                             dead_accl = false;
                             dead_acchm = false;
                             dead_vpr |= 1u32 << vd;
@@ -5573,9 +5842,9 @@ fn emit_block_body(
                             overwritten_vpr |= 1u32 << vd;
                         }
                         0x14 | 0x15 => {
-                            dead_vd_arr[i] = (dead_vpr & (1u32 << vd)) != 0;
-                            dead_accl_arr[i] = dead_accl;
-                            dead_vco_vce_arr[i] = next_consumes_vco_lo_only;
+                            lv.dead_vd[i] = (dead_vpr & (1u32 << vd)) != 0;
+                            lv.dead_accl[i] = dead_accl;
+                            lv.dead_vco_vce[i] = next_consumes_vco_lo_only;
                             dead_accl = true;
                             next_is_vcl_consuming_vch = false;
                             next_consumes_vco_lo_only = false;
@@ -5586,9 +5855,9 @@ fn emit_block_body(
                             overwritten_vpr |= 1u32 << vd;
                         }
                         0x24 => {
-                            dead_vd_arr[i] = (dead_vpr & (1u32 << vd)) != 0;
-                            dead_accl_arr[i] = dead_accl;
-                            dead_vcc_arr[i] = dead_vcc_mem;
+                            lv.dead_vd[i] = (dead_vpr & (1u32 << vd)) != 0;
+                            lv.dead_accl[i] = dead_accl;
+                            lv.dead_vcc[i] = dead_vcc_mem;
                             dead_accl = true;
                             dead_vcc_mem = false;
                             next_is_vcl_consuming_vch = true;
@@ -5600,10 +5869,10 @@ fn emit_block_body(
                             overwritten_vpr |= 1u32 << vd;
                         }
                         0x25 => {
-                            dead_vd_arr[i] = (dead_vpr & (1u32 << vd)) != 0;
-                            dead_accl_arr[i] = dead_accl;
-                            dead_vco_vce_arr[i] = next_is_vcl_consuming_vch;
-                            dead_vcc_arr[i] = dead_vcc_mem || next_is_vcl_consuming_vch;
+                            lv.dead_vd[i] = (dead_vpr & (1u32 << vd)) != 0;
+                            lv.dead_accl[i] = dead_accl;
+                            lv.dead_vco_vce[i] = next_is_vcl_consuming_vch;
+                            lv.dead_vcc[i] = dead_vcc_mem || next_is_vcl_consuming_vch;
                             dead_accl = true;
                             dead_vcc_mem = true;
                             next_is_vcl_consuming_vch = false;
@@ -5615,9 +5884,9 @@ fn emit_block_body(
                             overwritten_vpr |= 1u32 << vd;
                         }
                         0x26 => {
-                            dead_vd_arr[i] = (dead_vpr & (1u32 << vd)) != 0;
-                            dead_accl_arr[i] = dead_accl;
-                            dead_vcc_arr[i] = dead_vcc_mem;
+                            lv.dead_vd[i] = (dead_vpr & (1u32 << vd)) != 0;
+                            lv.dead_accl[i] = dead_accl;
+                            lv.dead_vcc[i] = dead_vcc_mem;
                             dead_accl = true;
                             dead_vcc_mem = true;
                             next_is_vcl_consuming_vch = false;
@@ -5636,7 +5905,7 @@ fn emit_block_body(
                             overwritten_vpr |= 1u32 << vd;
                         }
                         0x30..=0x36 => {
-                            dead_accl_arr[i] = dead_accl;
+                            lv.dead_accl[i] = dead_accl;
                             dead_accl = true;
                             dead_vpr &= !((1u32 << vd) | (1u32 << vs) | (1u32 << vt));
                             live_read_vpr |= 1u32 << vt;
@@ -5706,54 +5975,212 @@ fn emit_block_body(
             _ => {}
         }
     }
-    let mut vco_zero = false;
-    let mut accl_zero = false;
-    let update_flags = |instr: u32, vco_z: &mut bool, accl_z: &mut bool| {
-        if (instr >> 26) == 0x12 {
-            if instr & (1 << 25) != 0 {
-                let f = instr & 63;
-                match f {
-                    0x10 | 0x11 | 0x20..=0x24 | 0x26 | 0x27 => *vco_z = true,
-                    0x14 | 0x15 | 0x25 => *vco_z = false,
-                    0x00 | 0x01 | 0x04..=0x09 | 0x0C..=0x0F | 0x13 | 0x1D
-                    | 0x28..=0x2D | 0x30..=0x37 => {}
-                    _ => *vco_z = false,
-                }
-                match f {
-                    0x07 => *accl_z = true,
-                    0x2C => {
-                        let vs = (instr >> 11) & 31;
-                        let vt = (instr >> 16) & 31;
-                        let e = (instr >> 21) & 15;
-                        *accl_z = vs == vt && e == 0;
-                    }
-                    0x0F | 0x1D | 0x37 => {}
-                    _ => *accl_z = false,
-                }
-            } else if ((instr >> 21) & 31) == 6 {
-                *vco_z = false;
-            }
-        }
+    lv
+}
+
+/// Emit an inlined straight-line leaf subroutine (`callee.body` + `callee.delay_word`)
+/// after its caller's `JAL` + delay slot inside `$mloop`.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn emit_inlined_leaf_callee(
+    w: &mut WasmBuf,
+    callee: &Block,
+    target_pc: usize,
+    in_loop: bool,
+    exit_d: u32,
+    vco_zero: &mut bool,
+    accl_zero: &mut bool,
+) {
+    let clen = callee.len() as i32;
+    let callee_delay = match callee.term {
+        Term::Branch { delay_word, .. } => delay_word,
+        _ => unreachable!(),
     };
-    for (i, &instr) in blk.body.iter().enumerate() {
-        w.read_later = read_later_arr[i];
-        w.gpr_read_later = gpr_read_later_arr[i];
-        w.vpr_overwritten_later = vpr_overwritten_later_arr[i];
+    w.local_get(L_REM);
+    w.i32_const(clen);
+    w.op(0x49); // lt_u
+    w.op(0x04); // if
+    w.op(0x40);
+    if in_loop {
+        w.vcache_flush_mut();
+        w.gcache_flush_mut();
+    }
+    w.i32_const(target_pc as i32);
+    w.local_set(L_PC);
+    w.br(exit_d + 1);
+    w.op(0x0B); // end if
+
+    w.local_get(L_REM);
+    w.i32_const(clen);
+    w.op(0x6B); // sub
+    w.local_set(L_REM);
+
+    let lv = analyze_block_liveness(&callee.body, Some(callee_delay), None, 0);
+    let n_inst = callee.body.len() + 1;
+    for i in 0..n_inst {
+        let instr = if i < callee.body.len() {
+            callee.body[i]
+        } else {
+            callee_delay
+        };
+        w.read_later = lv.read_later[i];
+        w.gpr_read_later = lv.gpr_read_later[i];
+        w.vpr_overwritten_later = lv.vpr_overwritten_later[i];
         w.emit_instr(
             instr,
-            dead_vd_arr[i],
-            dead_accl_arr[i],
-            dead_acchm_arr[i],
+            lv.dead_vd[i],
+            lv.dead_accl[i],
+            lv.dead_acchm[i],
+            *vco_zero,
+            *accl_zero,
+            lv.dead_vco_vce[i],
+            lv.dead_vcc[i],
+        );
+        update_flags_word(instr, vco_zero, accl_zero);
+    }
+    w.read_later = 0;
+    w.vpr_overwritten_later = 0;
+    w.gpr_read_later = 0;
+    w.vcache_flush_all();
+}
+
+/// Emit one basic block `blk` (index `cur_k`) inside outer `case_{outer_k}` and optional
+/// natural loop `loop_range = Some((k0, k1))` (`k0 == k1` for `self_loop`, `k0 < k1` for multi-block).
+#[allow(clippy::too_many_arguments)]
+fn emit_block_body(
+    w: &mut WasmBuf,
+    all_blocks: &[Block],
+    cur_k: usize,
+    outer_k: usize,
+    lut: &[i16; 1024],
+    loop_range: Option<(usize, usize)>,
+    in_flow: FlowState,
+    mloop_flows: Option<&mut [FlowState; MAX_MLOOP_BLOCKS]>,
+    jr_targets: &[[(i32, i32); 2]],
+) {
+    let blk = &all_blocks[cur_k];
+    let n = all_blocks.len();
+    let blk_of = |pc: usize| -> i32 {
+        let b = lut[pc & 1023];
+        if b >= 0 && (b as usize) < n {
+            b as i32
+        } else {
+            -1
+        }
+    };
+    let in_loop = loop_range.is_some();
+    let rem_inner = loop_range.map_or(0u32, |(_, k1)| (k1 - cur_k) as u32);
+    let outer_extra = if in_loop { rem_inner + 1 } else { 0 };
+    let base_dispatch = (n - 1 - outer_k) as u32;
+    let base_exit = (n - outer_k) as u32;
+    let dispatch_d = base_dispatch + outer_extra;
+    let exit_d = base_exit + outer_extra;
+    let blen = blk.len() as i32;
+
+    if in_loop {
+        w.vcache_invalidate_nonpinned();
+        w.gcache_invalidate_nonpinned();
+        w.flags_clear();
+        w.read_later = 0;
+        w.vpr_overwritten_later = 0;
+        w.gpr_read_later = 0;
+    }
+    let eff_flow = if in_flow.reached {
+        in_flow
+    } else {
+        FlowState::cold()
+    };
+    w.vco_mem_zero = eff_flow.vco_mem_zero;
+    w.vce_mem_zero = eff_flow.vce_mem_zero;
+    w.div_dp_state = eff_flow.div_dp;
+
+    if blen == 0 {
+        if in_loop {
+            w.vcache_flush_mut();
+            w.gcache_flush_mut();
+        }
+        w.i32_const(blk.start_pc as i32);
+        w.local_set(L_PC);
+        w.br(exit_d);
+        return;
+    }
+
+    // Budget check: if rem < blen { flush mutables; pc = start_pc; br $exit }
+    w.local_get(L_REM);
+    w.i32_const(blen);
+    w.op(0x49); // lt_u
+    w.op(0x04);
+    w.op(0x40);
+    if in_loop {
+        w.vcache_flush_mut();
+        w.gcache_flush_mut();
+    }
+    w.i32_const(blk.start_pc as i32);
+    w.local_set(L_PC);
+    w.br(exit_d + 1);
+    w.op(0x0B);
+
+    w.local_get(L_REM);
+    w.i32_const(blen);
+    w.op(0x6B); // sub
+    w.local_set(L_REM);
+
+    let (delay_opt, term_branch_word, init_live_gpr) = match blk.term {
+        Term::Branch { branch_word, delay_word, .. } => (Some(delay_word), Some(branch_word), 0),
+        Term::BranchUnsafeDelay { branch_word, .. } => {
+            let bop = branch_word >> 26;
+            let rs = (branch_word >> 21) & 31;
+            let rt = (branch_word >> 16) & 31;
+            let r = match bop {
+                0 | 1 | 6 | 7 => 1u32 << rs,
+                4 if rs != rt => (1u32 << rs) | (1u32 << rt),
+                5 => (1u32 << rs) | (1u32 << rt),
+                _ => 0,
+            };
+            (None, None, r & !1u32)
+        }
+        Term::Fallthrough { .. } => (None, None, 0),
+    };
+    let lv = analyze_block_liveness(&blk.body, delay_opt, term_branch_word, init_live_gpr);
+    let mut vco_zero = eff_flow.vco_zero;
+    let mut accl_zero = eff_flow.accl_zero;
+    for (i, &instr) in blk.body.iter().enumerate() {
+        w.read_later = lv.read_later[i];
+        w.gpr_read_later = lv.gpr_read_later[i];
+        w.vpr_overwritten_later = lv.vpr_overwritten_later[i];
+        w.emit_instr(
+            instr,
+            lv.dead_vd[i],
+            lv.dead_accl[i],
+            lv.dead_acchm[i],
             vco_zero,
             accl_zero,
-            dead_vco_vce_arr[i],
-            dead_vcc_arr[i],
+            lv.dead_vco_vce[i],
+            lv.dead_vcc[i],
         );
-        update_flags(instr, &mut vco_zero, &mut accl_zero);
+        update_flags_word(instr, &mut vco_zero, &mut accl_zero);
     }
     w.read_later = 0;
     w.vpr_overwritten_later = 0;
     w.gpr_read_later = delay_opt.map_or(0, |dw| gpr_rw(dw).0);
+
+    // Helper: propagate post-block `FlowState` to any forward inner block `dst` in `cur_k+1..=k1`.
+    let prop_flow = |dst_blk: i32, out_flow: FlowState, flows: &mut Option<&mut [FlowState; MAX_MLOOP_BLOCKS]>| {
+        if let (Some((k0, k1)), Some(farr)) = (loop_range, flows.as_deref_mut()) {
+            if dst_blk > cur_k as i32 && dst_blk <= k1 as i32 {
+                farr[dst_blk as usize - k0].merge(out_flow);
+            }
+        }
+    };
+    let make_out_flow = |w: &WasmBuf, vco_z: bool, accl_z: bool| FlowState {
+        reached: true,
+        vco_zero: vco_z && w.vco_mem_zero,
+        vco_mem_zero: w.vco_mem_zero,
+        vce_mem_zero: w.vce_mem_zero,
+        accl_zero: accl_z,
+        div_dp: w.div_dp_state,
+    };
+    let mut mloop_flows = mloop_flows;
 
     // Returns `Some(depth)` if `target_blk` stays inside `loop_range` (no flush needed!).
     let inner_depth = |target_blk: i32| -> Option<u32> {
@@ -5799,6 +6226,7 @@ fn emit_block_body(
         Term::Fallthrough { next_pc } => {
             w.vcache_flush_all();
             let nb = blk_of(next_pc);
+            prop_flow(nb, make_out_flow(w, vco_zero, accl_zero), &mut mloop_flows);
             emit_target(w, nb, next_pc, 0, false);
         }
         Term::BranchUnsafeDelay {
@@ -5934,6 +6362,19 @@ fn emit_block_body(
                         w.vcache_flush_mut();
                         w.gcache_flush_mut();
                     }
+                    // Direct forward fast path for statically known `JR $ra` return targets
+                    // (skips L_LUT memory load, `$dispatch`, and `br_table` indirect dispatch).
+                    if funct == 0x08 {
+                        for &(cand_pc, cand_blk) in &jr_targets[cur_k] {
+                            if cand_pc >= 0 && cand_blk > outer_k as i32 {
+                                let fwd_d = (cand_blk as usize - outer_k - 1) as u32 + outer_extra;
+                                w.local_get(L_BR_TMP);
+                                w.i32_const(cand_pc);
+                                w.op(0x46); // i32.eq
+                                w.br_if(fwd_d);
+                            }
+                        }
+                    }
                     w.local_get(L_BR_TMP);
                     w.i32_const(1);
                     w.op(0x74);
@@ -5959,9 +6400,34 @@ fn emit_block_body(
                     }
                     w.gpr_read_later = 0;
                     w.emit_instr(delay_word, false, false, false, vco_zero, accl_zero, false, false);
+                    update_flags_word(delay_word, &mut vco_zero, &mut accl_zero);
                     w.vcache_flush_all();
-                    let tb = blk_of(target_pc);
-                    emit_target(w, tb, target_pc, 0, false);
+                    // Inline single-block straight-line leaf `JAL` subroutines (e.g. Fast3D /
+                    // F3DEX / F3DEX2 / Factor5 `mtx_mul`) inside `$mloop` only, keeping emitted
+                    // JIT Wasm compact for V8 TurboFan while keeping inner vertex loops pinned.
+                    let inline_cb = if bop == 3 && in_loop {
+                        inline_leaf_callee(all_blocks, lut, cur_k, branch_word, delay_word)
+                    } else {
+                        None
+                    };
+                    if let Some(cb) = inline_cb {
+                        emit_inlined_leaf_callee(
+                            w,
+                            &all_blocks[cb],
+                            target_pc,
+                            in_loop,
+                            exit_d,
+                            &mut vco_zero,
+                            &mut accl_zero,
+                        );
+                        let fb = blk_of(fall_pc);
+                        prop_flow(fb, make_out_flow(w, vco_zero, accl_zero), &mut mloop_flows);
+                        emit_target(w, fb, fall_pc, 0, false);
+                    } else {
+                        let tb = blk_of(target_pc);
+                        prop_flow(tb, make_out_flow(w, vco_zero, accl_zero), &mut mloop_flows);
+                        emit_target(w, tb, target_pc, 0, false);
+                    }
                 }
                 _ => {
                     let target_pc =
@@ -5969,8 +6435,10 @@ fn emit_block_body(
                     if bop == 4 && rs == rt {
                         w.gpr_read_later = 0;
                         w.emit_instr(delay_word, false, false, false, vco_zero, accl_zero, false, false);
+                        update_flags_word(delay_word, &mut vco_zero, &mut accl_zero);
                         w.vcache_flush_all();
                         let tb = blk_of(target_pc);
+                        prop_flow(tb, make_out_flow(w, vco_zero, accl_zero), &mut mloop_flows);
                         emit_target(w, tb, target_pc, 0, false);
                     } else {
                         match bop {
@@ -6024,10 +6492,14 @@ fn emit_block_body(
                         }
                         w.gpr_read_later = 0;
                         w.emit_instr(delay_word, false, false, false, vco_zero, accl_zero, false, false);
+                        update_flags_word(delay_word, &mut vco_zero, &mut accl_zero);
                         w.vcache_flush_all();
 
                         let tb = blk_of(target_pc);
                         let fb = blk_of(fall_pc);
+                        let out_flow = make_out_flow(w, vco_zero, accl_zero);
+                        prop_flow(tb, out_flow, &mut mloop_flows);
+                        prop_flow(fb, out_flow, &mut mloop_flows);
                         if let Some(tid) = inner_depth(tb) {
                             // Taken stays inside loop (zero flush!)
                             w.local_get(L_BR_TMP);
@@ -6174,6 +6646,8 @@ pub(crate) fn emit_wasm(cache: &ImemCache, out: &mut Vec<u8>) {
             }
         };
 
+        let jr_targets = analyze_cfg_jr(&blocks, lut);
+
         let mut covered_until: usize = 0;
         for (k, blk) in blocks.iter().enumerate() {
             w.op(0x0B); // end case_k -> body of block k begins here!
@@ -6196,15 +6670,27 @@ pub(crate) fn emit_wasm(cache: &ImemCache, out: &mut Vec<u8>) {
             };
 
             if self_loop && blk.len() > 0 {
-                pin_loop_regs(&mut w, &blocks[k..=k]);
+                pin_loop_regs(&mut w, &blocks, lut, k, k);
                 w.op(0x03); // loop $self
                 w.op(0x40);
-                emit_block_body(&mut w, blk, k, k, n, lut, Some((k, k)));
+                emit_block_body(
+                    &mut w,
+                    &blocks,
+                    k,
+                    k,
+                    lut,
+                    Some((k, k)),
+                    FlowState::cold(),
+                    None,
+                    &jr_targets,
+                );
                 w.op(0x0B); // end loop $self
             } else if !self_loop && k >= covered_until {
                 if let Some(k1) = find_multi_loop_end(&blocks, lut, k) {
                     covered_until = k1 + 1;
-                    pin_loop_regs(&mut w, &blocks[k..=k1]);
+                    pin_loop_regs(&mut w, &blocks, lut, k, k1);
+                    let mut mloop_flows = [FlowState::default(); MAX_MLOOP_BLOCKS];
+                    mloop_flows[0] = FlowState::cold();
                     w.op(0x03); // loop $mloop
                     w.op(0x40);
                     for _ in (k + 1)..=k1 {
@@ -6215,14 +6701,45 @@ pub(crate) fn emit_wasm(cache: &ImemCache, out: &mut Vec<u8>) {
                         if j > k {
                             w.op(0x0B); // end $mb_j -> body of block j
                         }
-                        emit_block_body(&mut w, &blocks[j], j, k, n, lut, Some((k, k1)));
+                        let cur_flow = mloop_flows[j - k];
+                        emit_block_body(
+                            &mut w,
+                            &blocks,
+                            j,
+                            k,
+                            lut,
+                            Some((k, k1)),
+                            cur_flow,
+                            Some(&mut mloop_flows),
+                            &jr_targets,
+                        );
                     }
                     w.op(0x0B); // end loop $mloop
                 } else {
-                    emit_block_body(&mut w, blk, k, k, n, lut, None);
+                    emit_block_body(
+                        &mut w,
+                        &blocks,
+                        k,
+                        k,
+                        lut,
+                        None,
+                        FlowState::cold(),
+                        None,
+                        &jr_targets,
+                    );
                 }
             } else {
-                emit_block_body(&mut w, blk, k, k, n, lut, None);
+                emit_block_body(
+                    &mut w,
+                    &blocks,
+                    k,
+                    k,
+                    lut,
+                    None,
+                    FlowState::cold(),
+                    None,
+                    &jr_targets,
+                );
             }
         }
 
@@ -6676,5 +7193,91 @@ mod tests {
         assert!(cache.jit_lut[0] >= 0);
         assert!(cache.jit_lut[8] >= 0);
         assert!(wasm.len() > 256);
+    }
+
+    #[test]
+    fn emits_inlined_leaf_jal_mloop_flow_propagation_and_jr_ra_fast_path() {
+        let mut rsp = Rsp::new();
+        let vop = |funct: u32, vd: u32, vs: u32, vt: u32, e: u32| {
+            (0x12 << 26) | (1 << 25) | (e << 21) | (vt << 16) | (vs << 11) | (vd << 6) | funct
+        };
+        // Word 0..1: J main (word 16); NOP
+        // Word 2..15: leaf subroutine `mtx_mul` (12 vector ops + JR $ra + delay VMADH)
+        // Word 16..: 4-block heavy vector loop (>= 40 vec ops) calling JAL 2 (inlined!) +
+        //            cross-block VCO=0 / div_dp=1 propagation + non-inlined JAL to a 2-block helper.
+        let mut prog = Vec::new();
+        prog.push((2 << 26) | 16); // 0: J 16
+        prog.push(0); // 1: NOP
+        // 2..15: leaf subroutine `mtx_mul`
+        for k in 0..10u32 {
+            prog.push(vop(0x0D, 28 + (k & 1), 20 + (k & 3), 5 + (k & 1), 8 + (k & 3)));
+        }
+        prog.push(vop(0x10, 30, 28, 29, 0)); // 12: VADD (clears VCO)
+        prog.push(vop(0x32, 7, 0, 30, 3)); // 13: VRCPH (sets div_dp = true)
+        prog.push((31 << 21) | 8); // 14: JR $ra
+        prog.push(vop(0x0F, 28, 30, 20, 0)); // 15: delay VMADH
+        assert_eq!(prog.len(), 16);
+
+        // 16..: 4-block heavy vector compute loop
+        let loop_start = prog.len();
+        for k in 0..10u32 {
+            prog.push(vop(0x00, 10 + (k & 3), 5, 20 + (k & 3), 0));
+        }
+        prog.push((3 << 26) | 2); // JAL 2 (inlined inside $mloop!)
+        prog.push(vop(0x2C, 6, 6, 20, 0)); // delay VXOR (does not touch r31)
+        // Block 1: inherits VCO=0 and div_dp=true from inlined leaf callee
+        prog.push(vop(0x31, 8, 0, 29, 3)); // VRCPL (static div_dp=true)
+        for k in 0..10u32 {
+            prog.push(vop(0x10, 14 + (k & 1), 28, 29, 0)); // VADD (vco_zero=true)
+        }
+        let beq_idx = prog.len();
+        prog.push((4 << 26) | (2 << 21) | 0); // BEQ r2, r0, skip (patched)
+        prog.push(vop(0x20, 12, 14, 15, 0)); // delay VLT
+        // Block 2: optional fog block
+        for _ in 0..6 {
+            prog.push(vop(0x11, 15, 15, 14, 0)); // VSUB (vco_zero=true)
+        }
+        let merge_pc = prog.len();
+        prog[beq_idx] = (4 << 26) | (2 << 21) | ((merge_pc - beq_idx - 1) as u32 & 0xFFFF);
+        // Block 3: merge + loop back-edge to loop_start
+        for _ in 0..6 {
+            prog.push(vop(0x24, 16, 15, 14, 0)); // VCL (vco_zero=true)
+        }
+        prog.push((9 << 26) | (3 << 21) | (3 << 16) | 0xFFFF); // ADDIU r3, r3, -1
+        let bne_pc = prog.len();
+        let rel = (loop_start as i32) - (bne_pc as i32 + 1);
+        prog.push((5 << 26) | (3 << 21) | ((rel as u16) as u32)); // BNE r3, r0, loop_start
+        prog.push(vop(0x10, 5, 5, 16, 0)); // delay VADD
+        prog.push(0x0000_000D); // BREAK
+
+        for (i, w) in prog.iter().enumerate() {
+            rsp.imem[i * 4..i * 4 + 4].copy_from_slice(&w.to_be_bytes());
+        }
+        let cache = rsp.jit_active_cache();
+        let blocks = build_blocks(&cache);
+        let loop_blk = cache.jit_lut[loop_start] as usize;
+        // Must detect the 4-block heavy vector loop with inlined leaf JAL!
+        let k1 = find_multi_loop_end(&blocks, &cache.jit_lut, loop_blk)
+            .expect("expected 4-block leaf-JAL vertex loop to form $mloop");
+        assert!(k1 >= loop_blk + 3);
+        // Must also find the forward JR $ra return target via analyze_cfg_jr!
+        let jr_targets = analyze_cfg_jr(&blocks, &cache.jit_lut);
+        let leaf_blk = cache.jit_lut[2] as usize;
+        assert!(
+            jr_targets[leaf_blk].iter().any(|&(pc, blk)| pc >= 0 && blk > leaf_blk as i32),
+            "expected analyze_cfg_jr to discover forward return target for leaf JR $ra"
+        );
+        // Verify valid Wasm emission
+        let mut wasm = Vec::new();
+        emit_wasm(&cache, &mut wasm);
+        assert_eq!(&wasm[0..8], &[0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00]);
+        assert!(wasm.len() > 512);
+
+        // Verify a JAL whose delay slot clobbers $ra is NEVER inlined!
+        let clobber_delay = (9u32 << 26) | (31 << 16) | 0x10; // ADDIU $ra, $0, 0x10
+        assert_eq!(
+            inline_leaf_callee(&blocks, &cache.jit_lut, loop_blk, (3 << 26) | 2, clobber_delay),
+            None
+        );
     }
 }
