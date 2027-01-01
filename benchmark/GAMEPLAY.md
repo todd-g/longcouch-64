@@ -2,7 +2,7 @@
 
 The desktop browser comparison uses the engine Long Couch previously shipped as its baseline. The phone comparison tests LC64 against stock EmulatorJS, Kaillera Next, N64Wasm and n64js on real handheld hardware (Long Couch’s optimized Mupen build was not tested on phones). The [standalone benchmark](README.md) separately measures four browser instances and three native CPU interpreters.
 
-The [desktop run](results/m2-max-gameplay.json) used LC64 `82f9c38` and the [phone runs](results/phone-gameplay.json) used LC64 `f1e6b5d`, which shipped the identical Wasm binary (`engineSha256.lc64Wasm`).
+The [desktop run](results/m2-max-gameplay.json) used LC64 `3c724b2` (January 1, 2027) and the [phone runs](results/phone-gameplay.json) remain from the December 25, 2026 baseline using LC64 `f1e6b5d` / `82f9c38` (`engineSha256.lc64Wasm`).
 
 ## What we compared
 
@@ -14,22 +14,22 @@ All desktop runs used headless Chrome 159 on macOS and an Apple M2 Max. The [per
 
 ## Ordinary gameplay
 
-On December 25, 2026, four Hard CouchBots played each scene three times per build in rotated order. Each run measured 360 ticks paced at 60 Hz after all four players started moving. Bots reacted to their own machine. We verified repeatable inputs, player paths and final RAM within each build. Different engines can produce different paths.
+On January 1, 2027, four Hard CouchBots played each scene three times per build in rotated order. Each run measured 360 ticks paced at 60 Hz after all four players started moving. Bots reacted to their own machine. We verified repeatable inputs, player paths and final RAM within each build. Different engines can produce different paths.
 
 | Scene | LC64 median / p95 | Optimized Mupen median / p95 | LC64 median time reduction |
 | --- | ---: | ---: | ---: |
-| Mario Kart 64 · Luigi Raceway | 2.92 / 10.36 ms | 5.25 / 6.84 ms | 44% |
-| Diddy Kong Racing · Ancient Lake | 2.84 / 10.93 ms | 4.81 / 9.26 ms | 41% |
-| GoldenEye 007 · Temple | 3.79 / 11.45 ms | 6.06 / 7.43 ms | 38% |
-| Super Smash Bros. · Dream Land | 4.57 / 6.00 ms | 5.04 / 6.03 ms | 9% |
+| Mario Kart 64 · Luigi Raceway | 2.43 / 7.74 ms | 4.62 / 5.99 ms | 47% |
+| Diddy Kong Racing · Ancient Lake | 2.13 / 6.41 ms | 4.13 / 6.83 ms | 48% |
+| GoldenEye 007 · Temple | 3.07 / 8.99 ms | 5.27 / 6.80 ms | 42% |
+| Super Smash Bros. · Dream Land | 2.92 / 3.67 ms | 3.90 / 4.71 ms | 25% |
 
-- **Typical ticks.** LC64 had the lower median across all four scenes. The Kaillera Next core measured 6.91 ms median and 8.10 ms p95 in Smash.
-- **Heavy ticks.** LC64 and optimized Mupen were about level on p95 in Smash (6.00 ms vs 6.03 ms); optimized Mupen had the lower p95 in the other three scenes. Mean step time favored LC64 in Diddy Kong Racing, GoldenEye and Smash, and Mupen slightly in Mario Kart 64 (5.27 ms vs 5.34 ms). At 60 Hz, LC64 never exceeded the 16.67 ms budget in 4,320 steps (0/4,320) and optimized Mupen exceeded it once (1/4,320).
+- **Typical ticks.** LC64 had the lower median and lower mean across all four scenes (mean: 4.24 vs 4.50 ms in Mario Kart 64, 3.09 vs 4.18 ms in Diddy Kong Racing, 4.67 vs 5.67 ms in GoldenEye 007 and 2.99 vs 3.98 ms in Super Smash Bros.). The Kaillera Next core measured 6.50 ms median and 7.67 ms p95 in Smash.
+- **Heavy ticks.** LC64 beat optimized Mupen on p95 in Diddy Kong Racing (6.41 ms vs 6.83 ms) and Super Smash Bros. (3.67 ms vs 4.71 ms), while optimized Mupen had the lower p95 in Mario Kart 64 (5.99 ms vs 7.74 ms) and GoldenEye 007 (6.80 ms vs 8.99 ms). At 60 Hz, LC64 never exceeded the 16.67 ms budget in 4,320 steps (0/4,320) and optimized Mupen exceeded it three times (3/4,320, all in GoldenEye).
 - **Variation.** Each column takes the middle of three per-run statistics. We used nearest-rank percentiles and calculated reductions before rounding for display. Runs were short and background load can vary.
 
 ## Late inputs in Smash
 
-On December 25, 2026, we replayed one four-player Dream Land recording on all three engines. Each engine took the first, second and third position once across three delayed replay rounds, verified against one on-time control per engine starting from the same engine-specific state.
+On January 1, 2027, we replayed one four-player Dream Land recording on all three engines. Each engine took the first, second and third position once across three delayed replay rounds, verified against one on-time control per engine starting from the same engine-specific state.
 
 1. Play the same four recorded controllers on time for 360 measured ticks after 36 warm-up ticks.
 2. Repeat three times with six interruptions. Hold one remote seat’s changed input for four ticks, then deliver the queued inputs in order. Rotate through the three remote seats.
@@ -37,11 +37,11 @@ On December 25, 2026, we replayed one four-player Dream Land recording on all th
 
 | Browser build | Median correction | Over 16.67 ms | Final RAM matched control |
 | --- | ---: | ---: | ---: |
-| LC64 | 21.02 ms | 18 of 18 | 3 of 3 runs |
-| Optimized Mupen | 26.40 ms | 18 of 18 | 3 of 3 runs |
-| Kaillera Next core | 34.57 ms | 18 of 18 | 3 of 3 runs |
+| LC64 | 14.14 ms | 4 of 18 | 3 of 3 runs |
+| Optimized Mupen | 22.00 ms | 18 of 18 | 3 of 3 runs |
+| Kaillera Next core | 31.66 ms | 18 of 18 | 3 of 3 runs |
 
-LC64 took about 20% less time than optimized Mupen and 39% less than the Kaillera Next core at the median (with worst-case corrections peaking at 25.05 ms vs 32.04 ms and 38.06 ms). Every correction needed more than one 60 Hz tick to recover (54 of 54). A correction can hitch even when the ordinary p95 looks comfortable.
+LC64 took 36% less time than optimized Mupen and 55% less than the Kaillera Next core at the median (with worst-case corrections peaking at 25.70 ms vs 27.30 ms and 38.07 ms). LC64 was the only engine whose median four-tick correction fit inside a single 60 Hz tick (16.67 ms), completing 14 of 18 corrections within budget (all 12 in the first two rounds, and 2 of 6 in the third). Optimized Mupen and Kaillera Next exceeded the 16.67 ms budget on every correction (18 of 18 each).
 
 The median pools 18 corrections per engine, repeating the same six interruptions in each round. These are simulated delays with no added input buffer. Predicted positions differed during the interruptions. We compared final memory against each engine’s own control because the engines store state differently.
 

@@ -1,18 +1,18 @@
 {
   "platform": "Apple M2 Max, macOS, Chrome 159.0.8154.113",
   "revisions": {
-    "lc64": "82f9c381a5038b040358f98ea53550cfcbc7feb2",
-    "liveHost": "479455f78e7db4d3e80c969724132ed687a7c877",
+    "lc64": "3c724b2a6bb141ee06c6ef5a640866f6e5c8c9da",
+    "liveHost": "e4b28bc47a904edc9ae470b0a3becd9c74c06fa3",
     "replayHost": "e5ba1259dd420e7e80048da538cef434efae33aa",
     "kailleraNext": "44648f3996c13b58ba2e9fa45e254a24afd38291"
   },
   "engineSha256": {
-    "lc64Wasm": "a20a3e2ff52cb31b424fd72a0611c3f3e4ccc39116fd28f18be3860db87cf6fb",
+    "lc64Wasm": "509b7b00b87c1d448025e99a153b8637f2d8f5c0afaf5f65b663e1bdd8be9778",
     "mupenArchive": "7e857c77b14949cb085e72a5d389a3f8579a91dd819f1a9efcaf483da2c572ff",
     "kailleraArchive": "0c54174a947f293ec53bde4c54e8f44bfaf25eed793d40f31504a692d92471fd"
   },
   "live": {
-    "date": "2026-12-25",
+    "date": "2027-01-01",
     "ticksPerTrial": 360,
     "players": 4,
     "scenes": {
@@ -20,49 +20,49 @@
         "lc64": {
           "trials": [
             {
-              "medianMs": 2.915,
-              "p95Ms": 10.125,
-              "meanMs": 5.275,
+              "medianMs": 2.46,
+              "p95Ms": 7.78,
+              "meanMs": 4.263,
               "overBudget": 0
             },
             {
-              "medianMs": 3.045,
-              "p95Ms": 10.68,
-              "meanMs": 5.393,
+              "medianMs": 2.425,
+              "p95Ms": 7.735,
+              "meanMs": 4.238,
               "overBudget": 0
             },
             {
-              "medianMs": 2.895,
-              "p95Ms": 10.36,
-              "meanMs": 5.344,
+              "medianMs": 2.255,
+              "p95Ms": 7.395,
+              "meanMs": 3.997,
               "overBudget": 0
             }
           ],
-          "medianTicksPerSecond": 59.89,
+          "medianTicksPerSecond": 59.918,
           "repeatPathsAndRamMatch": true
         },
         "mupen": {
           "trials": [
             {
-              "medianMs": 5.39,
-              "p95Ms": 7.015,
-              "meanMs": 5.468,
+              "medianMs": 4.585,
+              "p95Ms": 5.99,
+              "meanMs": 4.486,
               "overBudget": 0
             },
             {
-              "medianMs": 5.115,
-              "p95Ms": 6.58,
-              "meanMs": 5.167,
+              "medianMs": 4.635,
+              "p95Ms": 6.055,
+              "meanMs": 4.558,
               "overBudget": 0
             },
             {
-              "medianMs": 5.25,
-              "p95Ms": 6.835,
-              "meanMs": 5.272,
+              "medianMs": 4.615,
+              "p95Ms": 5.95,
+              "meanMs": 4.504,
               "overBudget": 0
             }
           ],
-          "medianTicksPerSecond": 59.95,
+          "medianTicksPerSecond": 59.954,
           "repeatPathsAndRamMatch": true
         }
       },
@@ -70,49 +70,49 @@
         "lc64": {
           "trials": [
             {
-              "medianMs": 2.815,
-              "p95Ms": 10.925,
-              "meanMs": 4.716,
+              "medianMs": 2.125,
+              "p95Ms": 6.405,
+              "meanMs": 3.09,
               "overBudget": 0
             },
             {
-              "medianMs": 2.89,
-              "p95Ms": 10.855,
-              "meanMs": 4.802,
+              "medianMs": 2.3,
+              "p95Ms": 8.475,
+              "meanMs": 3.536,
               "overBudget": 0
             },
             {
-              "medianMs": 2.84,
-              "p95Ms": 11,
-              "meanMs": 4.831,
+              "medianMs": 2.015,
+              "p95Ms": 6.33,
+              "meanMs": 3.017,
               "overBudget": 0
             }
           ],
-          "medianTicksPerSecond": 59.96,
+          "medianTicksPerSecond": 59.98,
           "repeatPathsAndRamMatch": true
         },
         "mupen": {
           "trials": [
             {
-              "medianMs": 4.81,
-              "p95Ms": 9.255,
-              "meanMs": 4.911,
+              "medianMs": 4.115,
+              "p95Ms": 6.825,
+              "meanMs": 4.183,
               "overBudget": 0
             },
             {
-              "medianMs": 4.67,
-              "p95Ms": 9.55,
-              "meanMs": 4.88,
-              "overBudget": 1
+              "medianMs": 4.22,
+              "p95Ms": 6.925,
+              "meanMs": 4.258,
+              "overBudget": 0
             },
             {
-              "medianMs": 4.82,
-              "p95Ms": 9.255,
-              "meanMs": 4.942,
+              "medianMs": 4.125,
+              "p95Ms": 6.795,
+              "meanMs": 4.18,
               "overBudget": 0
             }
           ],
-          "medianTicksPerSecond": 59.948,
+          "medianTicksPerSecond": 59.942,
           "repeatPathsAndRamMatch": true
         }
       },
@@ -120,49 +120,49 @@
         "lc64": {
           "trials": [
             {
-              "medianMs": 3.83,
-              "p95Ms": 11.82,
-              "meanMs": 5.774,
+              "medianMs": 3.07,
+              "p95Ms": 8.985,
+              "meanMs": 4.666,
               "overBudget": 0
             },
             {
-              "medianMs": 3.785,
-              "p95Ms": 11.445,
-              "meanMs": 5.537,
+              "medianMs": 3.35,
+              "p95Ms": 10.605,
+              "meanMs": 4.759,
               "overBudget": 0
             },
             {
-              "medianMs": 3.725,
-              "p95Ms": 11.44,
-              "meanMs": 5.489,
+              "medianMs": 3.055,
+              "p95Ms": 8.95,
+              "meanMs": 4.648,
               "overBudget": 0
             }
           ],
-          "medianTicksPerSecond": 59.946,
+          "medianTicksPerSecond": 59.894,
           "repeatPathsAndRamMatch": true
         },
         "mupen": {
           "trials": [
             {
-              "medianMs": 6.235,
-              "p95Ms": 7.355,
-              "meanMs": 6.293,
-              "overBudget": 0
+              "medianMs": 5.27,
+              "p95Ms": 6.8,
+              "meanMs": 5.667,
+              "overBudget": 1
             },
             {
-              "medianMs": 6,
-              "p95Ms": 7.45,
-              "meanMs": 6.254,
-              "overBudget": 0
+              "medianMs": 5.87,
+              "p95Ms": 7.575,
+              "meanMs": 6.148,
+              "overBudget": 1
             },
             {
-              "medianMs": 6.06,
-              "p95Ms": 7.43,
-              "meanMs": 6.264,
-              "overBudget": 0
+              "medianMs": 5.24,
+              "p95Ms": 6.76,
+              "meanMs": 5.671,
+              "overBudget": 1
             }
           ],
-          "medianTicksPerSecond": 59.933,
+          "medianTicksPerSecond": 59.94,
           "repeatPathsAndRamMatch": true
         }
       },
@@ -170,136 +170,136 @@
         "lc64": {
           "trials": [
             {
-              "medianMs": 4.545,
-              "p95Ms": 5.84,
-              "meanMs": 4.644,
+              "medianMs": 2.965,
+              "p95Ms": 3.775,
+              "meanMs": 3.048,
               "overBudget": 0
             },
             {
-              "medianMs": 4.705,
-              "p95Ms": 6.695,
-              "meanMs": 4.663,
+              "medianMs": 2.915,
+              "p95Ms": 3.67,
+              "meanMs": 2.988,
               "overBudget": 0
             },
             {
-              "medianMs": 4.565,
-              "p95Ms": 6,
-              "meanMs": 4.628,
+              "medianMs": 2.61,
+              "p95Ms": 3.415,
+              "meanMs": 2.687,
               "overBudget": 0
             }
           ],
-          "medianTicksPerSecond": 59.935,
+          "medianTicksPerSecond": 59.956,
           "repeatPathsAndRamMatch": true
         },
         "mupen": {
           "trials": [
             {
-              "medianMs": 5,
-              "p95Ms": 5.945,
-              "meanMs": 5.055,
+              "medianMs": 4.595,
+              "p95Ms": 6.045,
+              "meanMs": 4.775,
               "overBudget": 0
             },
             {
-              "medianMs": 5.035,
-              "p95Ms": 6.025,
-              "meanMs": 5.076,
+              "medianMs": 3.875,
+              "p95Ms": 4.71,
+              "meanMs": 3.95,
               "overBudget": 0
             },
             {
-              "medianMs": 5.05,
-              "p95Ms": 6.07,
-              "meanMs": 5.091,
+              "medianMs": 3.895,
+              "p95Ms": 4.6,
+              "meanMs": 3.975,
               "overBudget": 0
             }
           ],
-          "medianTicksPerSecond": 59.934,
+          "medianTicksPerSecond": 59.96,
           "repeatPathsAndRamMatch": true
         },
         "kaillera": {
           "trials": [
             {
-              "medianMs": 6.94,
-              "p95Ms": 8.1,
-              "meanMs": 7.033,
+              "medianMs": 6.585,
+              "p95Ms": 7.675,
+              "meanMs": 6.689,
               "overBudget": 0
             },
             {
-              "medianMs": 6.905,
-              "p95Ms": 8.15,
-              "meanMs": 6.982,
+              "medianMs": 6.5,
+              "p95Ms": 7.665,
+              "meanMs": 6.599,
               "overBudget": 0
             },
             {
-              "medianMs": 6.785,
-              "p95Ms": 8.045,
-              "meanMs": 6.915,
+              "medianMs": 6.025,
+              "p95Ms": 7.255,
+              "meanMs": 6.148,
               "overBudget": 0
             }
           ],
-          "medianTicksPerSecond": 59.918,
+          "medianTicksPerSecond": 59.927,
           "repeatPathsAndRamMatch": true
         }
       }
     }
   },
-  "replay": {
-    "date": "2026-12-25",
-    "scene": "Super Smash Bros. / Dream Land",
-    "ticksPerTrial": 360,
-    "players": 4,
+  "smashLateInputs": {
+    "date": "2027-01-01",
+    "ticksPerRun": 360,
+    "warmupTicks": 36,
     "delayTicks": 4,
+    "interruptionsPerRound": 6,
     "rounds": [
       {
         "lc64": {
           "onTime": {
-            "medianMs": 4.545,
-            "p95Ms": 5.84,
-            "meanMs": 4.644,
+            "medianMs": 2.965,
+            "p95Ms": 3.775,
+            "meanMs": 3.048,
             "overBudget": 0
           },
           "correctionMs": [
-            21.01,
-            21.02,
-            21.13,
-            25.045,
-            19.985,
-            20.08
+            14.47,
+            14.355,
+            12.575,
+            16.255,
+            11.71,
+            12.345
           ],
           "replayedTicks": 24,
           "finalRamMatchesControl": true
         },
         "mupen": {
           "onTime": {
-            "medianMs": 5.13,
-            "p95Ms": 5.97,
-            "meanMs": 5.122,
+            "medianMs": 4.48,
+            "p95Ms": 5.825,
+            "meanMs": 4.664,
             "overBudget": 0
           },
           "correctionMs": [
-            32.035,
-            26.515,
-            25.065,
-            26.03,
-            24.265,
-            26.395
+            27.295,
+            24.615,
+            22.295,
+            23.415,
+            21.995,
+            21.825
           ],
           "replayedTicks": 24,
           "finalRamMatchesControl": true
         },
         "kaillera": {
           "onTime": {
-            "medianMs": 6.95,
-            "p95Ms": 8.115,
-            "meanMs": 7.05,
+            "medianMs": 6.57,
+            "p95Ms": 7.885,
+            "meanMs": 6.707,
             "overBudget": 0
           },
           "correctionMs": [
-            37.675,
-            34.325,
-            33.28,
-            35.38,
-            31.195,
-            31.68
+            38.065,
+            33.735,
+            32.405,
+            34.39,
+            30.94,
+            32.05
           ],
           "replayedTicks": 24,
           "finalRamMatchesControl": true
@@ -308,110 +308,110 @@
       {
         "mupen": {
           "onTime": {
-            "medianMs": 5.13,
-            "p95Ms": 5.97,
-            "meanMs": 5.122,
+            "medianMs": 4.48,
+            "p95Ms": 5.825,
+            "meanMs": 4.664,
             "overBudget": 0
           },
           "correctionMs": [
-            31.785,
-            26.865,
-            26.46,
-            26.71,
-            24.5,
-            26.24
+            25.305,
+            22.765,
+            20.755,
+            21.67,
+            20.375,
+            20.645
           ],
           "replayedTicks": 24,
           "finalRamMatchesControl": true
         },
         "kaillera": {
           "onTime": {
-            "medianMs": 6.95,
-            "p95Ms": 8.115,
-            "meanMs": 7.05,
+            "medianMs": 6.57,
+            "p95Ms": 7.885,
+            "meanMs": 6.707,
             "overBudget": 0
           },
           "correctionMs": [
-            37.395,
-            34.73,
-            34.57,
-            35.335,
-            32.695,
-            34.795
+            33.43,
+            34.46,
+            29.565,
+            31.66,
+            29.765,
+            30.06
           ],
           "replayedTicks": 24,
           "finalRamMatchesControl": true
         },
         "lc64": {
           "onTime": {
-            "medianMs": 4.545,
-            "p95Ms": 5.84,
-            "meanMs": 4.644,
+            "medianMs": 2.965,
+            "p95Ms": 3.775,
+            "meanMs": 3.048,
             "overBudget": 0
           },
           "correctionMs": [
+            14.135,
+            13.96,
+            12.515,
+            15.56,
+            11.38,
+            11.985
+          ],
+          "replayedTicks": 24,
+          "finalRamMatchesControl": true
+        }
+      },
+      {
+        "kaillera": {
+          "onTime": {
+            "medianMs": 6.57,
+            "p95Ms": 7.885,
+            "meanMs": 6.707,
+            "overBudget": 0
+          },
+          "correctionMs": [
+            32.88,
+            30.78,
+            30.87,
+            32.6,
+            29.495,
+            30.51
+          ],
+          "replayedTicks": 24,
+          "finalRamMatchesControl": true
+        },
+        "lc64": {
+          "onTime": {
+            "medianMs": 2.965,
+            "p95Ms": 3.775,
+            "meanMs": 3.048,
+            "overBudget": 0
+          },
+          "correctionMs": [
+            18.88,
+            17.285,
+            20.225,
+            25.695,
+            14.595,
+            11.265
+          ],
+          "replayedTicks": 24,
+          "finalRamMatchesControl": true
+        },
+        "mupen": {
+          "onTime": {
+            "medianMs": 4.48,
+            "p95Ms": 5.825,
+            "meanMs": 4.664,
+            "overBudget": 0
+          },
+          "correctionMs": [
+            24.66,
             22.495,
-            21.635,
-            20.595,
-            20.165,
-            20.075,
-            21.74
-          ],
-          "replayedTicks": 24,
-          "finalRamMatchesControl": true
-        }
-      },
-      {
-        "kaillera": {
-          "onTime": {
-            "medianMs": 6.95,
-            "p95Ms": 8.115,
-            "meanMs": 7.05,
-            "overBudget": 0
-          },
-          "correctionMs": [
-            37.3,
-            33.48,
-            33.115,
-            38.055,
-            33.05,
-            34.62
-          ],
-          "replayedTicks": 24,
-          "finalRamMatchesControl": true
-        },
-        "lc64": {
-          "onTime": {
-            "medianMs": 4.545,
-            "p95Ms": 5.84,
-            "meanMs": 4.644,
-            "overBudget": 0
-          },
-          "correctionMs": [
-            21.08,
-            22.745,
-            22.865,
-            18.855,
-            21.18,
-            20.425
-          ],
-          "replayedTicks": 24,
-          "finalRamMatchesControl": true
-        },
-        "mupen": {
-          "onTime": {
-            "medianMs": 5.13,
-            "p95Ms": 5.97,
-            "meanMs": 5.122,
-            "overBudget": 0
-          },
-          "correctionMs": [
-            31.5,
-            23.205,
-            26.805,
-            27.455,
-            24.23,
-            21.025
+            21.535,
+            22.25,
+            20.895,
+            21.14
           ],
           "replayedTicks": 24,
           "finalRamMatchesControl": true

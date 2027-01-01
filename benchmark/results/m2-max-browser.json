@@ -3,7 +3,7 @@
     "browser": "chromium",
     "version": "159.0.8154.113",
     "cpu": "Apple M2 Max",
-    "wasmSha256": "a20a3e2ff52cb31b424fd72a0611c3f3e4ccc39116fd28f18be3860db87cf6fb",
+    "wasmSha256": "509b7b00b87c1d448025e99a153b8637f2d8f5c0afaf5f65b663e1bdd8be9778",
     "control": {
       "ticks": 240,
       "warmup": 36,
@@ -12,11 +12,11 @@
       "peerRollbacks": 0,
       "replayed": 0,
       "matchingBytes": 4194304,
-      "steadyP95Ms": 3.2,
+      "steadyP95Ms": 0.5,
       "correctionP95Ms": null,
-      "fourPeerP95Ms": 4.5,
+      "fourPeerP95Ms": 0.7,
       "batchesOverBudget": 0,
-      "elapsedMs": 3992.3,
+      "elapsedMs": 3986.1,
       "ramSha256": "41c5e64b325956c43eaedaec3148b2901f8c1eeb11486d0cdd7473067edbefe3"
     },
     "delayed": {
@@ -27,11 +27,11 @@
       "peerRollbacks": 30,
       "replayed": 120,
       "matchingBytes": 4194304,
-      "steadyP95Ms": 2.9,
-      "correctionP95Ms": 7.5,
-      "fourPeerP95Ms": 5.2,
+      "steadyP95Ms": 0.4,
+      "correctionP95Ms": 1.5,
+      "fourPeerP95Ms": 1,
       "batchesOverBudget": 0,
-      "elapsedMs": 3994.8,
+      "elapsedMs": 3986.4,
       "ramSha256": "41c5e64b325956c43eaedaec3148b2901f8c1eeb11486d0cdd7473067edbefe3"
     }
   },
@@ -39,7 +39,7 @@
     "browser": "webkit",
     "version": "27.2",
     "cpu": "Apple M2 Max",
-    "wasmSha256": "a20a3e2ff52cb31b424fd72a0611c3f3e4ccc39116fd28f18be3860db87cf6fb",
+    "wasmSha256": "509b7b00b87c1d448025e99a153b8637f2d8f5c0afaf5f65b663e1bdd8be9778",
     "control": {
       "ticks": 240,
       "warmup": 36,
@@ -48,11 +48,11 @@
       "peerRollbacks": 0,
       "replayed": 0,
       "matchingBytes": 4194304,
-      "steadyP95Ms": 2,
+      "steadyP95Ms": 1,
       "correctionP95Ms": null,
-      "fourPeerP95Ms": 4,
+      "fourPeerP95Ms": 1,
       "batchesOverBudget": 0,
-      "elapsedMs": 3994,
+      "elapsedMs": 3987,
       "ramSha256": "41c5e64b325956c43eaedaec3148b2901f8c1eeb11486d0cdd7473067edbefe3"
     },
     "delayed": {
@@ -63,11 +63,11 @@
       "peerRollbacks": 30,
       "replayed": 120,
       "matchingBytes": 4194304,
-      "steadyP95Ms": 3,
-      "correctionP95Ms": 7,
-      "fourPeerP95Ms": 5,
+      "steadyP95Ms": 1,
+      "correctionP95Ms": 2,
+      "fourPeerP95Ms": 1,
       "batchesOverBudget": 0,
-      "elapsedMs": 3995,
+      "elapsedMs": 3986,
       "ramSha256": "41c5e64b325956c43eaedaec3148b2901f8c1eeb11486d0cdd7473067edbefe3"
     }
   }

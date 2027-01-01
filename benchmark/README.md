@@ -4,7 +4,7 @@ For LC64 versus Long Couch’s previous browser engine, Kaillera Next and other 
 
 The two reproducible tests below use the included [Three Frames Late race](../sunset/four.c). The browser test asks whether four independent copies recover from late steering. The native test asks how long three CPU interpreters take to run the same game logic and draw the same pixels.
 
-The [native results](results/m2-max-native.json) record LC64 `82f9c38`. The [browser results](results/m2-max-browser.json) include the tested binary’s `wasmSha256`. Run the tests below to measure your checkout.
+The [native results](results/m2-max-native.json) and [browser results](results/m2-max-browser.json) record LC64 `3c724b2` (January 1, 2027), including the tested binary’s `wasmSha256`. Run the tests below to measure your checkout.
 
 ## Run in a browser
 
@@ -28,12 +28,12 @@ For an automated check, install Playwright's browsers with `npx playwright insta
 
 ### Recorded browser results
 
-Apple M2 Max, macOS, headless Chrome 159 and Playwright WebKit 27.2, one pair of races per browser. Both agreed on final memory. No delayed batches exceeded budget in these short runs. Small differences between the two runs can be noise. [Browser results](results/m2-max-browser.json)
+Apple M2 Max, macOS, headless Chrome 159 and Playwright WebKit 27.2, one pair of races per browser (January 1, 2027, LC64 `3c724b2`). Both agreed on final memory. No delayed batches exceeded budget in these short runs. Small differences between the two runs can be noise. [Browser results](results/m2-max-browser.json)
 
 | Browser | All four reply, on time p95 | All four reply, delayed run p95 | One correcting worker's step p95 |
 | --- | ---: | ---: | ---: |
-| Chrome | 4.5 ms | 5.2 ms | 7.5 ms |
-| WebKit | 4.0 ms | 5.0 ms | 7.0 ms |
+| Chrome | 0.7 ms | 1.0 ms | 1.5 ms |
+| WebKit | 1.0 ms | 1.0 ms | 2.0 ms |
 
 The last column selects just the steps that correct a prediction, including the new forward tick. There are only nine measured bursts per delayed race after warm-up. The first two columns include ordinary ticks, so the slowest corrections can fall above their 95th percentile.
 
@@ -50,15 +50,15 @@ The [builder](build.mjs) keeps downloads, modified sources, test images and bina
 
 ### Recorded native results
 
-Apple M2 Max, Darwin 25.3.0, 8 MiB emulated RAM. Five trials per configuration, 240 ticks per trial, first 36 excluded from timings. Each configuration runs once in each position. Times are nearest-rank percentiles over the pooled samples, with no outliers removed. [All timings, revisions and fixture hashes](results/m2-max-native.json)
+Apple M2 Max, Darwin 25.3.0, 8 MiB emulated RAM (January 1, 2027, LC64 `3c724b2`). Five trials per configuration, 240 ticks per trial, first 36 excluded from timings. Each configuration runs once in each position. Times are nearest-rank percentiles over the pooled samples, with no outliers removed. [All timings, revisions and fixture hashes](results/m2-max-native.json)
 
 | Native interpreter | Forward median | Forward p95 | Save p95 | Restore p95 | Four-tick recovery p95 |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Long Couch 64 | 0.407 ms | 0.458 ms | 0.009 ms | 0.013 ms | 2.123 ms |
-| Mupen64Plus Core | 0.402 ms | 0.423 ms | — | — | — |
-| Gopher64 | 0.646 ms | 0.671 ms | 0.289 ms | 0.247 ms | 3.672 ms |
+| Long Couch 64 | 0.466 ms | 0.506 ms | 0.010 ms | 0.015 ms | 2.010 ms |
+| Mupen64Plus Core | 0.413 ms | 0.444 ms | — | — | — |
+| Gopher64 | 0.661 ms | 0.700 ms | 0.300 ms | 0.227 ms | 3.914 ms |
 
-Mupen64Plus Core had the lower forward step time here (`0.402 ms` median / `0.423 ms` p95 vs LC64’s `0.407 ms` / `0.458 ms`). Against Gopher64 (the other runner with same-process rewind), LC64 had faster single-snapshot saves (`0.009 ms` p95 vs `0.289 ms`), faster single-snapshot restores (`0.013 ms` p95 vs `0.247 ms`) and lower four-tick recovery time (`2.123 ms` p95 vs `3.672 ms`). All three produced identical driver records and pixels across the full trace. This is one silent, CPU-drawn game. Renderer-heavy titles, hardware accuracy, compiled CPU backends and full application performance are separate questions.
+Mupen64Plus Core had the lower forward step time here (`0.413 ms` median / `0.444 ms` p95 vs LC64’s `0.466 ms` / `0.506 ms`; on native, LC64 runs its Rust interpreter without the WebAssembly JIT, compiled here with Rust 1.88.0 while Gopher64 used Rust 1.100.1). Against Gopher64 (the other runner with same-process rewind), LC64 had faster single-snapshot saves (`0.010 ms` p95 vs `0.300 ms`), faster single-snapshot restores (`0.015 ms` p95 vs `0.227 ms`) and lower four-tick recovery time (`2.010 ms` p95 vs `3.914 ms`). All three produced identical driver records and pixels across the full trace. This is one silent, CPU-drawn game. Renderer-heavy titles, hardware accuracy, compiled CPU backends and full application performance are separate questions.
 
 ### How the comparison works
 
